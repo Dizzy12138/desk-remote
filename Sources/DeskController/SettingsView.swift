@@ -3,6 +3,12 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SettingsView: View {
+    private enum AuthTab: String, CaseIterable, Identifiable {
+        case login = "账号登录"
+        case register = "免费注册"
+        var id: Self { self }
+    }
+
     private struct PendingController {
         let settings: ControllerSettings
         let api: DeskAPI
@@ -13,10 +19,26 @@ struct SettingsView: View {
 
     let model: ControllerModel
     var suggestedServer: String? = nil
+    var onHostBound: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
+
+    @State private var tab: AuthTab = .login
+    @State private var account = ""
+    @State private var password = ""
+    @State private var displayName = ""
+    @State private var smsCode = ""
+    @State private var totp = ""
+    @State private var organization = ""
+    @State private var bindThisMac = true
+    @State private var showTotpField = false
+    @State private var showOrgField = false
+    @State private var smsEnabled = false
+    @State private var smsCooldown = 0
+
     @State private var server = ""
     @State private var key = ""
+    @State private var showAdvanced = false
     @State private var showKeyInput = false
     @State private var error: String?
     @State private var saving = false
@@ -25,68 +47,186 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("控制端账号与连接设置").font(.title2.bold())
+            HStack {
+                Text(model.settings == nil ? "登录或注册 Desk Remote" : "账号与连接设置")
+                    .font(.title2.bold())
+                Spacer()
+                if trimmedServer != DeskAPI.defaultServer {
+                    Text("自定义服务")
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                }
+            }
+
             if let pending {
                 approvalPanel(pending)
             } else {
-                connectionFields
+                directAuthFields
             }
-            if let error { Text(error).foregroundStyle(.orange) }
+
+            if let error {
+                Label(error, systemImage: "exclamationmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.orange)
+            }
         }
         .textFieldStyle(.roundedBorder)
         .padding(22)
-        .frame(width: 495)
+        .frame(width: 470)
         .onAppear {
             server = model.settings?.server
-                ?? suggestedServer
                 ?? HostDeployment.presetServer
-                ?? "http://127.0.0.1:8787"
+                ?? HostDeployment.nonLocal(suggestedServer)
+                ?? DeskAPI.defaultServer
             key = model.settings?.key ?? ""
+        }
+        .task(id: trimmedServer) {
+            await refreshAuthOptions()
         }
         .task(id: pending?.request.code) {
             if let pending { await waitForApproval(pending) }
         }
+        .task(id: smsCooldown > 0) {
+            guard smsCooldown > 0 else { return }
+            while smsCooldown > 0 && !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                if smsCooldown > 0 { smsCooldown -= 1 }
+            }
+        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json], onCompletion: importProfile)
     }
 
-    private var connectionFields: some View {
-        Group {
-            Text("使用你的企业账号或单点登录（SSO）在浏览器中批准并绑定这台控制端，可访问的设备会自动跟随你的账号。")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-            TextField("管理服务地址", text: $server, prompt: Text("https://desk.example.com"))
-            HStack {
-                Button("网页登录并绑定此控制端") { Task { await createController() } }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(saving || trimmedServer.isEmpty)
-                Button("导入控制端配置…") { importing = true }.disabled(saving)
-                if model.settings != nil {
+    private var directAuthFields: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if model.settings != nil {
+                HStack(spacing: 10) {
+                    Image(systemName: "person.crop.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.accountDisplayName ?? "已登录控制端")
+                            .font(.callout.weight(.semibold))
+                        Text(model.settings?.server == DeskAPI.defaultServer ? "官方云端协调服务" : (model.settings?.server ?? ""))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     Spacer()
-                    Button("退出控制端") {
+                    Button("退出登录") {
                         model.signOutController()
                         key = ""
                         dismiss()
                     }
                     .disabled(saving)
                 }
+                .padding(10)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
             }
-            DisclosureGroup("使用已有控制端密钥", isExpanded: $showKeyInput) {
+
+            Picker("认证方式", selection: $tab) {
+                ForEach(AuthTab.allCases) { item in
+                    Text(item.rawValue).tag(item)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .onChange(of: tab) { _, _ in
+                error = nil
+            }
+
+            TextField("手机号或邮箱", text: $account)
+                .controlSize(.large)
+
+            SecureField(tab == .register ? "设置登录密码（至少 10 位）" : "登录密码", text: $password)
+                .controlSize(.large)
+
+            if tab == .register {
+                TextField("昵称（选填）", text: $displayName)
+            }
+
+            if smsEnabled && !trimmedAccount.contains("@") {
+                HStack(spacing: 8) {
+                    TextField(tab == .register ? "6 位短信验证码" : "短信验证码（免密登录选填）", text: $smsCode)
+                    Button(smsCooldown > 0 ? "\(smsCooldown) 秒后重发" : "获取验证码") {
+                        Task { await sendSms() }
+                    }
+                    .disabled(saving || smsCooldown > 0 || trimmedAccount.isEmpty)
+                }
+            }
+
+            if tab == .login && showTotpField {
+                TextField("两步验证码（6 位数字）", text: $totp)
+            }
+
+            if tab == .login && showOrgField {
+                TextField("企业组织标识（多组织重名账号必填）", text: $organization)
+            }
+
+            Toggle("同时将这台 Mac 绑定到我的设备列表", isOn: $bindThisMac)
+                .font(.callout)
+
+            Button {
+                Task { await submitDirectAuth() }
+            } label: {
+                HStack(spacing: 8) {
+                    if saving { ProgressView().controlSize(.small) }
+                    Text(saving ? "正在登录…" : (tab == .register ? "注册并登录" : "立即登录"))
+                        .fontWeight(.semibold)
+                }
+                .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
+            .disabled(!canSubmitDirect)
+
+            Divider().padding(.vertical, 2)
+
+            DisclosureGroup("自定义服务器 / 企业 SSO / 访问密钥", isExpanded: $showAdvanced) {
                 VStack(alignment: .leading, spacing: 10) {
-                    SecureField("控制端密钥", text: $key)
-                    HStack {
-                        Spacer()
-                        Button(saving ? "正在验证…" : "使用密钥连接") {
-                            let settings = ControllerSettings(server: trimmedServer, key: key.trimmingCharacters(in: .whitespacesAndNewlines))
-                            Task { await connect(settings) }
+                    HStack(spacing: 8) {
+                        TextField("管理服务地址", text: $server, prompt: Text(DeskAPI.defaultServer))
+                        if trimmedServer != DeskAPI.defaultServer {
+                            Button("恢复官方服务") {
+                                server = DeskAPI.defaultServer
+                            }
+                            .disabled(saving)
                         }
-                        .disabled(saving || trimmedServer.isEmpty || key.isEmpty)
+                    }
+                    HStack {
+                        Button("网页 SSO 登录并绑定") { Task { await createController() } }
+                            .disabled(saving || trimmedServer.isEmpty)
+                        Button("导入控制端配置…") { importing = true }
+                            .disabled(saving)
+                    }
+                    DisclosureGroup("使用已有控制端密钥", isExpanded: $showKeyInput) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            SecureField("控制端密钥", text: $key)
+                            HStack {
+                                Spacer()
+                                Button(saving ? "正在验证…" : "使用密钥连接") {
+                                    let settings = ControllerSettings(
+                                        server: trimmedServer,
+                                        key: key.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    )
+                                    Task { await connect(settings) }
+                                }
+                                .disabled(saving || trimmedServer.isEmpty || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(.top, 6)
                     }
                 }
                 .padding(.top, 8)
             }
+            .font(.callout)
+
             HStack {
                 Spacer()
-                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+                Button("关闭") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(saving)
             }
         }
     }
@@ -119,6 +259,74 @@ struct SettingsView: View {
 
     private var trimmedServer: String {
         server.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var trimmedAccount: String {
+        account.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var canSubmitDirect: Bool {
+        guard !saving, !trimmedServer.isEmpty, !trimmedAccount.isEmpty else { return false }
+        if tab == .register {
+            return password.count >= 10
+        }
+        return !password.isEmpty || !smsCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func refreshAuthOptions() async {
+        guard let api = try? DeskAPI(server: trimmedServer),
+              let options = try? await api.authOptions() else {
+            smsEnabled = false
+            return
+        }
+        smsEnabled = options.smsEnabled
+    }
+
+    private func sendSms() async {
+        error = nil
+        do {
+            let api = try DeskAPI(server: trimmedServer)
+            try await api.sendSmsCode(phone: trimmedAccount, purpose: tab == .register ? "register" : "login")
+            smsCooldown = 60
+        } catch {
+            self.error = error.localizedDescription
+        }
+    }
+
+    private func submitDirectAuth() async {
+        saving = true
+        error = nil
+        defer { saving = false }
+        do {
+            let outcome = try await model.authenticateDirect(
+                register: tab == .register,
+                server: trimmedServer,
+                account: trimmedAccount,
+                password: password.isEmpty ? nil : password,
+                name: displayName.trimmingCharacters(in: .whitespacesAndNewlines),
+                smsCode: smsCode.trimmingCharacters(in: .whitespacesAndNewlines),
+                totp: totp.trimmingCharacters(in: .whitespacesAndNewlines),
+                organization: organization.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                bindHost: bindThisMac
+            )
+            if let bound = outcome.hostBoundServer {
+                onHostBound?(bound)
+            }
+            dismiss()
+        } catch let deskError as DeskError {
+            switch deskError {
+            case .totpRequired(let message):
+                showTotpField = true
+                self.error = message
+            case .multipleOrganizations(let message):
+                showOrgField = true
+                self.error = message
+            default:
+                self.error = deskError.localizedDescription
+            }
+        } catch {
+            self.error = error.localizedDescription
+        }
     }
 
     private func createController() async {

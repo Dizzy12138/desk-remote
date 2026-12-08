@@ -153,7 +153,7 @@ internal sealed class DeskWindow : Form
 
         enrollLinkButton = MakeButton("粘贴登记链接", PromptEnrollmentLink);
         enroll = MakeButton("导入登记文件", ImportEnrollment);
-        controllerAccountButton = MakeButton("登录控制端账号", ManageControllerAccount);
+        controllerAccountButton = MakeButton("登录 / 注册账号", ManageControllerAccount);
         setup = MakeButton("完成 Desk Remote 设置", Initialize);
         copyDiagnostics = MakeButton("复制组网诊断", CopyDiagnostics);
         generate = MakeButton("连接密码", ShowPassword);
@@ -563,8 +563,10 @@ internal sealed class DeskWindow : Form
         enrollLinkButton.Enabled = !busy && ready && !client.Registered;
         enroll.Visible = !client.Registered;
         enroll.Enabled = !busy && ready && !client.Registered;
-        controllerAccountButton.Text = client.HasController ? "控制端账号（已登录）" : "登录控制端账号";
-        controllerAccountButton.Enabled = !busy && ready;
+        controllerAccountButton.Text = client.HasController
+            ? (string.IsNullOrWhiteSpace(client.AccountLabel) ? "账号（已登录）" : $"账号：{client.AccountLabel}")
+            : "登录 / 注册账号";
+        controllerAccountButton.Enabled = !busy;
         generate.Enabled = !busy && ready && client.Registered;
         assistance.Enabled = generate.Enabled;
         receive.Visible = !serviceActive;
@@ -754,49 +756,217 @@ internal sealed class DeskWindow : Form
     {
         if (client.HasController)
         {
+            string who = string.IsNullOrWhiteSpace(client.AccountLabel) ? "已绑定控制端" : client.AccountLabel;
             var choice = MessageBox.Show(this,
-                $"当前已登录控制端（{client.ControllerOrigin}）。\n\n是否退出当前控制端账号？",
-                "控制端账号", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+                $"当前登录账号：{who}\n服务节点：{client.ControllerOrigin}\n\n是否退出当前账号？",
+                "账号与连接设置", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
             if (choice == DialogResult.Yes)
             {
                 client.SignOutController();
                 UpdateDevices([]);
-                status.Text = "已退出控制端账号。";
+                RefreshControls();
+                status.Text = "已退出当前账号。";
             }
             return;
         }
 
-        using var dialog = new Form
-        {
-            Text = "登录控制端账号", ClientSize = new Size(520, 175),
-            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false, MinimizeBox = false
-        };
-        var serverBox = new TextBox
-        {
-            PlaceholderText = "https://desk.example.com", Width = 480,
-            Text = client.AnyOrigin ?? ""
-        };
-        var infoLabel = new Label
-        {
-            Text = "点击「打开浏览器登录」后，用你的企业账号或单点登录（SSO）批准绑定此电脑。",
-            AutoSize = true, MaximumSize = new Size(485, 0)
-        };
-        var startBtn = new Button { Text = "打开浏览器登录", DialogResult = DialogResult.OK, AutoSize = true };
-        StylePrimary(startBtn);
-        var cancelBtn = new Button { Text = "取消", DialogResult = DialogResult.Cancel, AutoSize = true };
-        var panel = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), FlowDirection = FlowDirection.TopDown };
-        panel.Controls.Add(new Label { Text = "管理服务地址：", AutoSize = true });
-        panel.Controls.Add(serverBox);
-        panel.Controls.Add(infoLabel);
-        panel.Controls.Add(Row(startBtn, cancelBtn));
-        dialog.Controls.Add(panel);
-        dialog.AcceptButton = startBtn;
-        dialog.CancelButton = cancelBtn;
+        string? ssoServerToLaunch = null;
+        DirectAuthOutcome? completedOutcome = null;
+        bool requestedBindHost = false;
 
-        if (dialog.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(serverBox.Text)) return;
+        using (var dialog = new Form
+        {
+            Text = "登录或注册 Desk Remote",
+            ClientSize = new Size(495, 360),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            Font = new Font("Segoe UI", 10),
+            BackColor = Color.White
+        })
+        {
+            var loginRadio = new RadioButton { Text = "账号登录", Checked = true, AutoSize = true, Font = new Font("Segoe UI", 10, FontStyle.Bold) };
+            var registerRadio = new RadioButton { Text = "免费注册", AutoSize = true, Font = new Font("Segoe UI", 10, FontStyle.Bold) };
+            var accountBox = new TextBox { PlaceholderText = "手机号或邮箱", Width = 445 };
+            var passwordBox = new TextBox { PlaceholderText = "登录密码", UseSystemPasswordChar = true, Width = 445 };
+            var nameBox = new TextBox { PlaceholderText = "昵称（选填）", Width = 445, Visible = false };
+            var totpBox = new TextBox { PlaceholderText = "两步验证码（6 位数字）", Width = 445, Visible = false };
+            var orgBox = new TextBox { PlaceholderText = "企业组织标识（多组织重名账号必填）", Width = 445, Visible = false };
+            var bindHostCheck = new CheckBox { Text = "同时将此电脑绑定到我的设备列表", Checked = true, AutoSize = true };
+            var errorLabel = new Label { ForeColor = Danger, AutoSize = true, MaximumSize = new Size(445, 0), Visible = false };
 
-        var draft = await client.BeginControllerSignIn(serverBox.Text);
+            var submitBtn = new Button { Text = "立即登录", AutoSize = true };
+            StylePrimary(submitBtn);
+            var cancelBtn = new Button { Text = "取消", DialogResult = DialogResult.Cancel, AutoSize = true };
+            var advancedToggle = new Button { Text = "自定义服务器 / 企业 SSO…", AutoSize = true };
+
+            var advancedPanel = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false,
+                Margin = new Padding(0, 6, 0, 0),
+                Visible = false
+            };
+            var serverBox = new TextBox
+            {
+                PlaceholderText = DeskClient.OfficialServer,
+                Width = 445,
+                Text = (client.AnyOrigin ?? DeskClient.OfficialServer).TrimEnd('/')
+            };
+            var resetServerBtn = new Button { Text = "恢复官方服务器", AutoSize = true };
+            resetServerBtn.Click += (_, _) => serverBox.Text = DeskClient.OfficialServer;
+            var ssoBtn = new Button { Text = "网页 SSO 授权登录", AutoSize = true };
+            advancedPanel.Controls.Add(new Label { Text = "服务器地址（默认无需修改）：", AutoSize = true, ForeColor = Muted });
+            advancedPanel.Controls.Add(serverBox);
+            advancedPanel.Controls.Add(Row(ssoBtn, resetServerBtn));
+
+            void UpdateModeUi()
+            {
+                bool isRegister = registerRadio.Checked;
+                passwordBox.PlaceholderText = isRegister ? "设置登录密码（至少 10 位）" : "登录密码";
+                nameBox.Visible = isRegister;
+                if (isRegister)
+                {
+                    totpBox.Visible = false;
+                    orgBox.Visible = false;
+                }
+                submitBtn.Text = isRegister ? "注册并登录" : "立即登录";
+                errorLabel.Visible = false;
+            }
+
+            loginRadio.CheckedChanged += (_, _) => UpdateModeUi();
+            registerRadio.CheckedChanged += (_, _) => UpdateModeUi();
+            advancedToggle.Click += (_, _) => advancedPanel.Visible = !advancedPanel.Visible;
+
+            ssoBtn.Click += (_, _) =>
+            {
+                if (string.IsNullOrWhiteSpace(serverBox.Text)) return;
+                ssoServerToLaunch = serverBox.Text.Trim();
+                dialog.DialogResult = DialogResult.Retry;
+                dialog.Close();
+            };
+
+            submitBtn.Click += async (_, _) =>
+            {
+                errorLabel.Visible = false;
+                string rawServer = string.IsNullOrWhiteSpace(serverBox.Text) ? DeskClient.OfficialServer : serverBox.Text.Trim();
+                string rawAccount = accountBox.Text.Trim();
+                string rawPassword = passwordBox.Text;
+                bool isRegister = registerRadio.Checked;
+
+                if (string.IsNullOrEmpty(rawAccount))
+                {
+                    errorLabel.Text = "请输入手机号或邮箱地址。";
+                    errorLabel.Visible = true;
+                    return;
+                }
+                if (isRegister && rawPassword.Length < 10)
+                {
+                    errorLabel.Text = "注册密码至少需要 10 位字符。";
+                    errorLabel.Visible = true;
+                    return;
+                }
+                if (!isRegister && string.IsNullOrEmpty(rawPassword))
+                {
+                    errorLabel.Text = "请输入登录密码。";
+                    errorLabel.Visible = true;
+                    return;
+                }
+
+                submitBtn.Enabled = false;
+                submitBtn.Text = "正在登录…";
+                try
+                {
+                    requestedBindHost = bindHostCheck.Checked;
+                    completedOutcome = await client.DirectAuthenticate(
+                        register: isRegister,
+                        serverInput: rawServer,
+                        account: rawAccount,
+                        password: rawPassword,
+                        name: nameBox.Text,
+                        smsCode: null,
+                        totp: totpBox.Visible ? totpBox.Text : null,
+                        organization: orgBox.Visible ? orgBox.Text : null,
+                        bindHost: requestedBindHost
+                    );
+                    dialog.DialogResult = DialogResult.OK;
+                    dialog.Close();
+                }
+                catch (DeskApiException apiEx)
+                {
+                    if (apiEx.Code == "TOTP_REQUIRED") totpBox.Visible = true;
+                    if (apiEx.Code == "MULTIPLE_ORGANIZATIONS") orgBox.Visible = true;
+                    errorLabel.Text = apiEx.Message;
+                    errorLabel.Visible = true;
+                }
+                catch (Exception ex)
+                {
+                    errorLabel.Text = ex.Message;
+                    errorLabel.Visible = true;
+                }
+                finally
+                {
+                    if (!dialog.IsDisposed)
+                    {
+                        submitBtn.Enabled = true;
+                        submitBtn.Text = registerRadio.Checked ? "注册并登录" : "立即登录";
+                    }
+                }
+            };
+
+            var root = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                Padding = new Padding(18),
+                FlowDirection = FlowDirection.TopDown,
+                WrapContents = false
+            };
+            root.Controls.Add(Row(loginRadio, registerRadio));
+            root.Controls.Add(new Label { Text = "支持手机号或邮箱直接登录/注册，自动同步你的设备：", AutoSize = true, ForeColor = Muted });
+            root.Controls.Add(accountBox);
+            root.Controls.Add(passwordBox);
+            root.Controls.Add(nameBox);
+            root.Controls.Add(totpBox);
+            root.Controls.Add(orgBox);
+            root.Controls.Add(bindHostCheck);
+            root.Controls.Add(errorLabel);
+            root.Controls.Add(Row(submitBtn, advancedToggle, cancelBtn));
+            root.Controls.Add(advancedPanel);
+
+            dialog.Controls.Add(root);
+            dialog.AcceptButton = submitBtn;
+            dialog.CancelButton = cancelBtn;
+
+            var modalResult = dialog.ShowDialog(this);
+            if (modalResult == DialogResult.OK && completedOutcome is not null)
+            {
+                if (requestedBindHost && !Installation.Ready)
+                {
+                    await Initialize();
+                }
+                if (client.Registered)
+                {
+                    await RefreshLocalDeviceState();
+                }
+                UpdateDevices(await client.Devices());
+                await RefreshVersionInfo();
+                RefreshControls();
+                nextHostTick = default;
+                status.Text = $"已登录 {completedOutcome.User.DisplayAccount}，设备列表已同步。";
+                return;
+            }
+            if (modalResult != DialogResult.Retry || string.IsNullOrWhiteSpace(ssoServerToLaunch))
+            {
+                return;
+            }
+        }
+
+        var draft = await client.BeginControllerSignIn(ssoServerToLaunch);
         Process.Start(new ProcessStartInfo(draft.ApprovalUrl.AbsoluteUri) { UseShellExecute = true });
 
         using var waitCts = new CancellationTokenSource();
@@ -845,6 +1015,7 @@ internal sealed class DeskWindow : Form
         {
             UpdateDevices(await client.Devices());
             await RefreshVersionInfo();
+            RefreshControls();
             status.Text = "控制端账号已绑定，可访问授权给你的设备。";
         }
     }
@@ -1169,7 +1340,7 @@ internal sealed class DeskWindow : Form
     private async Task Connect(string? deviceID)
     {
         if (!client.HasController)
-            throw new InvalidOperationException("请先点「登录控制端账号」绑定你的企业账号。");
+            throw new InvalidOperationException("请先点「登录 / 注册账号」使用手机号或邮箱登录。");
         string remoteCode = code.Text.Trim();
         string remotePassword = password.Text.Trim();
         if (deviceID is null && (remoteCode.Length != 9 || !remoteCode.All(char.IsAsciiDigit) || remotePassword.Length == 0))

@@ -272,7 +272,13 @@ private struct ControllerView: View {
         }) { panel in
             switch panel {
             case .settings:
-                SettingsView(model: model, suggestedServer: hostMonitor.hostServer)
+                SettingsView(model: model, suggestedServer: hostMonitor.hostServer) { srv in
+                    hostMonitor.hostServer = srv
+                    Task {
+                        await hostMonitor.reload()
+                        await model.refresh()
+                    }
+                }
             case .setup:
                 HostSetupView(suggestedServer: model.settings?.server ?? hostMonitor.hostServer) { srv in
                     hostMonitor.hostServer = srv
@@ -355,7 +361,10 @@ private struct ControllerView: View {
                 if model.activeDevice != nil { Button("断开远控", action: model.disconnect) }
             }
             Button { panel = .settings } label: {
-                Label("控制端账号", systemImage: model.settings == nil ? "person.crop.circle.badge.plus" : "gearshape")
+                Label(
+                    model.accountDisplayName ?? (model.settings == nil ? "登录 / 注册" : "账号设置"),
+                    systemImage: model.settings == nil ? "person.crop.circle.badge.plus" : "person.crop.circle.fill"
+                )
             }
             .disabled(model.activeDevice != nil || (model.busy && model.waitingConsentLease == nil))
         }
@@ -553,13 +562,11 @@ private struct ControllerView: View {
                 ProgressView("正在登记本机").frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if model.settings == nil {
                 ContentUnavailableView {
-                    Label("登录控制端以远控其他设备", systemImage: "person.badge.key")
+                    Label("登录账号以开始远程控制", systemImage: "person.badge.key")
                 } description: {
-                    Text(hostMonitor.localDevice != nil
-                         ? "本机已完成被控登记。如需从这台电脑远控其他设备，请登录你的企业账号绑定控制端。"
-                         : "使用企业账号或单点登录绑定这台控制端，访问授权给你的设备。")
+                    Text("支持使用手机号或邮箱直接注册登录，无需手动配置服务器；勾选绑定本机即可跨设备一键远控。")
                 } actions: {
-                    Button("登录控制端账号") { panel = .settings }
+                    Button("手机号 / 邮箱登录") { panel = .settings }
                         .buttonStyle(.borderedProminent)
                 }
             } else {

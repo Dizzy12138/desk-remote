@@ -40,8 +40,11 @@ async function sessionSummary(app, context) {
     FROM organizations o JOIN users u ON u.org_id = o.id WHERE u.id = $1
   `, [context.userId]);
   const { hasPassword, ...organization } = org;
+  const displayEmail = typeof context.email === 'string' && context.email.endsWith('@phone.deskremote.local')
+    ? null
+    : context.email;
   return {
-    user: { id: context.userId, email: context.email, name: context.name, role: context.role,
+    user: { id: context.userId, email: displayEmail, phone: context.phone ?? null, name: context.name, role: context.role,
       totpEnabled: context.totpEnabled, hasPassword },
     organization, csrf: context.csrf, restricted: context.restricted, method: context.method,
   };

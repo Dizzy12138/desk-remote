@@ -42,7 +42,7 @@ export async function webSession(app, request, { allowRestricted = false } = {})
   const timestamp = now();
   const row = await one(db, `
     SELECT s.token_hash, s.csrf, s.restricted, s.method, s.last_seen_at, s.expires_at,
-           u.id AS user_id, u.org_id, u.email, u.name, u.role, u.totp_enabled
+           u.id AS user_id, u.org_id, u.email, u.phone, u.name, u.role, u.totp_enabled
     FROM web_sessions s JOIN users u ON u.id = s.user_id JOIN organizations o ON o.id = u.org_id
     WHERE s.token_hash = $1 AND NOT u.disabled AND NOT o.disabled
   `, [hash(value)]);
@@ -63,7 +63,7 @@ export async function webSession(app, request, { allowRestricted = false } = {})
   }
   return {
     kind: 'user', actorType: 'user', actorId: row.user_id, userId: row.user_id, orgId: row.org_id, role: row.role,
-    email: row.email, name: row.name, csrf: row.csrf, restricted: row.restricted, method: row.method,
+    email: row.email, phone: row.phone ?? null, name: row.name, csrf: row.csrf, restricted: row.restricted, method: row.method,
     totpEnabled: row.totp_enabled, sessionHash: row.token_hash,
   };
 }

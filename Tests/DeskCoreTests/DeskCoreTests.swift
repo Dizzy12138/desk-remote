@@ -63,3 +63,21 @@ import Testing
     #expect(primary.displayName == "主显示器 (3840×2160 · 主屏)")
     #expect(secondary.displayName == "显示器 2 (2560×1440)")
 }
+
+@Test func validatesBuiltInDefaultServerAndDecodesDirectAuth() throws {
+    _ = try DeskAPI(server: DeskAPI.defaultServer)
+    #expect(DeskAPI.pinnedBootstrapCertSHA256.count == 64)
+    let sample = """
+    {
+      "restricted": false,
+      "user": { "id": "u1", "email": null, "phone": "+8613800138000", "name": "手机用户 138****8000", "role": "owner" },
+      "organization": { "id": "o1", "name": "我的空间", "slug": "u-1234567890" },
+      "controller": { "id": "c1", "name": "Mac", "key": "secret-key", "server": "https://183.195.251.174:44205" },
+      "hostEnrollment": { "ticket": "t1", "link": "deskremote://enroll?server=https%3A%2F%2F183.195.251.174%3A44205&ticket=t1&mode=deploy", "expires": 1700000000000, "server": "https://183.195.251.174:44205" }
+    }
+    """
+    let decoded = try JSONDecoder().decode(DeskDirectAuthResult.self, from: Data(sample.utf8))
+    #expect(decoded.user.displayAccount == "+8613800138000")
+    #expect(decoded.controller?.key == "secret-key")
+    #expect(decoded.hostEnrollment?.ticket == "t1")
+}

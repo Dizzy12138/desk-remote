@@ -15,6 +15,7 @@ import { normalizeNetworkProvider } from './providers/headscale.mjs';
 import { createMailer } from './providers/mailer.mjs';
 import { createOidcClient } from './providers/oidc.mjs';
 import { createClusterBus } from './providers/redis.mjs';
+import { createSmsProvider } from './providers/sms.mjs';
 import { createMetrics } from './services/metrics.mjs';
 import { createPolicyPublisher } from './services/policy.mjs';
 import { sweepSessions } from './services/sessions.mjs';
@@ -24,6 +25,7 @@ import adminRoutes from './routes/admin.mjs';
 import billingRoutes from './routes/billing.mjs';
 import clientRoutes from './routes/client.mjs';
 import controllerRoutes from './routes/controller.mjs';
+import directAuthRoutes from './routes/direct-auth.mjs';
 import eventRoutes from './routes/events.mjs';
 import experienceRoutes, { sweepSessionFiles } from './routes/experience.mjs';
 import groupRoutes from './routes/groups.mjs';
@@ -85,7 +87,7 @@ const adminHeaders = {
  */
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, redisUrl = null,
   redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, mailer = null, mailWebhookUrl = null,
-  mailWebhookToken = null, mailFrom = null, allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
+  mailWebhookToken = null, mailFrom = null, sms = null, allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
   region = 'cn', compliance = {}, fileSpoolDir = null, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
   publicUrl = null, oidcAllowPrivate = false, oidcFetch = fetch, productName = 'Desk Remote', clientReleases = {} }) {
@@ -116,6 +118,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     fromAddress: mailFrom ?? 'noreply@deskremote.example.com',
     log: app.log,
   });
+  const resolvedSms = sms ?? createSmsProvider({ log: app.log });
 
   app.decorate('desk', {
     db,
@@ -123,6 +126,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     bus,
     metrics,
     mailer: resolvedMailer,
+    sms: resolvedSms,
     fileSpoolDir: resolvedSpoolDir,
     now,
     adminHash: Buffer.from(hash(adminKey), 'hex'),
@@ -233,6 +237,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   await app.register(publicRoutes);
   await app.register(clientRoutes);
   await app.register(accountRoutes);
+  await app.register(directAuthRoutes);
   await app.register(oidcRoutes);
   await app.register(meRoutes);
   await app.register(userRoutes);

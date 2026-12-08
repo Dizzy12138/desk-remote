@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Security
 
 public enum DeskClientInfo {
     public static let version = "1.0.0"
@@ -322,10 +323,62 @@ public struct DeskDeviceRegistration: Codable, Sendable {
     }
 }
 
+public struct DeskAuthOptions: Decodable, Equatable, Sendable {
+    public let allowSelfSignup: Bool
+    public let emailPassword: Bool
+    public let phonePassword: Bool
+    public let smsEnabled: Bool
+    public let smsProvider: String?
+}
+
+public struct DeskDirectUser: Decodable, Equatable, Sendable {
+    public let id: String
+    public let email: String?
+    public let phone: String?
+    public let name: String
+    public let role: String
+
+    public var displayAccount: String {
+        if let phone, !phone.isEmpty { return phone }
+        if let email, !email.isEmpty { return email }
+        return name
+    }
+}
+
+public struct DeskDirectOrganization: Decodable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let slug: String
+}
+
+public struct DeskProvisionedController: Decodable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let key: String
+    public let server: String
+}
+
+public struct DeskHostEnrollmentTicket: Decodable, Equatable, Sendable {
+    public let ticket: String
+    public let link: String
+    public let expires: Double
+    public let server: String
+}
+
+public struct DeskDirectAuthResult: Decodable, Sendable {
+    public let restricted: Bool?
+    public let user: DeskDirectUser
+    public let organization: DeskDirectOrganization
+    public let controller: DeskProvisionedController?
+    public let hostEnrollment: DeskHostEnrollmentTicket?
+}
+
 public enum DeskError: LocalizedError {
     case invalidServer
     case invalidAddress
     case unauthorized(String)
+    case totpRequired(String)
+    case multipleOrganizations(String)
     case upgradeRequired(String)
     case response(String, status: Int? = nil)
 
@@ -333,7 +386,12 @@ public enum DeskError: LocalizedError {
         switch self {
         case .invalidServer: "请输入 HTTPS 管理地址。本机调试可以使用 http://127.0.0.1:8787。"
         case .invalidAddress: "设备没有可用的私网 IPv4 地址。"
-        case .unauthorized(let message), .upgradeRequired(let message), .response(let message, _): message
+        case .unauthorized(let message),
+             .totpRequired(let message),
+             .multipleOrganizations(let message),
+             .upgradeRequired(let message),
+             .response(let message, _):
+            message
         }
     }
 }
@@ -344,6 +402,30 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
         completionHandler(nil)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+              let trust = challenge.protectionSpace.serverTrust,
+              DeskAPI.pinnedBootstrapHosts.contains(challenge.protectionSpace.host.lowercased()),
+              let chain = SecTrustCopyCertificateChain(trust),
+              CFArrayGetCount(chain) > 0,
+              let rawLeaf = CFArrayGetValueAtIndex(chain, 0) else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        let leaf = Unmanaged<SecCertificate>.fromOpaque(rawLeaf).takeUnretainedValue()
+        let der = SecCertificateCopyData(leaf) as Data
+        let digest = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+        if digest == DeskAPI.pinnedBootstrapCertSHA256 {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
     }
 }
 
@@ -360,10 +442,19 @@ public struct DeskHostEventPayload: Decodable, Sendable {
 }
 
 public struct DeskAPI: Sendable {
+    public static let defaultServer = "https://183.195.251.174:44205"
+    public static let pinnedBootstrapCertSHA256 = "8e49cef6ad530a03404adf384f34e53d995f48ec42a4e9a4cc450e35f093b47c"
+    public static let pinnedBootstrapHosts: Set<String> = [
+        "183.195.251.174",
+        "remote.aifansuper.com",
+        "mesh.remote.aifansuper.com",
+        "derp.remote.aifansuper.com",
+    ]
+
     private static let session: URLSession = {
         let settings = URLSessionConfiguration.ephemeral
-        settings.timeoutIntervalForRequest = 5
-        settings.timeoutIntervalForResource = 8
+        settings.timeoutIntervalForRequest = 12
+        settings.timeoutIntervalForResource = 20
         return URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
@@ -386,6 +477,57 @@ public struct DeskAPI: Sendable {
         }
         self.baseURL = baseURL
         self.key = key
+    }
+
+    public func authOptions() async throws -> DeskAuthOptions {
+        try await request("v1/auth/options")
+    }
+
+    public func sendSmsCode(phone: String, purpose: String) async throws {
+        let _: OK = try await request("v1/auth/sms/send", method: "POST", body: [
+            "phone": phone,
+            "purpose": purpose,
+        ])
+    }
+
+    public func directRegister(
+        account: String,
+        password: String,
+        name: String? = nil,
+        smsCode: String? = nil,
+        controllerName: String,
+        bindHost: Bool
+    ) async throws -> DeskDirectAuthResult {
+        var body: [String: any Sendable] = [
+            "account": account,
+            "password": password,
+            "controllerName": controllerName,
+            "bindHost": bindHost,
+        ]
+        if let name, !name.isEmpty { body["name"] = name }
+        if let smsCode, !smsCode.isEmpty { body["smsCode"] = smsCode }
+        return try await request("v1/auth/direct/register", method: "POST", body: body)
+    }
+
+    public func directLogin(
+        account: String,
+        password: String? = nil,
+        smsCode: String? = nil,
+        totp: String? = nil,
+        organization: String? = nil,
+        controllerName: String,
+        bindHost: Bool
+    ) async throws -> DeskDirectAuthResult {
+        var body: [String: any Sendable] = [
+            "account": account,
+            "controllerName": controllerName,
+            "bindHost": bindHost,
+        ]
+        if let password, !password.isEmpty { body["password"] = password }
+        if let smsCode, !smsCode.isEmpty { body["smsCode"] = smsCode }
+        if let totp, !totp.isEmpty { body["totp"] = totp }
+        if let organization, !organization.isEmpty { body["organization"] = organization }
+        return try await request("v1/auth/direct/login", method: "POST", body: body)
     }
 
     public func devices() async throws -> [DeskDevice] {
@@ -763,8 +905,10 @@ public struct DeskAPI: Sendable {
         guard let http = response as? HTTPURLResponse else { throw DeskError.response("无法读取服务响应。") }
         let decoder = JSONDecoder()
         guard (200..<300).contains(http.statusCode) else {
-            let message = (try? decoder.decode(ServerMessage.self, from: data))?.message
-                ?? "服务请求失败（\(http.statusCode)）。"
+            let decoded = try? decoder.decode(ServerMessage.self, from: data)
+            let message = decoded?.message ?? "服务请求失败（\(http.statusCode)）。"
+            if decoded?.code == "TOTP_REQUIRED" { throw DeskError.totpRequired(message) }
+            if decoded?.code == "MULTIPLE_ORGANIZATIONS" { throw DeskError.multipleOrganizations(message) }
             if http.statusCode == 401 { throw DeskError.unauthorized(message) }
             if http.statusCode == 426 { throw DeskError.upgradeRequired(message) }
             throw DeskError.response(message, status: http.statusCode)

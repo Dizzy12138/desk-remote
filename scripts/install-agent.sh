@@ -29,6 +29,8 @@ if [[ ${1:-} == --finish-registration ]]; then
     "$destination" finish-registration
 elif [[ ${1:-} == --url && $# -eq 2 ]]; then
     "$destination" setup-url "$2"
+elif [[ ${1:-} == --rebind-url && $# -eq 2 ]]; then
+    "$destination" setup-url --rebind "$2"
 elif [[ ${1:-} == --managed ]]; then
     "$destination" setup-managed
 elif [[ $# -gt 0 ]]; then
