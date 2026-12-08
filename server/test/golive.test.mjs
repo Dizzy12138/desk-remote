@@ -67,6 +67,27 @@ test('render-k3s-config.mjs and bootstrap-k3s.sh --dry-run generate 0600 manifes
   ]);
   const secondEnv = await readFile(join(cnOut, 'credentials.env'), 'utf8');
   assert.equal(secondEnv, firstEnv);
+
+  // Re-running with custom non-443 public NAT port (--https-port 44205 --stun-port -1) preserves keys and updates URLs/DERP map
+  const { stdout: customOut } = await execFileAsync(process.execPath, [
+    join(repoRoot, 'scripts/render-k3s-config.mjs'),
+    '--region', 'cn',
+    '--domain', 'cn.deskremote.cn',
+    '--https-port', '44205',
+    '--stun-port', '-1',
+    '--derp-ipv4', '183.195.251.174',
+    '--output', cnOut,
+  ]);
+  const customParsed = JSON.parse(customOut);
+  assert.equal(customParsed.httpsPort, 44205);
+  assert.equal(customParsed.stunPort, -1);
+  assert.equal(customParsed.endpoints.adminConsole, 'https://cn.deskremote.cn:44205/admin');
+  assert.equal(customParsed.endpoints.meshServer, 'https://mesh.cn.deskremote.cn:44205');
+  const customHs = await readFile(join(cnOut, 'headscale-config.yaml'), 'utf8');
+  assert.match(customHs, /server_url: https:\/\/mesh\.cn\.deskremote\.cn:44205/);
+  assert.match(customHs, /derpport: 44205/);
+  assert.match(customHs, /stunport: -1/);
+  assert.match(customHs, /ipv4: "183\.195\.251\.174"/);
 });
 
 test('loadtest-hosted.mjs executes full smoke + concurrent multi-device H6 session benchmark and cleans up tenant', async context => {

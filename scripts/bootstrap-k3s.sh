@@ -96,7 +96,7 @@ while [[ $# -gt 0 ]]; do
       usage
       exit 0
       ;;
-    --mesh-domain|--derp-domain|--extra-derp|--base-domain|--replicas|--image|--tls-secret|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--allow-self-signup)
+    --mesh-domain|--derp-domain|--extra-derp|--https-port|--stun-port|--derp-ipv4|--base-domain|--replicas|--image|--tls-secret|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--allow-self-signup)
       RENDER_ARGS+=("$1" "$2")
       shift 2
       ;;

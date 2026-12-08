@@ -36,6 +36,9 @@ function parseArgs(argv) {
     derpDomain: '',
     baseDomain: '',
     extraDerps: [],
+    httpsPort: 443,
+    stunPort: 3478,
+    derpIpv4: '',
     replicas: null,
     image: 'ghcr.io/dizzy12138/desk-remote-server:1.0.0',
     tlsSecret: '',
@@ -67,6 +70,9 @@ function parseArgs(argv) {
       case '--derp-domain': opts.derpDomain = next().trim().toLowerCase(); break;
       case '--base-domain': opts.baseDomain = next().trim().toLowerCase(); break;
       case '--extra-derp': opts.extraDerps.push(next().trim().toLowerCase()); break;
+      case '--https-port': opts.httpsPort = Number(next()); break;
+      case '--stun-port': opts.stunPort = Number(next()); break;
+      case '--derp-ipv4': opts.derpIpv4 = next().trim(); break;
       case '--replicas': opts.replicas = Number(next()); break;
       case '--image': opts.image = next().trim(); break;
       case '--tls-secret': opts.tlsSecret = next().trim(); break;
@@ -105,6 +111,9 @@ function printHelp() {
   --mesh-domain <host>          Headscale 协调域名（默认 mesh.<domain>）
   --derp-domain <host>          本区主 DERP 中继域名（默认 derp.<domain>）
   --extra-derp <host>           追加同区域备用 DERP 域名（可多次传入，如国内多线云主机）
+  --https-port <1..65535>       公网 HTTPS 映射端口（默认 443，支持非标公网 NAT 端口如 44205）
+  --stun-port <-1|1..65535>     公网 DERP STUN UDP 端口（默认 3478；未映射 UDP 时传 -1 禁用 STUN）
+  --derp-ipv4 <ip>              可选指定主 DERP 节点公网 IPv4（避免 DNS 尚未生效时中继解析失败）
   --base-domain <host>          组织专属子域根域名（例如 deskremote.cn -> <slug>.deskremote.cn）
   --replicas <N>                desk-api Pod 副本数（默认 cn=3, global=2）
   --image <repo:tag>            服务端镜像（默认 ghcr.io/dizzy12138/desk-remote-server:1.0.0）
@@ -165,6 +174,21 @@ function main() {
   for (const h of [meshDomain, derpDomain, ...opts.extraDerps]) {
     if (!validHostname(h)) throw new Error(`域名格式无效：${h}`);
   }
+  if (!Number.isInteger(opts.httpsPort) || opts.httpsPort < 1 || opts.httpsPort > 65535) {
+    throw new Error('--https-port 必须为 1..65535 之间的整数');
+  }
+  const stunPort = opts.stunPort === 0 ? -1 : opts.stunPort;
+  if (!Number.isInteger(stunPort) || (stunPort !== -1 && (stunPort < 1 || stunPort > 65535))) {
+    throw new Error('--stun-port 必须为 -1（禁用 STUN）或 1..65535 之间的整数');
+  }
+  if (opts.derpIpv4 && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(opts.derpIpv4)) {
+    throw new Error('--derp-ipv4 必须为有效的 IPv4 地址');
+  }
+
+  const portSuffix = opts.httpsPort === 443 ? '' : `:${opts.httpsPort}`;
+  const publicOrigin = `https://${opts.domain}${portSuffix}`;
+  const meshOrigin = `https://${meshDomain}${portSuffix}`;
+  const derpOrigin = `https://${derpDomain}${portSuffix}`;
 
   const replicas = Number.isInteger(opts.replicas) && opts.replicas >= 1
     ? opts.replicas
@@ -192,7 +216,7 @@ function main() {
   const databaseUrl = `postgres://desk:${encodeURIComponent(pgPassword)}@desk-postgres:5432/desk`;
   const shardsJson = JSON.stringify({
     default: {
-      url: `https://${meshDomain}`,
+      url: meshOrigin,
       internalUrl: 'http://desk-headscale:8080',
       user: 'desk-infra',
       apiKey: headscaleApiKey,
@@ -244,9 +268,9 @@ function main() {
     `          - name: ${yamlQuote(`${regionCode}-${idx + 1}`)}`,
     `            regionid: ${regionId}`,
     `            hostname: ${yamlQuote(host)}`,
-    '            stunport: 3478',
-    '            derpport: 443',
-    '            ipv4: ""',
+    `            stunport: ${stunPort}`,
+    `            derpport: ${opts.httpsPort}`,
+    `            ipv4: ${yamlQuote(idx === 0 ? opts.derpIpv4 : '')}`,
     '            ipv6: ""',
   ].join('\n')).join('\n');
 
@@ -258,7 +282,7 @@ metadata:
   namespace: desk-remote
 data:
   config.yaml: |
-    server_url: https://${meshDomain}
+    server_url: ${meshOrigin}
     listen_addr: 0.0.0.0:8080
     metrics_listen_addr: 0.0.0.0:9090
     grpc_listen_addr: 127.0.0.1:50443
@@ -333,7 +357,7 @@ spec:
             - name: DESK_REGION
               value: ${yamlQuote(opts.region)}
             - name: DESK_PUBLIC_URL
-              value: ${yamlQuote(`https://${opts.domain}`)}
+              value: ${yamlQuote(publicOrigin)}
             - name: DESK_REDIS_PREFIX
               value: ${yamlQuote(`desk-${opts.region}`)}
 ---
@@ -359,6 +383,11 @@ metadata:
   name: desk-ingress
   namespace: desk-remote
 spec:
+  defaultBackend:
+    service:
+      name: desk-api
+      port:
+        name: http
   tls:
     - hosts:
         - ${yamlQuote(opts.domain)}
@@ -396,6 +425,15 @@ spec:
                 name: desk-derp
                 port:
                   name: derp-https
+    - http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-api
+                port:
+                  name: http
 `;
   writePrivateFile(resolve(outDir, 'patch-live.yaml'), patchLiveYaml);
 
@@ -418,13 +456,15 @@ patches:
   const credentialsEnv = [
     `# Desk Remote (${opts.region}) 生产环境核心凭据 — 请立即备份至企业密码库，切勿提交到 Git`,
     `DESK_REGION=${opts.region}`,
-    `DESK_PUBLIC_URL=https://${opts.domain}`,
-    `DESK_ADMIN_CONSOLE_URL=https://${opts.domain}/admin`,
-    `DESK_PLATFORM_CONSOLE_URL=https://${opts.domain}/admin#platform`,
-    `DESK_MOBILE_URL=https://${opts.domain}/mobile`,
-    `DESK_STATUS_URL=https://${opts.domain}/status`,
-    `DESK_MESH_URL=https://${meshDomain}`,
-    `DESK_DERP_URL=https://${derpDomain}`,
+    `DESK_PUBLIC_URL=${publicOrigin}`,
+    `DESK_ADMIN_CONSOLE_URL=${publicOrigin}/admin`,
+    `DESK_PLATFORM_CONSOLE_URL=${publicOrigin}/admin#platform`,
+    `DESK_MOBILE_URL=${publicOrigin}/mobile`,
+    `DESK_STATUS_URL=${publicOrigin}/status`,
+    `DESK_MESH_URL=${meshOrigin}`,
+    `DESK_DERP_URL=${derpOrigin}`,
+    `DESK_HTTPS_PORT=${opts.httpsPort}`,
+    `DESK_STUN_PORT=${stunPort}`,
     `DESK_TLS_SECRET=${tlsSecret}`,
     `POSTGRES_PASSWORD=${pgPassword}`,
     `DESK_ADMIN_KEY=${adminKey}`,
@@ -440,14 +480,16 @@ patches:
   console.log(JSON.stringify({
     ok: true,
     region: opts.region,
+    httpsPort: opts.httpsPort,
+    stunPort,
     outputDir: outDir,
     endpoints: {
-      adminConsole: `https://${opts.domain}/admin`,
-      platformOps: `https://${opts.domain}/admin#platform`,
-      mobileWorkspace: `https://${opts.domain}/mobile`,
-      statusPage: `https://${opts.domain}/status`,
-      meshServer: `https://${meshDomain}`,
-      derpRelay: `https://${derpDomain}`,
+      adminConsole: `${publicOrigin}/admin`,
+      platformOps: `${publicOrigin}/admin#platform`,
+      mobileWorkspace: `${publicOrigin}/mobile`,
+      statusPage: `${publicOrigin}/status`,
+      meshServer: meshOrigin,
+      derpRelay: derpOrigin,
     },
     files: [
       'kustomization.yaml',
