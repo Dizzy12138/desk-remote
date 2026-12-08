@@ -53,6 +53,7 @@ async function main(environment) {
       icpNumber: environment.DESK_ICP_NUMBER || null,
       psbNumber: environment.DESK_PSB_NUMBER || null,
     },
+    fileSpoolDir: environment.DESK_FILE_SPOOL_DIR || null,
     logger: environment.DESK_LOG_LEVEL === 'silent' ? false : { level: environment.DESK_LOG_LEVEL ?? 'info' },
     trustProxy: trustProxy(environment.DESK_TRUST_PROXY),
     defaultOrgName: environment.DESK_DEFAULT_ORG_NAME ?? 'Default',
@@ -61,7 +62,7 @@ async function main(environment) {
     oidcAllowPrivate: environment.DESK_OIDC_ALLOW_PRIVATE === 'true',
     clientReleases: {
       enabled: environment.DESK_UPDATE_ENABLED !== 'false',
-      latestVersion: environment.DESK_CLIENT_LATEST_VERSION || '0.8.0',
+      latestVersion: environment.DESK_CLIENT_LATEST_VERSION || '1.0.0',
       minVersion: environment.DESK_CLIENT_MIN_VERSION || '0.6.0',
       macosDownloadUrl: environment.DESK_MACOS_DOWNLOAD_URL || null,
       windowsDownloadUrl: environment.DESK_WINDOWS_DOWNLOAD_URL || null,

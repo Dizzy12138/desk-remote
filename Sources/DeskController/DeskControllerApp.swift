@@ -217,6 +217,9 @@ private struct ControllerView: View {
                 if let active = hostMonitor.localDevice?.activeSession {
                     activeHostBanner(active)
                 }
+                if model.activeLease != nil {
+                    activeControllerToolbar
+                }
                 if let info = statusBanner {
                     infoBanner(info)
                 }
@@ -434,6 +437,83 @@ private struct ControllerView: View {
         }
         .padding(12)
         .background(Color.green.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private var activeControllerToolbar: some View {
+        HStack(spacing: 10) {
+            Label("远控工具栏", systemImage: "slider.horizontal.3")
+                .font(.callout.weight(.semibold))
+            if model.activeDisplays.count > 1 {
+                Picker("显示器", selection: Binding(
+                    get: { model.selectedDisplayIndex },
+                    set: { idx in Task { await model.switchRemoteDisplay(idx) } }
+                )) {
+                    ForEach(model.activeDisplays) { disp in
+                        Text(disp.displayName).tag(disp.index)
+                    }
+                }
+                .fixedSize()
+            }
+            Spacer()
+            if model.activeCapabilities?.clipboard != false {
+                Button("发送剪贴板") {
+                    guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+                        model.sessionError = "本机剪贴板暂无可同步的文本。"
+                        return
+                    }
+                    Task {
+                        do {
+                            try await model.pushLocalClipboard(text: text)
+                            statusBanner = "已同步本机剪贴板到远端。"
+                        } catch { model.sessionError = error.localizedDescription }
+                    }
+                }
+                Button("拉取剪贴板") {
+                    Task {
+                        do {
+                            if let remoteText = try await model.pullRemoteClipboard(), !remoteText.isEmpty {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(remoteText, forType: .string)
+                                statusBanner = "已将远端剪贴板复制到本机。"
+                            } else {
+                                statusBanner = "远端剪贴板暂无新内容。"
+                            }
+                        } catch { model.sessionError = error.localizedDescription }
+                    }
+                }
+            }
+            if model.activeCapabilities?.fileTransfer != false {
+                Button("发送文件…") {
+                    let picker = NSOpenPanel()
+                    picker.canChooseFiles = true
+                    picker.canChooseDirectories = false
+                    picker.allowsMultipleSelection = false
+                    if picker.runModal() == .OK, let url = picker.url {
+                        Task {
+                            do {
+                                let sent = try await model.sendFileToRemote(url)
+                                statusBanner = "已发送文件「\(sent.name)」（SHA-256 已校验）。"
+                            } catch { model.sessionError = error.localizedDescription }
+                        }
+                    }
+                }
+                Button("接收远端文件") {
+                    Task {
+                        do {
+                            let downloads = URL.homeDirectory.appending(path: "Downloads/DeskRemote")
+                            if let saved = try await model.downloadLatestRemoteFile(into: downloads) {
+                                statusBanner = "已保存远端文件至 \(saved.path)。"
+                            } else {
+                                statusBanner = "当前会话暂无可接收的远端文件。"
+                            }
+                        } catch { model.sessionError = error.localizedDescription }
+                    }
+                }
+            }
+        }
+        .controlSize(.small)
+        .padding(12)
+        .background(Self.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
     }
 
     private func infoBanner(_ text: String) -> some View {

@@ -14,7 +14,8 @@ const codeFailures = 30;
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
 
 const deviceColumns = `
-  d.id, d.org_id, d.name, d.address, d.last_seen AS "lastSeen", d.ready, d.health_reason AS "healthReason"
+  d.id, d.org_id, d.name, d.address, d.last_seen AS "lastSeen", d.ready, d.health_reason AS "healthReason",
+  d.unattended, d.displays
 `;
 
 /** Records a failed attempt for each subject and reports whether any subject is over its limit. */
@@ -45,34 +46,55 @@ export default async function controllerRoutes(app) {
       const timestamp = now();
       const rows = await all(db, `
         SELECT d.id, d.access_code AS code, d.name, d.address, d.last_seen AS "lastSeen", d.ready,
-               d.health_reason AS "healthReason", l.expires AS "leaseExpiry"
+               d.health_reason AS "healthReason", d.unattended, d.displays, l.expires AS "leaseExpiry"
         FROM effective_assignments a JOIN devices d ON d.id = a.device_id LEFT JOIN leases l ON l.device_id = d.id
         WHERE a.controller_id = $1 AND d.org_id = $2 AND NOT d.disabled AND d.id <> a.controller_id
         ORDER BY lower(d.name), d.id
       `, [controller.id, controller.orgId]);
-      return rows.map(({ id, code, name, lastSeen, ready, address, healthReason, leaseExpiry }) => {
+      return rows.map(({ id, code, name, lastSeen, ready, address, healthReason, unattended, displays, leaseExpiry }) => {
         const status = deviceStatus({ lastSeen, ready, address }, timestamp);
         const device = { lastSeen, address, healthReason };
         return {
           id, code, name, lastSeen, networkReady: Boolean(address), status,
           statusDetail: deviceStatusDetail(device, status), statusReason: deviceStatusReason(device, status),
           occupied: leaseExpiry !== null && leaseExpiry > timestamp,
+          unattended: Boolean(unattended),
+          displays: Array.isArray(displays) ? displays : [],
         };
       });
     });
 
   app.post('/v1/devices/:id/session', {
-    schema: { tags: ['controller'], summary: 'Start a session with an assigned device', params: idParams },
+    schema: {
+      tags: ['controller'],
+      summary: 'Start a session with an assigned device',
+      params: idParams,
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: {
+          displayIndex: { type: 'integer', minimum: 0, maximum: 15 },
+        },
+      },
+    },
   }, async request => {
     enforceMinClientVersion(app, request);
     const controller = await controllerContext(app, request);
     const device = await one(db, `
-      SELECT ${deviceColumns}, o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard"
+      SELECT ${deviceColumns}, o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard",
+             o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
+             o.max_file_transfer_mb AS "maxFileTransferMb"
       FROM effective_assignments a JOIN devices d ON d.id = a.device_id JOIN organizations o ON o.id = d.org_id
       WHERE d.id = $1 AND a.controller_id = $2 AND d.org_id = $3 AND NOT d.disabled AND d.id <> a.controller_id
     `, [request.params.id, controller.id, controller.orgId]);
     if (!device) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
-    return startSession(app, { controller, device, method: 'assigned', ip: request.ip });
+    return startSession(app, {
+      controller,
+      device,
+      method: 'assigned',
+      displayIndex: request.body?.displayIndex ?? 0,
+      ip: request.ip,
+    });
   });
 
   app.post('/v1/direct-session', {
@@ -81,20 +103,26 @@ export default async function controllerRoutes(app) {
       tags: ['controller'], summary: 'Start a session with a device code and password',
       body: {
         type: 'object', required: ['code', 'password'],
-        properties: { code: { type: 'string', pattern: '^[1-9]\\d{8}$' }, password: { type: 'string', pattern: '^[A-Za-z0-9_-]{12}$' } },
+        properties: {
+          code: { type: 'string', pattern: '^[1-9]\\d{8}$' },
+          password: { type: 'string', pattern: '^[A-Za-z0-9_-]{12}$' },
+          displayIndex: { type: 'integer', minimum: 0, maximum: 15 },
+        },
       },
     },
   }, async request => {
     enforceMinClientVersion(app, request);
     const controller = await controllerContext(app, request);
     if (!app.desk.network) throw issue(409, 'NETWORK_NOT_CONFIGURED', '设备码连接需要管理服务启用自动组网');
-    const { code, password } = request.body;
+    const { code, password, displayIndex = 0 } = request.body;
     const timestamp = now();
     if (await blocked(db, timestamp, controller.id, code)) throw issue(429, 'RATE_LIMITED', '连接尝试过多，请稍后重试');
     const device = await one(db, `
       SELECT ${deviceColumns}, d.connection_password AS password, d.assistance_password AS "assistancePassword",
              d.assistance_expires AS "assistanceExpires", o.allow_external_assistance AS "allowExternal",
-             o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard"
+             o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard",
+             o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
+             o.max_file_transfer_mb AS "maxFileTransferMb"
       FROM devices d JOIN organizations o ON o.id = d.org_id
       WHERE d.access_code = $1 AND NOT d.disabled AND NOT o.disabled AND d.id <> $2
     `, [code, controller.id]);
@@ -116,7 +144,7 @@ export default async function controllerRoutes(app) {
     }
     const method = assistance ? (external ? 'external-assistance' : 'assistance') : 'password';
     const target = assistance ? { ...device, password: device.assistancePassword } : device;
-    const result = await startSession(app, { controller, device: target, method, ip: request.ip });
+    const result = await startSession(app, { controller, device: target, method, displayIndex, ip: request.ip });
     if (external) {
       // Cross-organization assistance is recorded on both sides.
       for (const orgId of [device.org_id, controller.orgId]) {
@@ -173,6 +201,11 @@ export default async function controllerRoutes(app) {
     }
     if (removed?.state === 'active') await app.desk.publishPolicy(controller.networkShard);
     if (removed) {
+      if (app.desk.fileSpoolDir) {
+        const { rm } = await import('node:fs/promises');
+        const { join } = await import('node:path');
+        await rm(join(app.desk.fileSpoolDir, request.params.id), { recursive: true, force: true }).catch(() => {});
+      }
       await app.desk.bus?.emit(`host:${removed.device_id}`, { type: 'session-released', lease: request.params.id });
       await app.desk.bus?.emit(`lease:${request.params.id}`, { type: 'session-released' });
     }

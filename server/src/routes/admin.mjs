@@ -48,6 +48,8 @@ export default async function adminRoutes(app) {
     const org = await one(db, `
       SELECT id, name, slug, plan, device_limit AS "deviceLimit", allow_external_assistance AS "allowExternalAssistance",
              require_totp AS "requireTotp", require_host_consent AS "requireHostConsent",
+             allow_clipboard AS "allowClipboard", allow_file_transfer AS "allowFileTransfer",
+             max_file_transfer_mb AS "maxFileTransferMb",
              (SELECT COUNT(*)::int FROM devices WHERE org_id = $1) AS "deviceCount"
       FROM organizations WHERE id = $1
     `, [context.orgId]);
@@ -65,20 +67,34 @@ export default async function adminRoutes(app) {
           allowExternalAssistance: { type: 'boolean' },
           requireTotp: { type: 'boolean' },
           requireHostConsent: { type: 'boolean' },
+          allowClipboard: { type: 'boolean' },
+          allowFileTransfer: { type: 'boolean' },
+          maxFileTransferMb: { type: 'integer', minimum: 1, maximum: 500 },
         },
       },
     },
   }, async request => {
     const context = await adminContext(app, request, 'settings');
-    const { name, allowExternalAssistance, requireTotp, requireHostConsent } = request.body;
+    const {
+      name, allowExternalAssistance, requireTotp, requireHostConsent,
+      allowClipboard, allowFileTransfer, maxFileTransferMb,
+    } = request.body;
     if (name !== undefined && !validName(name)) throw issue(400, 'INVALID_REQUEST', '请输入有效的组织名称');
     await transaction(db, async client => {
       await client.query(`
         UPDATE organizations SET name = COALESCE($2, name),
           allow_external_assistance = COALESCE($3, allow_external_assistance),
           require_totp = COALESCE($4, require_totp),
-          require_host_consent = COALESCE($5, require_host_consent) WHERE id = $1
-      `, [context.orgId, name?.trim() ?? null, allowExternalAssistance ?? null, requireTotp ?? null, requireHostConsent ?? null]);
+          require_host_consent = COALESCE($5, require_host_consent),
+          allow_clipboard = COALESCE($6, allow_clipboard),
+          allow_file_transfer = COALESCE($7, allow_file_transfer),
+          max_file_transfer_mb = COALESCE($8, max_file_transfer_mb)
+        WHERE id = $1
+      `, [
+        context.orgId, name?.trim() ?? null, allowExternalAssistance ?? null,
+        requireTotp ?? null, requireHostConsent ?? null,
+        allowClipboard ?? null, allowFileTransfer ?? null, maxFileTransferMb ?? null,
+      ]);
       await audit(client, now(), { ...adminActor(context, request), action: 'organization.update',
         targetType: 'organization', targetId: context.orgId, detail: request.body });
     });
@@ -164,7 +180,8 @@ export default async function adminRoutes(app) {
       const timestamp = now();
       const devices = (await all(db, `
         SELECT id, access_code AS code, name, address, registered_at AS "registeredAt", last_seen AS "lastSeen",
-               ready, disabled, health_reason AS "healthReason", platform, client_version AS "clientVersion"
+               ready, disabled, health_reason AS "healthReason", platform, client_version AS "clientVersion",
+               unattended, displays
         FROM devices WHERE org_id = $1 ORDER BY registered_at DESC, lower(name)
       `, [orgId])).map(({ ready, healthReason, ...device }) => {
         const status = deviceStatus({ ...device, ready }, timestamp);

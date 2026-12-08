@@ -289,6 +289,45 @@ internal static class Installation
         }
     }
 
+    internal static async Task InstallUnattendedService()
+    {
+        string exe = Environment.ProcessPath ?? throw new InvalidOperationException("无法定位当前程序路径。");
+        static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
+        string binCmd = $"\"{exe}\" --host-service";
+        string script = $$"""
+            $ErrorActionPreference = 'Stop'
+            $svc = Get-Service -Name '{{HostService.ServiceName}}' -ErrorAction SilentlyContinue
+            if ($svc) {
+                if ($svc.Status -ne 'Stopped') { Stop-Service -Name '{{HostService.ServiceName}}' -Force }
+                & sc.exe config '{{HostService.ServiceName}}' binPath= {{Quote(binCmd)}} start= auto obj= LocalSystem | Out-Null
+            } else {
+                New-Service -Name '{{HostService.ServiceName}}' -BinaryPathName {{Quote(binCmd)}} -DisplayName 'Desk Remote Unattended Host' -Description 'Desk Remote 无人值守远控服务（支持开机登录界面、锁屏与 UAC 远程控制）' -StartupType Automatic | Out-Null
+            }
+            Start-Service -Name '{{HostService.ServiceName}}'
+            """;
+
+        var options = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
+        {
+            UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden
+        };
+        foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand",
+            Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) })
+        {
+            options.ArgumentList.Add(argument);
+        }
+        try
+        {
+            using var process = Process.Start(options) ?? throw new InvalidOperationException("无法请求管理员权限。");
+            await process.WaitForExitAsync();
+            if (process.ExitCode != 0)
+                throw new InvalidOperationException($"注册无人值守系统服务失败（退出码 {process.ExitCode}）。");
+        }
+        catch (Win32Exception error) when (error.NativeErrorCode == 1223)
+        {
+            throw new InvalidOperationException("已取消管理员授权，未启用无人值守服务。");
+        }
+    }
+
     private static Stream Required(string name) => Bundle.GetManifestResourceStream("Desk.Install." + name)
         ?? throw new InvalidDataException($"安装程序缺少 {name}。");
 

@@ -1,5 +1,8 @@
 import { timingSafeEqual } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { mkdtempSync } from 'node:fs';
+import { readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
@@ -22,6 +25,7 @@ import billingRoutes from './routes/billing.mjs';
 import clientRoutes from './routes/client.mjs';
 import controllerRoutes from './routes/controller.mjs';
 import eventRoutes from './routes/events.mjs';
+import experienceRoutes, { sweepSessionFiles } from './routes/experience.mjs';
 import groupRoutes from './routes/groups.mjs';
 import hostRoutes from './routes/host.mjs';
 import meRoutes from './routes/me.mjs';
@@ -42,10 +46,14 @@ const adminFiles = new Map([
   ['/status', ['web/status.html', 'text/html; charset=utf-8']],
   ['/status/', ['web/status.html', 'text/html; charset=utf-8']],
   ['/status/app.js', ['web/status.js', 'text/javascript; charset=utf-8']],
+  ['/mobile', ['web/mobile.html', 'text/html; charset=utf-8']],
+  ['/mobile/', ['web/mobile.html', 'text/html; charset=utf-8']],
+  ['/mobile/app.js', ['web/mobile.js', 'text/javascript; charset=utf-8']],
+  ['/mobile/manifest.webmanifest', ['web/manifest.webmanifest', 'application/manifest+json; charset=utf-8']],
 ]);
 const adminHeaders = {
   'cache-control': 'no-store',
-  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; manifest-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
 };
@@ -65,6 +73,7 @@ const adminHeaders = {
  * @param options.billingWebhookSecret  HMAC-SHA256 secret for `POST /v1/platform/billing/webhooks` (`DESK_BILLING_WEBHOOK_SECRET`)
  * @param options.region       deployment region identifier (`cn` | `global`, `DESK_REGION`)
  * @param options.compliance   optional `{ icpNumber, psbNumber }` displayed on Mainland China public pages
+ * @param options.fileSpoolDir temporary spool directory for active session file transfers (`DESK_FILE_SPOOL_DIR`)
  * @param options.now          clock in epoch milliseconds (tests inject a fake clock)
  * @param options.logger       Fastify logger option
  * @param options.trustProxy   Fastify trustProxy option (set behind a reverse proxy so request.ip is the client)
@@ -77,12 +86,14 @@ const adminHeaders = {
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, redisUrl = null,
   redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, mailer = null, mailWebhookUrl = null,
   mailWebhookToken = null, mailFrom = null, allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
-  region = 'cn', compliance = {}, now = Date.now,
+  region = 'cn', compliance = {}, fileSpoolDir = null, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
   publicUrl = null, oidcAllowPrivate = false, oidcFetch = fetch, productName = 'Desk Remote', clientReleases = {} }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
   const db = pool ?? createPool(databaseUrl);
   const ownsPool = !pool;
+  const ownsSpoolDir = !fileSpoolDir;
+  const resolvedSpoolDir = fileSpoolDir || mkdtempSync(join(tmpdir(), 'desk-spool-'));
   await migrate(db);
   await db.query(`
     INSERT INTO organizations (id, name, slug, created_at) VALUES ($1, $2, $1, $3) ON CONFLICT (id) DO NOTHING
@@ -112,6 +123,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     bus,
     metrics,
     mailer: resolvedMailer,
+    fileSpoolDir: resolvedSpoolDir,
     now,
     adminHash: Buffer.from(hash(adminKey), 'hex'),
     defaultOrgId: DEFAULT_ORG_ID,
@@ -132,7 +144,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     }),
     clientReleases: {
       enabled: clientReleases.enabled ?? true,
-      latestVersion: clientReleases.latestVersion ?? '0.8.0',
+      latestVersion: clientReleases.latestVersion ?? '1.0.0',
       minVersion: clientReleases.minVersion ?? '0.6.0',
       macosDownloadUrl: clientReleases.macosDownloadUrl ?? null,
       windowsDownloadUrl: clientReleases.windowsDownloadUrl ?? null,
@@ -145,7 +157,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
 
   await app.register(swagger, {
     openapi: {
-      info: { title: 'Desk Remote API', version: '0.9.0' },
+      info: { title: 'Desk Remote API', version: '1.0.0' },
       components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer' } } },
       security: [{ bearer: [] }],
     },
@@ -229,6 +241,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   await app.register(eventRoutes);
   await app.register(registrationRoutes);
   await app.register(controllerRoutes);
+  await app.register(experienceRoutes);
   await app.register(adminRoutes);
   await app.register(billingRoutes);
   await app.register(platformRoutes);
@@ -236,6 +249,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   const sweep = setInterval(() => {
     sweepSessions(db, now(), bus)
       .then(changed => (changed ? app.desk.publishPolicy() : undefined))
+      .then(() => sweepSessionFiles(db, resolvedSpoolDir))
       .then(() => db.query(`
         WITH a AS (DELETE FROM web_sessions WHERE expires_at <= $1 OR last_seen_at <= $1 - $2),
              b AS (DELETE FROM oidc_states WHERE expires <= $1)
@@ -254,6 +268,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     if (republish) clearInterval(republish);
     await bus.close();
     if (ownsPool) await db.end();
+    if (ownsSpoolDir) await rm(resolvedSpoolDir, { recursive: true, force: true }).catch(() => {});
   });
   return app;
 }

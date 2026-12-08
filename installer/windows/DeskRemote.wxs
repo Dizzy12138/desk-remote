@@ -64,6 +64,25 @@
           Name="DeskRemote"
           Type="string"
           Value="&quot;[INSTALLFOLDER]Desk Remote.exe&quot;" />
+
+        <!-- Boot-time LocalSystem unattended host service (supports pre-login, lock screen, and UAC prompts) -->
+        <ServiceInstall
+          Id="InstallUnattendedHostService"
+          Name="DeskRemoteHost"
+          DisplayName="Desk Remote Unattended Host"
+          Description="Provides unattended remote desktop access across Windows login, lock screen, and UAC secure desktop."
+          Arguments="--host-service"
+          Type="ownProcess"
+          Start="auto"
+          Account="LocalSystem"
+          ErrorControl="normal" />
+        <ServiceControl
+          Id="ControlUnattendedHostService"
+          Name="DeskRemoteHost"
+          Start="install"
+          Stop="both"
+          Remove="uninstall"
+          Wait="yes" />
       </Component>
 
       <Component Id="ThirdPartyNotices" Bitness="always64">

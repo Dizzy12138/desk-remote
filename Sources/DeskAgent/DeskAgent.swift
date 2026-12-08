@@ -1,4 +1,6 @@
+import AppKit
 import ApplicationServices
+import CoreGraphics
 import Darwin
 import DeskCore
 import Foundation
@@ -350,9 +352,34 @@ enum DeskAgent {
         try DeskAPI(server: state.server, key: state.credential)
     }
 
+    private static func enumerateDisplays() -> [DeskDisplayInfo] {
+        var displayCount: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &displayCount) == .success, displayCount > 0 else { return [] }
+        let cap = min(Int(displayCount), 16)
+        var ids = [CGDirectDisplayID](repeating: 0, count: cap)
+        guard CGGetActiveDisplayList(UInt32(cap), &ids, &displayCount) == .success else { return [] }
+        let mainID = CGMainDisplayID()
+        return ids.prefix(Int(displayCount)).enumerated().map { idx, id in
+            let width = max(1, CGDisplayPixelsWide(id))
+            let height = max(1, CGDisplayPixelsHigh(id))
+            return DeskDisplayInfo(
+                index: idx,
+                name: id == mainID ? "主显示器" : "显示器 \(idx + 1)",
+                width: width,
+                height: height,
+                primary: id == mainID
+            )
+        }
+    }
+
     private static func heartbeat(state: AgentState, api: DeskAPI) async throws {
         let address = locateAddress(state)
-        try await api.heartbeat(ready: DeskAPI.sunshineReady(), address: address)
+        try await api.heartbeat(
+            ready: DeskAPI.sunshineReady(),
+            address: address,
+            unattended: geteuid() == 0,
+            displays: enumerateDisplays()
+        )
     }
 
     private static func monitor(state: AgentState, api: DeskAPI) async throws {
@@ -383,6 +410,7 @@ enum DeskAgent {
     private actor HostPushInbox {
         private var connected = false
         private var latestJob: PairingJob?
+        private var requestedDisplayIndex: Int?
         private var waiter: CheckedContinuation<Void, Never>?
 
         func setConnected(_ value: Bool) {
@@ -393,8 +421,9 @@ enum DeskAgent {
             connected
         }
 
-        func push(_ job: PairingJob?) {
-            latestJob = job
+        func push(job: PairingJob?, displayIndex: Int?) {
+            if let job { latestJob = job }
+            if let displayIndex { requestedDisplayIndex = displayIndex }
             waiter?.resume()
             waiter = nil
         }
@@ -403,6 +432,12 @@ enum DeskAgent {
             let job = latestJob
             latestJob = nil
             return job
+        }
+
+        func takeDisplayIndex() -> Int? {
+            let idx = requestedDisplayIndex
+            requestedDisplayIndex = nil
+            return idx
         }
 
         func waitNext(maxDelay: Duration) async {
@@ -428,6 +463,24 @@ enum DeskAgent {
         }
     }
 
+    private static func handleHostDataChannelEvent(_ payload: DeskHostEventPayload, api: DeskAPI) async {
+        guard let lease = payload.lease ?? payload.localDevice.activeSession?.lease else { return }
+        if payload.type == "clipboard-updated", payload.direction == "controller-to-host" {
+            if let state = try? await api.pullClipboard(lease: lease), let text = state.text, !text.isEmpty {
+                await MainActor.run {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(text, forType: .string)
+                }
+            }
+        } else if payload.type == "file-transferred", payload.direction == "controller-to-host",
+                  let fileId = payload.fileId {
+            let rawName = (payload.name ?? "received.bin").replacingOccurrences(of: "/", with: "_")
+            let downloads = URL.homeDirectory.appending(path: "Downloads/DeskRemote")
+            let target = downloads.appending(path: rawName)
+            try? await api.downloadSessionFile(lease: lease, fileId: fileId, destination: target)
+        }
+    }
+
     private static func monitorManaged(api: DeskAPI) async throws {
         let sunshine = ManagedSunshine(directory: stateFile.deletingLastPathComponent().appending(path: "Sunshine"))
         let inbox = HostPushInbox()
@@ -440,7 +493,9 @@ enum DeskAgent {
                             await inbox.setConnected(true)
                         },
                         onEvent: { payload in
-                            await inbox.push(payload.pairingJob)
+                            let display = payload.displayIndex ?? payload.localDevice.activeSession?.displayIndex
+                            await inbox.push(job: payload.pairingJob, displayIndex: display)
+                            await handleHostDataChannelEvent(payload, api: api)
                         }
                     )
                     backoff = 1
@@ -465,6 +520,9 @@ enum DeskAgent {
                 await sunshine.stop()
                 nextHeartbeat = .now
             }
+            if let nextDisplay = await inbox.takeDisplayIndex() {
+                try? await sunshine.switchDisplay(index: nextDisplay)
+            }
             if ContinuousClock.now >= nextHeartbeat {
                 nextHeartbeat = .now + .seconds(27)
                 address = nil
@@ -482,7 +540,15 @@ enum DeskAgent {
                 if issue == nil && !AXIsProcessTrusted() {
                     issue = .accessibilityPermission
                 }
-                do { try await api.heartbeat(ready: issue == nil, address: address, issue: issue) }
+                do {
+                    try await api.heartbeat(
+                        ready: issue == nil,
+                        address: address,
+                        issue: issue,
+                        unattended: geteuid() == 0,
+                        displays: enumerateDisplays()
+                    )
+                }
                 catch DeskError.unauthorized(let message) { throw DeskError.unauthorized(message) }
                 catch { /* Retry the heartbeat on the next interval. */ }
             }

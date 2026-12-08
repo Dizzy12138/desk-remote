@@ -17,12 +17,23 @@ final class ManagedSunshine {
     private var lastPairedLease: String?
     private var startupLogOffset: UInt64 = 0
     private var captureIssue: DeskHostIssue? = .starting
+    private(set) var currentDisplayIndex: Int = 0
 
     init(directory: URL) {
         self.directory = directory
     }
 
-    func start() async throws {
+    func switchDisplay(index: Int) async throws {
+        guard index >= 0, index != currentDisplayIndex else { return }
+        currentDisplayIndex = index
+        if running {
+            await stop()
+            try await start(displayIndex: index)
+        }
+    }
+
+    func start(displayIndex: Int? = nil) async throws {
+        if let displayIndex { currentDisplayIndex = max(0, displayIndex) }
         guard process?.isRunning != true else { return }
         guard let binary = MacTools.application("Sunshine") else {
             throw DeskError.response("缺少 Sunshine，请安装包含串流组件的 Desk Remote 安装包。")
@@ -34,13 +45,16 @@ final class ManagedSunshine {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let config = file("sunshine.conf")
-        let definitions = [
+        var definitions = [
             "origin_web_ui_allowed = pc", "upnp = disabled", "system_tray = disabled",
             "address_family = ipv4", "lan_encryption_mode = 2", "wan_encryption_mode = 2",
             "credentials_file = \(file("credentials.json").path)", "file_state = \(file("state.json").path)",
             "file_apps = \(file("apps.json").path)", "log_path = \(file("sunshine.log").path)",
             "cert = \(file("cert.pem").path)", "pkey = \(file("key.pem").path)",
         ]
+        if currentDisplayIndex > 0 {
+            definitions.append("output_name = \(currentDisplayIndex)")
+        }
         try Data((definitions.joined(separator: "\n") + "\n").utf8).write(to: config, options: .atomic)
         let desktop = Data(#"{"env":{},"apps":[{"name":"Desktop","exclude-global-prep-cmd":true}]}"#.utf8)
         try desktop.write(to: file("apps.json"), options: .atomic)

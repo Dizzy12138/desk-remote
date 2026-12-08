@@ -27,7 +27,7 @@ export default async function meRoutes(app) {
   app.get('/v1/me/devices', { schema: { tags, summary: 'Devices I may control through my grants' } }, async request => {
     const context = await userContext(app, request);
     return all(db, `
-      SELECT DISTINCT d.id, d.name, d.access_code AS code FROM grants g
+      SELECT DISTINCT d.id, d.name, d.access_code AS code, d.unattended, d.displays FROM grants g
       LEFT JOIN device_group_members m ON g.target_type = 'device_group' AND m.group_id = g.target_id
       JOIN devices d ON d.id = CASE WHEN g.target_type = 'device' THEN g.target_id ELSE m.device_id END
       WHERE g.org_id = $1 AND d.org_id = $1 AND NOT d.disabled AND (

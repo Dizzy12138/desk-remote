@@ -41,7 +41,7 @@ spec:
               app.kubernetes.io/name: desk-api
       initContainers:
         - name: migrate
-          image: ghcr.io/dizzy12138/desk-remote-server:0.9.0
+          image: ghcr.io/dizzy12138/desk-remote-server:1.0.0
           args: ["node", "server.mjs", "migrate"]
           envFrom:
             - secretRef:
@@ -51,7 +51,7 @@ spec:
             readOnlyRootFilesystem: true
       containers:
         - name: api
-          image: ghcr.io/dizzy12138/desk-remote-server:0.9.0
+          image: ghcr.io/dizzy12138/desk-remote-server:1.0.0
           ports:
             - name: http
               containerPort: 8787
@@ -64,9 +64,14 @@ spec:
               value: "true"
             - name: DESK_POLICY_DEBOUNCE_MS
               value: "50"
+            - name: DESK_FILE_SPOOL_DIR
+              value: "/spool"
           envFrom:
             - secretRef:
                 name: desk-secrets
+          volumeMounts:
+            - name: file-spool
+              mountPath: /spool
           resources:
             requests:
               cpu: 200m
@@ -95,6 +100,10 @@ spec:
             preStop:
               exec:
                 command: ["sh", "-c", "sleep 3"]
+      volumes:
+        - name: file-spool
+          emptyDir:
+            sizeLimit: 2Gi
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

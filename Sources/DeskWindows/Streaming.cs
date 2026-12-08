@@ -9,7 +9,7 @@ using System.Text.Json;
 
 namespace DeskWindows;
 
-internal sealed class Streaming(DeskClient client)
+internal sealed class Streaming(DeskClient client, string? dataRoot = null)
 {
     private const string NetworkStatusUrl = "http://local-tailscaled.sock/localapi/v0/status?peers=false";
     private readonly SemaphoreSlim joining = new(1);
@@ -37,9 +37,12 @@ internal sealed class Streaming(DeskClient client)
 
     private static string SunshineExe => DeskClient.Vendor("Sunshine", "sunshine.exe");
     private static string MoonlightExe => DeskClient.Vendor("Moonlight", "Moonlight.exe");
-    private readonly string sunshineData = Path.Combine(DeskClient.Data, "Sunshine");
+    private readonly string workRoot = dataRoot ?? DeskClient.Data;
+    private readonly string sunshineData = Path.Combine(dataRoot ?? DeskClient.Data, "Sunshine");
+    private Func<string, IEnumerable<string>, Process>? hostLauncher;
     private Process? host;
     private string? hostAddress;
+    private int currentDisplayIndex;
     private string? lastPairing;
     private long startupLogOffset;
     private string? captureIssue;
@@ -90,7 +93,8 @@ internal sealed class Streaming(DeskClient client)
                     : await client.Control(HttpMethod.Post, route);
                 if (DeskClient.SecureServer(ticket.GetProperty("server").GetString()!) != origin)
                     throw new InvalidDataException("入网凭据与组网服务不匹配。");
-                var keyFile = Path.Combine(DeskClient.Data, $"join-{Guid.NewGuid():N}");
+                Directory.CreateDirectory(workRoot);
+                var keyFile = Path.Combine(workRoot, $"join-{Guid.NewGuid():N}");
                 try
                 {
                     await File.WriteAllTextAsync(keyFile, ticket.GetProperty("key").GetString());
@@ -215,20 +219,32 @@ internal sealed class Streaming(DeskClient client)
         element.TryGetProperty(property, out var items) && items.ValueKind == JsonValueKind.Array
             ? items.EnumerateArray().Select(x => x.GetString()!).ToArray() : [];
 
-    internal async Task StartHost(string address)
+    internal async Task StartHost(
+        string address,
+        int? displayIndex = null,
+        Func<string, IEnumerable<string>, Process>? customLauncher = null)
     {
         if (!DeskClient.TailnetAddress(address)) throw new InvalidDataException("被控端需要有效的组网地址。");
-        if (host is { HasExited: false } && hostAddress == address) return;
+        if (customLauncher is not null) hostLauncher = customLauncher;
+        int targetDisplay = Math.Max(0, displayIndex ?? currentDisplayIndex);
+        if (host is { HasExited: false } && hostAddress == address && currentDisplayIndex == targetDisplay) return;
         StopHost();
+        currentDisplayIndex = targetDisplay;
         Directory.CreateDirectory(sunshineData);
         string config = FileInHost("sunshine.conf");
-        await File.WriteAllLinesAsync(config, [
+        var lines = new List<string>
+        {
             "address_family = ipv4", $"bind_address = {address}", "origin_web_ui_allowed = wan",
             "upnp = disabled", "system_tray = disabled", "lan_encryption_mode = 2", "wan_encryption_mode = 2",
             $"credentials_file = {FileInHost("credentials.json")}", $"file_state = {FileInHost("state.json")}",
             $"file_apps = {FileInHost("apps.json")}", $"log_path = {FileInHost("sunshine.log")}",
             $"cert = {FileInHost("cert.pem")}", $"pkey = {FileInHost("key.pem")}"
-        ]);
+        };
+        if (currentDisplayIndex > 0)
+        {
+            lines.Add($@"output_name = \\.\DISPLAY{currentDisplayIndex + 1}");
+        }
+        await File.WriteAllLinesAsync(config, lines);
         await File.WriteAllTextAsync(FileInHost("apps.json"), """{"env":{},"apps":[{"name":"Desktop","exclude-global-prep-cmd":true}]}""");
         if (!File.Exists(FileInHost("local-password")))
             await File.WriteAllTextAsync(FileInHost("local-password"), DeskClient.RandomKey());
@@ -241,8 +257,22 @@ internal sealed class Streaming(DeskClient client)
         var log = new FileInfo(FileInHost("sunshine.log"));
         startupLogOffset = log.Exists ? log.Length : 0;
         captureIssue = "starting";
-        host = DeskClient.Launch(SunshineExe, [config]);
+        host = hostLauncher is not null
+            ? hostLauncher(SunshineExe, [config])
+            : DeskClient.Launch(SunshineExe, [config]);
         hostAddress = address;
+    }
+
+    internal async Task SwitchHostDisplay(int displayIndex)
+    {
+        int clamped = Math.Max(0, displayIndex);
+        if (clamped == currentDisplayIndex) return;
+        currentDisplayIndex = clamped;
+        if (hostAddress is { } address)
+        {
+            StopHost();
+            await StartHost(address, clamped);
+        }
     }
 
     internal async Task RestartHostIfRunning()
@@ -251,13 +281,16 @@ internal sealed class Streaming(DeskClient client)
         StopHost();
         if (address is not null)
         {
-            await StartHost(address);
+            await StartHost(address, currentDisplayIndex);
         }
     }
 
     internal void StopHost()
     {
-        if (host is { HasExited: false }) host.Kill();
+        if (host is { HasExited: false })
+        {
+            try { host.Kill(); } catch { }
+        }
         host?.Dispose();
         host = null;
         hostAddress = null;

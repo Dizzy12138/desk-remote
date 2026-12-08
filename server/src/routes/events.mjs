@@ -64,7 +64,7 @@ export default async function eventRoutes(app) {
     const unsubscribe = bus.subscribe(`host:${host.id}`, async (event = {}) => {
       try {
         const snapshot = await hostBundle(host);
-        stream.send('update', { type: event.type ?? 'changed', ...snapshot });
+        stream.send('update', { ...event, type: event.type ?? 'changed', ...snapshot });
       } catch {
         // Ignore transient read errors; periodic fallback or next event will resync.
       }
@@ -96,7 +96,11 @@ export default async function eventRoutes(app) {
     metrics.trackSse('controller', 1);
     stream.send('session', initial);
 
-    const unsubscribe = bus.subscribe(`lease:${leaseId}`, async () => {
+    const unsubscribe = bus.subscribe(`lease:${leaseId}`, async (event = {}) => {
+      if (event.type === 'clipboard-updated' || event.type === 'file-transferred') {
+        stream.send('update', event);
+        return;
+      }
       try {
         const current = await inspectControllerSession(app, { controllerId: controller.id, leaseId });
         stream.send('session', current);
