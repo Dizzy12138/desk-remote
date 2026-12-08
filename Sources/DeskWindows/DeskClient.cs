@@ -18,8 +18,22 @@ internal record Identity(
     string DeviceKey,
     string? ControllerKey,
     bool Registered,
-    string? ControllerServer = null
+    string? ControllerServer = null,
+    string? AccountLabel = null
 );
+
+internal record AuthOptionsInfo(bool AllowSelfSignup = true, bool EmailPassword = true, bool PhonePassword = true, bool SmsEnabled = false);
+
+internal record DirectAuthUser(string Id, string? Email, string? Phone, string Name, string Role)
+{
+    internal string DisplayAccount =>
+        !string.IsNullOrWhiteSpace(Phone) ? Phone :
+        !string.IsNullOrWhiteSpace(Email) ? Email : Name;
+}
+
+internal record DirectProvisionedController(string Id, string Name, string Key, string Server);
+internal record DirectHostEnrollment(string Ticket, string Link, long Expires, string Server);
+internal record DirectAuthOutcome(DirectAuthUser User, DirectProvisionedController? Controller, DirectHostEnrollment? HostEnrollment);
 
 internal record DisplayInfo(int Index, string? Name, int Width, int Height, bool Primary = false)
 {
@@ -147,6 +161,16 @@ internal static class EnrollmentLink
 internal sealed class DeskClient
 {
     internal const string ClientPlatform = "windows";
+    internal const string OfficialServer = "https://183.195.251.174:44205";
+    private const string PinnedBootstrapCertSha256 = "8E49CEF6AD530A03404ADF384F34E53D995F48EC42A4E9A4CC450E35F093B47C";
+    private static readonly HashSet<string> PinnedBootstrapHosts = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "183.195.251.174",
+        "remote.aifansuper.com",
+        "mesh.remote.aifansuper.com",
+        "derp.remote.aifansuper.com"
+    };
+
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskRemote");
     internal static readonly string MachineData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "DeskRemote");
@@ -160,6 +184,14 @@ internal sealed class DeskClient
         ServerCertificateCustomValidationCallback = (request, certificate, chain, errors) =>
         {
             if (errors == SslPolicyErrors.None) return true;
+            if (certificate is not null &&
+                request.RequestUri?.Host is { } reqHost &&
+                PinnedBootstrapHosts.Contains(reqHost))
+            {
+                string sha256 = certificate.GetCertHashString(HashAlgorithmName.SHA256);
+                if (string.Equals(sha256, PinnedBootstrapCertSha256, StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
             if (errors != SslPolicyErrors.RemoteCertificateChainErrors || certificate is null ||
                 request.RequestUri?.GetLeftPart(UriPartial.Authority) != Installation.PilotOrigin()?.GetLeftPart(UriPartial.Authority))
                 return false;
@@ -185,7 +217,8 @@ internal sealed class DeskClient
     internal bool HasController => !string.IsNullOrEmpty(Local?.ControllerKey) && !string.IsNullOrEmpty(ControllerOrigin);
     internal string? HostOrigin => Registered ? Local?.Server : null;
     internal string? ControllerOrigin => Local?.ControllerServer ?? (!string.IsNullOrEmpty(Local?.ControllerKey) ? Local?.Server : null);
-    internal string? AnyOrigin => HostOrigin ?? ControllerOrigin ?? Installation.ReadManagedPolicy().Server;
+    internal string? AnyOrigin => HostOrigin ?? ControllerOrigin ?? Installation.ReadManagedPolicy().Server ?? OfficialServer;
+    internal string? AccountLabel => Local?.AccountLabel;
 
     internal DeskClient(bool machineScopeOnly = false)
     {
@@ -201,7 +234,12 @@ internal sealed class DeskClient
         if (machineHost is not null && userEntry is not null)
         {
             Local = machineHost.Registered
-                ? machineHost with { ControllerKey = userEntry.ControllerKey, ControllerServer = userEntry.ControllerServer }
+                ? machineHost with
+                {
+                    ControllerKey = userEntry.ControllerKey,
+                    ControllerServer = userEntry.ControllerServer,
+                    AccountLabel = userEntry.AccountLabel
+                }
                 : userEntry;
         }
         else
@@ -247,6 +285,108 @@ internal sealed class DeskClient
         return uri;
     }
 
+    internal async Task<AuthOptionsInfo> FetchAuthOptions(string serverInput)
+    {
+        string origin = SecureServer(serverInput).AbsoluteUri;
+        return (await SendTo(origin, HttpMethod.Get, "v1/auth/options")).Deserialize<AuthOptionsInfo>(Json)
+            ?? new AuthOptionsInfo();
+    }
+
+    internal async Task SendSmsCode(string serverInput, string phone, string purpose)
+    {
+        string origin = SecureServer(serverInput).AbsoluteUri;
+        await SendTo(origin, HttpMethod.Post, "v1/auth/sms/send", body: new { phone = phone.Trim(), purpose });
+    }
+
+    internal async Task<DirectAuthOutcome> DirectAuthenticate(
+        bool register,
+        string serverInput,
+        string account,
+        string? password,
+        string? name,
+        string? smsCode,
+        string? totp,
+        string? organization,
+        bool bindHost)
+    {
+        string origin = SecureServer(serverInput).AbsoluteUri;
+        var payload = new Dictionary<string, object?>
+        {
+            ["account"] = account.Trim(),
+            ["controllerName"] = Environment.MachineName,
+            ["bindHost"] = bindHost
+        };
+        if (!string.IsNullOrEmpty(password)) payload["password"] = password;
+        if (!string.IsNullOrWhiteSpace(smsCode)) payload["smsCode"] = smsCode.Trim();
+        if (register)
+        {
+            if (!string.IsNullOrWhiteSpace(name)) payload["name"] = name.Trim();
+        }
+        else
+        {
+            if (!string.IsNullOrWhiteSpace(totp)) payload["totp"] = totp.Trim();
+            if (!string.IsNullOrWhiteSpace(organization)) payload["organization"] = organization.Trim().ToLowerInvariant();
+        }
+
+        string route = register ? "v1/auth/direct/register" : "v1/auth/direct/login";
+        var response = await SendTo(origin, HttpMethod.Post, route, body: payload);
+        var outcome = response.Deserialize<DirectAuthOutcome>(Json)
+            ?? throw new InvalidDataException("无法解析登录响应。");
+        if (outcome.Controller is not { } ctrl || string.IsNullOrWhiteSpace(ctrl.Key))
+            throw new InvalidOperationException("当前企业组织要求先在网页后台开启两步验证（2FA），完成后再登录客户端。");
+
+        var current = Local ?? new Identity(origin, Guid.NewGuid().ToString(), RandomKey(), null, false);
+        Save(current with
+        {
+            ControllerKey = ctrl.Key,
+            ControllerServer = origin,
+            AccountLabel = outcome.User.DisplayAccount
+        });
+
+        if (bindHost && outcome.HostEnrollment is { } hostEnroll && !string.IsNullOrWhiteSpace(hostEnroll.Ticket))
+        {
+            await EnrollHostForDirectAuth(origin, hostEnroll.Ticket);
+        }
+
+        return outcome;
+    }
+
+    private async Task EnrollHostForDirectAuth(string origin, string ticket)
+    {
+        bool canRebind = string.IsNullOrWhiteSpace(Installation.ReadManagedPolicy().Server);
+        var current = Local!;
+        if (Registered && current.Server != origin && !canRebind)
+            return;
+
+        async Task DeployWithIdentity(string deviceId, string deviceKey)
+        {
+            var draft = current with { Server = origin, Id = deviceId, DeviceKey = deviceKey };
+            Save(draft);
+            var response = await SendTo(origin, HttpMethod.Post, "v1/deploy", body: new
+            {
+                invitation = ticket,
+                credential = deviceKey,
+                id = deviceId,
+                name = Environment.MachineName
+            });
+            string confirmedId = response.GetProperty("id").GetString() ?? deviceId;
+            Save(draft with { Id = confirmedId, Registered = true });
+        }
+
+        bool reuseExisting = Registered && current.Server == origin && !string.IsNullOrEmpty(current.Id) && !string.IsNullOrEmpty(current.DeviceKey);
+        string firstId = reuseExisting ? current.Id : Guid.NewGuid().ToString();
+        string firstKey = reuseExisting ? current.DeviceKey : RandomKey();
+
+        try
+        {
+            await DeployWithIdentity(firstId, firstKey);
+        }
+        catch (DeskApiException ex) when (canRebind && reuseExisting && ex.StatusCode is 403 or 409)
+        {
+            await DeployWithIdentity(Guid.NewGuid().ToString(), RandomKey());
+        }
+    }
+
     internal async Task Enroll(Enrollment profile)
     {
         var origin = SecureServer(profile.Server).AbsoluteUri;
@@ -270,7 +410,7 @@ internal sealed class DeskClient
         string deviceId = !string.IsNullOrEmpty(Local?.Id) ? Local.Id : Guid.NewGuid().ToString();
         string deviceKey = !string.IsNullOrEmpty(Local?.DeviceKey) ? Local.DeviceKey : RandomKey();
         string? controllerKey = bidirectional ? (Local?.ControllerKey ?? RandomKey()) : Local?.ControllerKey;
-        var identity = new Identity(origin, deviceId, deviceKey, controllerKey, false, Local?.ControllerServer);
+        var identity = new Identity(origin, deviceId, deviceKey, controllerKey, false, Local?.ControllerServer, Local?.AccountLabel);
         Save(identity);
 
         if (profile.Deployment)
@@ -327,7 +467,7 @@ internal sealed class DeskClient
     internal void SignOutController()
     {
         if (Local is null) return;
-        Save(Local with { ControllerKey = null, ControllerServer = null });
+        Save(Local with { ControllerKey = null, ControllerServer = null, AccountLabel = null });
     }
 
     internal async Task BindControllerToLocalHostIfPossible()

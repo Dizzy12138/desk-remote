@@ -49,6 +49,7 @@ export async function sweepSessions(db, timestamp, bus = null) {
     await client.query('DELETE FROM network_admissions WHERE expires <= $1', [timestamp]);
     await client.query('DELETE FROM connection_attempts WHERE window_ends <= $1', [timestamp]);
     await client.query('DELETE FROM signup_verifications WHERE expires <= $1', [timestamp]);
+    await client.query('DELETE FROM sms_verifications WHERE expires <= $1', [timestamp]);
     return [...lapsedRows, ...subExpiredRows];
   });
   for (const row of expiredRows) {

@@ -30,24 +30,44 @@
   </header>
   <main class="shell">
     <div id="sign-in-view" class="login-wrap" hidden>
-      <form id="sign-in" class="surface login">
-        <h1>登录管理后台</h1>
-        <label for="login-org">组织标识</label>
-        <input id="login-org" autocomplete="organization" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="例如：acme" required>
-        <p id="login-org-name" class="hint" hidden></p>
-        <button id="sso-button" type="button" class="secondary" hidden>使用企业单点登录</button>
-        <label for="login-email">邮箱</label>
-        <input id="login-email" type="email" autocomplete="username" maxlength="254" required>
-        <label for="login-password">密码</label>
-        <input id="login-password" type="password" autocomplete="current-password" required>
-        <div id="login-totp-field" class="field" hidden>
-          <label for="login-totp">两步验证码</label>
-          <input id="login-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="验证器应用中的 6 位数字">
+      <div class="surface login">
+        <div class="auth-tabs" role="tablist" aria-label="登录或注册">
+          <button id="tab-login" type="button" role="tab" aria-selected="true" class="auth-tab active">账号登录</button>
+          <button id="tab-register" type="button" role="tab" aria-selected="false" class="auth-tab">免费注册</button>
         </div>
-        <button class="primary">登录</button>
-      </form>
+        <form id="sign-in" class="field">
+          <label for="login-email">手机号或邮箱</label>
+          <input id="login-email" type="text" autocomplete="username" maxlength="254" placeholder="11 位手机号或邮箱地址" required>
+          <label for="login-password">密码</label>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="输入登录密码" required>
+          <div id="login-totp-field" class="field" hidden>
+            <label for="login-totp">两步验证码</label>
+            <input id="login-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="验证器应用中的 6 位数字">
+          </div>
+          <details id="login-org-box" class="org-details">
+            <summary>指定企业组织标识 / 单点登录（SSO）</summary>
+            <div class="field">
+              <label for="login-org">组织标识（选填）</label>
+              <input id="login-org" autocomplete="organization" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="多组织账号可填写，例如：acme">
+              <p id="login-org-name" class="hint" hidden></p>
+              <button id="sso-button" type="button" class="secondary" hidden>使用企业单点登录</button>
+            </div>
+          </details>
+          <button class="primary">登录</button>
+        </form>
+        <form id="direct-register-form" class="field" hidden>
+          <label for="direct-reg-account">手机号或邮箱</label>
+          <input id="direct-reg-account" type="text" autocomplete="username" maxlength="254" placeholder="例如：13800138000 或 name@example.com" required>
+          <label for="direct-reg-password">设置密码（至少 10 位）</label>
+          <input id="direct-reg-password" type="password" autocomplete="new-password" minlength="10" placeholder="至少 10 位字符" required>
+          <label for="direct-reg-name">姓名或昵称（选填）</label>
+          <input id="direct-reg-name" type="text" autocomplete="name" maxlength="100" placeholder="例如：张工">
+          <p class="hint">注册后自动创建专属设备空间并直接登录，支持在客户端同步绑定名下电脑。</p>
+          <button class="primary">立即注册并登录</button>
+        </form>
+      </div>
       <details id="self-signup-box" class="surface login key-login" hidden>
-        <summary>免费开通 14 天企业试用（无需人工审核）</summary>
+        <summary>企业团队入驻（自定义组织标识与邮件验证）</summary>
         <form id="self-signup-form" class="field">
           <label for="signup-org-name">企业或团队名称</label>
           <input id="signup-org-name" maxlength="100" placeholder="例如：深圳星海科技" required>

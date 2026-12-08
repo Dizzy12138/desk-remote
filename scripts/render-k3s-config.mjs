@@ -48,6 +48,13 @@ function parseArgs(argv) {
     mailFrom: '',
     mailWebhookUrl: '',
     mailWebhookToken: '',
+    smsProvider: '',
+    aliyunAccessKeyId: '',
+    aliyunAccessKeySecret: '',
+    aliyunSmsSignName: '',
+    aliyunSmsTemplateCode: '',
+    smsWebhookUrl: '',
+    smsWebhookToken: '',
     s3Endpoint: '',
     s3Uri: '',
     s3AccessKey: '',
@@ -83,6 +90,13 @@ function parseArgs(argv) {
       case '--mail-from': opts.mailFrom = next().trim(); break;
       case '--mail-webhook-url': opts.mailWebhookUrl = next().trim(); break;
       case '--mail-webhook-token': opts.mailWebhookToken = next().trim(); break;
+      case '--sms-provider': opts.smsProvider = next().trim().toLowerCase(); break;
+      case '--aliyun-sms-key-id': opts.aliyunAccessKeyId = next().trim(); break;
+      case '--aliyun-sms-key-secret': opts.aliyunAccessKeySecret = next().trim(); break;
+      case '--aliyun-sms-sign-name': opts.aliyunSmsSignName = next().trim(); break;
+      case '--aliyun-sms-template-code': opts.aliyunSmsTemplateCode = next().trim(); break;
+      case '--sms-webhook-url': opts.smsWebhookUrl = next().trim(); break;
+      case '--sms-webhook-token': opts.smsWebhookToken = next().trim(); break;
       case '--s3-endpoint': opts.s3Endpoint = next().trim(); break;
       case '--s3-uri': opts.s3Uri = next().trim(); break;
       case '--s3-access-key': opts.s3AccessKey = next().trim(); break;
@@ -247,11 +261,26 @@ function main() {
     ['DESK_MAIL_FROM', mailFrom],
     ['DESK_BACKUP_PASSPHRASE', backupPassphrase],
   ];
+  const smsProvider = opts.smsProvider || existing.get('DESK_SMS_PROVIDER') || '';
+  const aliyunKeyId = opts.aliyunAccessKeyId || existing.get('DESK_ALIYUN_ACCESS_KEY_ID') || '';
+  const aliyunKeySecret = opts.aliyunAccessKeySecret || existing.get('DESK_ALIYUN_ACCESS_KEY_SECRET') || '';
+  const aliyunSignName = opts.aliyunSmsSignName || existing.get('DESK_ALIYUN_SMS_SIGN_NAME') || '';
+  const aliyunTemplateCode = opts.aliyunSmsTemplateCode || existing.get('DESK_ALIYUN_SMS_TEMPLATE_CODE') || '';
+  const smsWebhookUrl = opts.smsWebhookUrl || existing.get('DESK_SMS_WEBHOOK_URL') || '';
+  const smsWebhookToken = opts.smsWebhookToken || existing.get('DESK_SMS_WEBHOOK_TOKEN') || '';
+
   if (opts.baseDomain) secretEntries.push(['DESK_BASE_DOMAIN', opts.baseDomain]);
   if (opts.icp) secretEntries.push(['DESK_ICP_NUMBER', opts.icp]);
   if (opts.psb) secretEntries.push(['DESK_PSB_NUMBER', opts.psb]);
   if (opts.mailWebhookUrl) secretEntries.push(['DESK_MAIL_WEBHOOK_URL', opts.mailWebhookUrl]);
   if (opts.mailWebhookToken) secretEntries.push(['DESK_MAIL_WEBHOOK_TOKEN', opts.mailWebhookToken]);
+  if (smsProvider) secretEntries.push(['DESK_SMS_PROVIDER', smsProvider]);
+  if (aliyunKeyId) secretEntries.push(['DESK_ALIYUN_ACCESS_KEY_ID', aliyunKeyId]);
+  if (aliyunKeySecret) secretEntries.push(['DESK_ALIYUN_ACCESS_KEY_SECRET', aliyunKeySecret]);
+  if (aliyunSignName) secretEntries.push(['DESK_ALIYUN_SMS_SIGN_NAME', aliyunSignName]);
+  if (aliyunTemplateCode) secretEntries.push(['DESK_ALIYUN_SMS_TEMPLATE_CODE', aliyunTemplateCode]);
+  if (smsWebhookUrl) secretEntries.push(['DESK_SMS_WEBHOOK_URL', smsWebhookUrl]);
+  if (smsWebhookToken) secretEntries.push(['DESK_SMS_WEBHOOK_TOKEN', smsWebhookToken]);
   if (opts.s3AccessKey) secretEntries.push(['AWS_ACCESS_KEY_ID', opts.s3AccessKey]);
   if (opts.s3SecretKey) secretEntries.push(['AWS_SECRET_ACCESS_KEY', opts.s3SecretKey]);
 

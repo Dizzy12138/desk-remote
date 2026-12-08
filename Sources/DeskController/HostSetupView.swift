@@ -29,9 +29,15 @@ enum HostDeployment {
         Bundle.main.url(forResource: "enrollment", withExtension: "json")
     }
 
+    static func nonLocal(_ candidate: String?) -> String? {
+        guard let trimmed = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty, trimmed != localServer else { return nil }
+        return trimmed
+    }
+
     static func initialServer(suggested: String?) -> String {
-        if let saved = UserDefaults.standard.string(forKey: "hostServer"), !saved.isEmpty { return saved }
-        return presetServer ?? suggested ?? localServer
+        if let saved = nonLocal(UserDefaults.standard.string(forKey: "hostServer")) { return saved }
+        return presetServer ?? nonLocal(suggested) ?? DeskAPI.defaultServer
     }
 }
 
@@ -89,7 +95,7 @@ struct HostSetupView: View {
                     DisclosureGroup("方式二：输入管理地址申请审批或导入配置文件", isExpanded: $showAdvanced) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                TextField("管理地址", text: $server, prompt: Text(HostDeployment.localServer))
+                                TextField("管理地址", text: $server, prompt: Text(DeskAPI.defaultServer))
                                     .textFieldStyle(.roundedBorder)
                                 Button("提交申请") { Task { await submit() } }
                                     .disabled(running || server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -121,7 +127,7 @@ struct HostSetupView: View {
         .frame(width: 510)
         .interactiveDismissDisabled(running)
         .task {
-            let registered = try? await Self.existingServer()
+            let registered = HostDeployment.nonLocal(try? await Self.existingServer())
             guard !Task.isCancelled else { return }
             server = registered ?? HostDeployment.initialServer(suggested: suggestedServer)
             if HostDeployment.enrollOnLaunch {
@@ -264,6 +270,10 @@ struct HostSetupView: View {
 
     static func enrollWithURL(_ link: String) async throws -> String {
         try await runInstaller(arguments: ["--url", link])
+    }
+
+    static func rebindWithURL(_ link: String) async throws -> String {
+        try await runInstaller(arguments: ["--rebind-url", link])
     }
 
     static func enrollManaged() async throws -> String {

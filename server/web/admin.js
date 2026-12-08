@@ -123,12 +123,31 @@ function showOnly(id) {
   byID('navigation').hidden = id !== 'console';
 }
 
+function setAuthTab(tab) {
+  const isRegister = tab === 'register';
+  byID('tab-login').classList.toggle('active', !isRegister);
+  byID('tab-login').setAttribute('aria-selected', String(!isRegister));
+  byID('tab-register').classList.toggle('active', isRegister);
+  byID('tab-register').setAttribute('aria-selected', String(isRegister));
+  byID('sign-in').hidden = isRegister;
+  byID('direct-register-form').hidden = !isRegister;
+  notify(null);
+}
+
 function showSignIn() {
   showOnly('sign-in-view');
   const org = byID('login-org');
-  if (!org.value) org.value = new URLSearchParams(location.search).get('org') ?? localStorage.getItem('desk.org') ?? '';
+  const urlOrg = new URLSearchParams(location.search).get('org');
+  if (!org.value && urlOrg) {
+    org.value = urlOrg;
+    byID('login-org-box').open = true;
+  }
   checkOrganization();
-  (org.value ? (byID('login-email').value ? byID('login-password') : byID('login-email')) : org).focus();
+  if (!byID('direct-register-form').hidden) {
+    byID('direct-reg-account').focus();
+  } else {
+    (byID('login-email').value ? byID('login-password') : byID('login-email')).focus();
+  }
 }
 
 function showIdentity() {
@@ -137,7 +156,8 @@ function showIdentity() {
     return;
   }
   const { user, organization } = session;
-  byID('identity').textContent = `${organization.name} · ${user.name || user.email}（${roleNames[user.role] ?? user.role}）`;
+  const label = user.name || user.phone || user.email || '用户';
+  byID('identity').textContent = `${organization.name} · ${label}（${roleNames[user.role] ?? user.role}）`;
 }
 
 function applyPermissions() {
@@ -232,15 +252,27 @@ function hideLoginTotp() {
   byID('login-totp').value = '';
 }
 
+byID('tab-login').addEventListener('click', () => {
+  setAuthTab('login');
+  byID('login-email').focus();
+});
+byID('tab-register').addEventListener('click', () => {
+  setAuthTab('register');
+  byID('direct-reg-account').focus();
+});
+
 byID('sign-in').addEventListener('submit', event => {
   event.preventDefault();
   void run(async () => {
     const organization = byID('login-org').value.trim().toLowerCase();
-    const body = { organization, email: byID('login-email').value.trim(), password: byID('login-password').value };
-    if (!loginTotpField.hidden) body.totp = byID('login-totp').value.trim();
+    const account = byID('login-email').value.trim();
+    const body = { account, password: byID('login-password').value };
+    if (organization) body.organization = organization;
+    if (!loginTotpField.hidden && byID('login-totp').value.trim()) body.totp = byID('login-totp').value.trim();
     try {
-      const result = await request('/v1/auth/login', 'POST', body);
+      const result = await request('/v1/auth/direct/login', 'POST', body);
       csrf = result.csrf;
+      if (result.organization?.slug) localStorage.setItem('desk.org', result.organization.slug);
     } catch (error) {
       if (error.code === 'TOTP_REQUIRED') {
         loginTotpField.hidden = false;
@@ -248,12 +280,33 @@ byID('sign-in').addEventListener('submit', event => {
         byID('login-totp').focus();
       } else if (error.code === 'BAD_TOTP') {
         byID('login-totp').select();
+      } else if (error.code === 'MULTIPLE_ORGANIZATIONS') {
+        byID('login-org-box').open = true;
+        byID('login-org').focus();
       }
       throw error;
     }
-    localStorage.setItem('desk.org', organization);
     byID('login-password').value = '';
     hideLoginTotp();
+    await loadSession();
+    await enterConsole();
+  }, event.submitter);
+});
+
+byID('direct-register-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  void run(async () => {
+    const body = {
+      account: byID('direct-reg-account').value.trim(),
+      password: byID('direct-reg-password').value,
+    };
+    const name = byID('direct-reg-name').value.trim();
+    if (name) body.name = name;
+    const result = await request('/v1/auth/direct/register', 'POST', body);
+    csrf = result.csrf;
+    form.reset();
+    setAuthTab('login');
     await loadSession();
     await enterConsole();
   }, event.submitter);
@@ -291,6 +344,8 @@ byID('self-signup-form').addEventListener('submit', event => {
     });
     form.reset();
     byID('self-signup-box').open = false;
+    setAuthTab('login');
+    byID('login-org-box').open = true;
     byID('login-org').value = slug;
     byID('login-email').value = email;
     notify(`验证邮件已发送至 ${email}，请点击邮件中的一次性链接立即开通 14 天企业试用。`);
@@ -301,6 +356,7 @@ async function loadPublicContext() {
   try {
     const info = await request('/v1/public/org-resolve');
     byID('self-signup-box').hidden = !info.allowSelfSignup;
+    byID('tab-register').hidden = !info.allowSelfSignup;
     const icp = info.compliance?.icpNumber;
     const psb = info.compliance?.psbNumber;
     if (icp) {
@@ -312,6 +368,7 @@ async function loadPublicContext() {
       byID('compliance-psb').hidden = false;
     }
     if (info.organization) {
+      byID('login-org-box').open = true;
       byID('login-org').value = info.organization.slug;
       byID('login-org-name').textContent = `组织：${info.organization.name}`;
       byID('login-org-name').hidden = false;

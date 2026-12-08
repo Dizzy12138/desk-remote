@@ -162,12 +162,16 @@ enum DeskAgent {
                 let state = try await applyProfile(profile)
                 print(state.id.map { "设备 ID：\($0)" } ?? "此 Mac 已注册。")
             case "setup-url":
-                guard arguments.count == 2 else { throw DeskError.response("用法：desk-agent setup-url <deskremote://enroll?...>") }
-                let link = try DeskEnrollmentLink(string: arguments[1])
+                let allowRebind = arguments.count == 3 && arguments[1] == "--rebind"
+                guard arguments.count == 2 || allowRebind else {
+                    throw DeskError.response("用法：desk-agent setup-url [--rebind] <deskremote://enroll?...>")
+                }
+                let rawLink = allowRebind ? arguments[2] : arguments[1]
+                let link = try DeskEnrollmentLink(string: rawLink)
                 guard link.mode != .controller else {
                     throw DeskError.response("此链接用于登记控制端，请在 Desk Remote 应用中打开。")
                 }
-                let state = try await applyProfile(link.profile)
+                let state = try await applyProfile(link.profile, allowRebind: allowRebind)
                 print(state.id.map { "设备 ID：\($0)" } ?? "此 Mac 已注册。")
             case "setup-managed":
                 guard let link = DeskManagedPolicy.current().enrollmentLink, link.mode != .controller else {
@@ -188,7 +192,7 @@ enum DeskAgent {
                     try await monitor(state: state, api: api)
                 }
             default:
-                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <配置.json> | setup-url <链接> | setup-managed | enroll | run | once")
+                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <配置.json> | setup-url [--rebind] <链接> | setup-managed | enroll | run | once")
             }
         } catch {
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
@@ -196,9 +200,9 @@ enum DeskAgent {
         }
     }
 
-    private static func applyProfile(_ profile: DeskEnrollmentProfile) async throws -> AgentState {
+    private static func applyProfile(_ profile: DeskEnrollmentProfile, allowRebind: Bool = false) async throws -> AgentState {
         if profile.deployment == true {
-            let state = try await deploy(profile)
+            let state = try await deploy(profile, allowRebind: allowRebind)
             try? await heartbeat(state: state, api: deviceAPI(state))
             return state
         } else {
@@ -306,7 +310,7 @@ enum DeskAgent {
         return try await complete(state, invitation: code, api: api)
     }
 
-    private static func deploy(_ profile: DeskEnrollmentProfile) async throws -> AgentState {
+    private static func deploy(_ profile: DeskEnrollmentProfile, allowRebind: Bool = false) async throws -> AgentState {
         let directory = stateFile.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let lock = open(directory.appending(path: "enrollment.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW, 0o600)
@@ -314,18 +318,46 @@ enum DeskAgent {
         defer { close(lock) }
         guard flock(lock, LOCK_EX) == 0 else { throw DeskError.response("无法锁定本机注册配置。") }
 
+        let canRebind = allowRebind && (DeskManagedPolicy.current().server?.isEmpty ?? true)
         var state = FileManager.default.fileExists(atPath: stateFile.path) ? try load() : try makeState(server: profile.server)
-        try requireMatchingServer(profile.server, state: state)
-        if state.deploymentRegistered == true { return state }
-        let id = state.id ?? UUID().uuidString.lowercased()
+        if !serverMatches(profile.server, state: state) {
+            if canRebind {
+                state = try makeState(server: profile.server)
+            } else {
+                try requireMatchingServer(profile.server, state: state)
+            }
+        }
+        if state.deploymentRegistered == true && !canRebind { return state }
+
         let wantsController = profile.hostOnly == false
-        let key = wantsController ? try (state.controllerKey ?? generateCredential()) : nil
-        state.id = id
-        if let key { state.controllerKey = key }
-        try save(state)
-        let api = try deviceAPI(state)
-        let deployed = try await api.deploy(invitation: profile.invitation, credential: state.credential,
-                                            controllerKey: key, id: id, name: state.name)
+        func performDeploy(_ target: inout AgentState) async throws -> DeskDeployResult {
+            let id = target.id ?? UUID().uuidString.lowercased()
+            let key = wantsController ? try (target.controllerKey ?? generateCredential()) : nil
+            target.id = id
+            if let key { target.controllerKey = key }
+            try save(target)
+            let api = try deviceAPI(target)
+            return try await api.deploy(
+                invitation: profile.invitation,
+                credential: target.credential,
+                controllerKey: key,
+                id: id,
+                name: target.name
+            )
+        }
+
+        let deployed: DeskDeployResult
+        do {
+            deployed = try await performDeploy(&state)
+        } catch let error as DeskError where canRebind {
+            if case .response(_, let status) = error, status == 409 || status == 403 {
+                state = try makeState(server: profile.server)
+                deployed = try await performDeploy(&state)
+            } else {
+                throw error
+            }
+        }
+
         state.id = deployed.id
         state.awaitingApproval = nil
         state.pendingInvitation = nil

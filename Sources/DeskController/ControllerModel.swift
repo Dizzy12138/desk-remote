@@ -39,6 +39,7 @@ struct ControllerSettings: Equatable {
     static func clear() {
         SecItemDelete(keychainQuery as CFDictionary)
         UserDefaults.standard.removeObject(forKey: "server")
+        UserDefaults.standard.removeObject(forKey: "accountDisplayName")
     }
 
     private static let keychainQuery: [String: String] = [
@@ -54,6 +55,7 @@ struct ControllerSettings: Equatable {
 @Observable
 final class ControllerModel {
     private(set) var settings: ControllerSettings?
+    private(set) var accountDisplayName: String?
     private(set) var devices: [DeskDevice] = []
     private(set) var monitorError: String?
     private(set) var loading = false
@@ -75,6 +77,7 @@ final class ControllerModel {
 
     init(settings: ControllerSettings? = ControllerSettings.load()) {
         self.settings = settings
+        self.accountDisplayName = UserDefaults.standard.string(forKey: "accountDisplayName")
     }
 
     var forceUpdateRequired: Bool {
@@ -90,8 +93,11 @@ final class ControllerModel {
 
     func checkUpdate(serverHint: String? = nil) async {
         let policy = DeskManagedPolicy.current()
-        guard let target = settings?.server ?? serverHint ?? policy.server,
-              let api = try? DeskAPI(server: target) else { return }
+        let target = settings?.server
+            ?? HostDeployment.nonLocal(serverHint)
+            ?? policy.server
+            ?? DeskAPI.defaultServer
+        guard let api = try? DeskAPI(server: target) else { return }
         guard let status = try? await api.clientVersion() else { return }
         if policy.disableAutoUpdate && !status.forceUpdate {
             updateStatus = nil
@@ -104,10 +110,77 @@ final class ControllerModel {
         disconnect()
         ControllerSettings.clear()
         settings = nil
+        accountDisplayName = nil
         devices = []
         loaded = false
         monitorError = nil
         sessionError = nil
+    }
+
+    @discardableResult
+    func authenticateDirect(
+        register: Bool,
+        server: String,
+        account: String,
+        password: String? = nil,
+        name: String? = nil,
+        smsCode: String? = nil,
+        totp: String? = nil,
+        organization: String? = nil,
+        bindHost: Bool
+    ) async throws -> (result: DeskDirectAuthResult, hostBoundServer: String?) {
+        let api = try DeskAPI(server: server)
+        let hostName = String((Host.current().localizedName ?? "Mac").prefix(100))
+        let result: DeskDirectAuthResult
+        if register {
+            guard let password, !password.isEmpty else {
+                throw DeskError.response("请设置至少 10 位的登录密码。")
+            }
+            result = try await api.directRegister(
+                account: account,
+                password: password,
+                name: name,
+                smsCode: smsCode,
+                controllerName: hostName,
+                bindHost: bindHost
+            )
+        } else {
+            result = try await api.directLogin(
+                account: account,
+                password: password,
+                smsCode: smsCode,
+                totp: totp,
+                organization: organization,
+                controllerName: hostName,
+                bindHost: bindHost
+            )
+        }
+
+        guard let provisioned = result.controller else {
+            throw DeskError.response("当前企业组织要求先在网页后台开启两步验证（2FA），完成后再登录客户端。")
+        }
+
+        var boundServer: String? = nil
+        if bindHost, let enrollment = result.hostEnrollment {
+            if (try? await HostSetupView.rebindWithURL(enrollment.link)) != nil {
+                UserDefaults.standard.set(server, forKey: "hostServer")
+                UserDefaults.standard.set(server, forKey: HostDeployment.completedServerKey)
+                boundServer = server
+            }
+        }
+
+        let nextSettings = ControllerSettings(server: server, key: provisioned.key)
+        try await configure(nextSettings)
+        let display = result.user.displayAccount
+        UserDefaults.standard.set(display, forKey: "accountDisplayName")
+        accountDisplayName = display
+
+        let authedAPI = try DeskAPI(server: nextSettings.server, key: nextSettings.key)
+        if (try? await authedAPI.usesManagedNetwork()) == true {
+            _ = try? await HostSetupView.hostCommand(["bind-controller-host", nextSettings.server, nextSettings.key])
+            _ = try? await ManagedNetwork.connect(api: authedAPI, role: .controller)
+        }
+        return (result, boundServer)
     }
 
     func installControllerProfile(_ url: URL) async {

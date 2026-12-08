@@ -185,7 +185,7 @@ export default async function registrationRoutes(app) {
     const deviceHash = hash(credential);
     const controllerHash = controllerKey ? hash(controllerKey) : null;
     const timestamp = now();
-    return transaction(db, async client => {
+    const result = await transaction(db, async client => {
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`desk-deploy:${id}`]);
       const device = await one(client, 'SELECT org_id, credential, disabled, deployed FROM devices WHERE id = $1', [id]);
       const controller = await one(client, 'SELECT credential FROM controllers WHERE id = $1', [id]);
@@ -197,14 +197,35 @@ export default async function registrationRoutes(app) {
             !await one(client, 'SELECT 1 FROM deployment_devices WHERE device_id = $1', [id])) {
           throw issue(409, 'CONTROLLER_IDENTITY_CONFLICT', '设备已有其他控制端身份');
         }
-        return { id, hostOnly: false };
+        return { id, hostOnly: false, granted: false };
       }
       if (device?.deployed) {
-        return { id, hostOnly: true };
+        // Still allow an owner-bound personal ticket in the same org to grant this person access to the existing host.
+        const bindTicket = await one(client, `
+          UPDATE deployments SET remaining = remaining - 1
+          WHERE code = $1 AND expires > $2 AND remaining > 0 AND org_id = $3 AND owner_user_id IS NOT NULL
+          RETURNING org_id, owner_user_id
+        `, [hash(invitation), timestamp, device.org_id]);
+        if (bindTicket?.owner_user_id) {
+          await client.query(`
+            INSERT INTO grants (id, org_id, subject_type, subject_id, target_type, target_id, created_at)
+            VALUES ($1, $2, 'user', $3, 'device', $4, $5)
+            ON CONFLICT (subject_type, subject_id, target_type, target_id) DO NOTHING
+          `, [randomUUID(), bindTicket.org_id, bindTicket.owner_user_id, id, timestamp]);
+          return { id, hostOnly: true, granted: true };
+        }
+        const otherOrgTicket = await one(client, `
+          SELECT org_id FROM deployments
+          WHERE code = $1 AND expires > $2 AND remaining > 0 AND owner_user_id IS NOT NULL
+        `, [hash(invitation), timestamp]);
+        if (otherOrgTicket && otherOrgTicket.org_id !== device.org_id) {
+          throw issue(409, 'DEVICE_ORG_MISMATCH', '此设备此前绑定在其他账号空间');
+        }
+        return { id, hostOnly: true, granted: false };
       }
       const ticket = await one(client, `
         UPDATE deployments SET remaining = remaining - 1
-        WHERE code = $1 AND expires > $2 AND remaining > 0 RETURNING org_id, host_only
+        WHERE code = $1 AND expires > $2 AND remaining > 0 RETURNING org_id, host_only, owner_user_id
       `, [hash(invitation), timestamp]);
       if (!ticket) throw issue(403, 'DEPLOYMENT_INVALID', '安装票据无效、已过期或已达到安装数量');
       if (device && device.org_id !== ticket.org_id) {
@@ -220,10 +241,21 @@ export default async function registrationRoutes(app) {
           [id, ticket.org_id, name.trim(), controllerHash, timestamp]);
         await client.query('INSERT INTO deployment_devices (device_id) VALUES ($1)', [id]);
       }
+      let granted = false;
+      if (ticket.owner_user_id) {
+        await client.query(`
+          INSERT INTO grants (id, org_id, subject_type, subject_id, target_type, target_id, created_at)
+          VALUES ($1, $2, 'user', $3, 'device', $4, $5)
+          ON CONFLICT (subject_type, subject_id, target_type, target_id) DO NOTHING
+        `, [randomUUID(), ticket.org_id, ticket.owner_user_id, id, timestamp]);
+        granted = true;
+      }
       await audit(client, timestamp, { orgId: ticket.org_id, actorType: 'device', actorId: id, action: 'device.deploy',
-        targetType: 'device', targetId: id, ip: request.ip, detail: { name: name.trim(), hostOnly: ticket.host_only } });
-      return { id, hostOnly: ticket.host_only };
+        targetType: 'device', targetId: id, ip: request.ip, detail: { name: name.trim(), hostOnly: ticket.host_only, ownerBound: granted } });
+      return { id, hostOnly: ticket.host_only, granted };
     });
+    if (result.granted) await app.desk.publishPolicy();
+    return { id: result.id, hostOnly: result.hostOnly };
   });
 
   app.post('/v1/controller-enroll', {

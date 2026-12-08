@@ -8,8 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { createDeskServer } from './src/app.mjs';
 import { createPool, migrate } from './src/db.mjs';
 import { headscaleFromEnvironment } from './src/providers/headscale.mjs';
+import { smsFromEnvironment } from './src/providers/sms.mjs';
 
-export { createDeskServer, headscaleFromEnvironment };
+export { createDeskServer, headscaleFromEnvironment, smsFromEnvironment };
 
 function databaseUrl(environment) {
   const value = environment.DATABASE_URL ?? environment.DESK_DATABASE_URL;
@@ -45,6 +46,7 @@ async function main(environment) {
     mailWebhookUrl: environment.DESK_MAIL_WEBHOOK_URL || null,
     mailWebhookToken: environment.DESK_MAIL_WEBHOOK_TOKEN || null,
     mailFrom: environment.DESK_MAIL_FROM || null,
+    sms: smsFromEnvironment(environment),
     allowSelfSignup: environment.DESK_ALLOW_SELF_SIGNUP !== 'false',
     baseDomain: environment.DESK_BASE_DOMAIN || null,
     billingWebhookSecret: environment.DESK_BILLING_WEBHOOK_SECRET || null,
