@@ -5,8 +5,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { createServer } from 'node:http';
 import { promisify } from 'node:util';
 import { runHostedAcceptance } from '../../scripts/loadtest-hosted.mjs';
+import { createHeadscaleClient, nodeTag } from '../src/providers/headscale.mjs';
 import { admin, startServer } from './helpers.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -42,10 +44,11 @@ test('render-k3s-config.mjs and bootstrap-k3s.sh --dry-run generate 0600 manifes
   const envStat = await stat(join(cnOut, 'credentials.env'));
   assert.equal(envStat.mode & 0o777, 0o600);
 
-  // Verify Headscale database policy mode, empty public DERP urls, and dual regional DERP nodes
+  // Verify Headscale database policy mode, empty public DERP urls, and dual regional DERP nodes indentation
   const hsYaml = await readFile(join(cnOut, 'headscale-config.yaml'), 'utf8');
   assert.match(hsYaml, /mode: database/);
   assert.match(hsYaml, /urls: \[\]/);
+  assert.match(hsYaml, /\n        nodes:\n          - name: "desk-cn-1"/);
   assert.match(hsYaml, /derp\.cn\.deskremote\.cn/);
   assert.match(hsYaml, /derp-shanghai\.deskremote\.cn/);
 
@@ -108,3 +111,79 @@ test('loadtest-hosted.mjs executes full smoke + concurrent multi-device H6 sessi
   assert.equal(orgsAfter.status, 200);
   assert.deepEqual(orgsAfter.data.map(o => o.id), ['default']);
 });
+
+test('createHeadscaleClient supports in-cluster internalUrl and Headscale v0.23 user/forcedTags/ACL semantics', async context => {
+  const users = new Set();
+  const policies = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {};
+      res.setHeader('content-type', 'application/json');
+      if (req.method === 'POST' && req.url === '/api/v1/user') {
+        users.add(body.name);
+        res.end(JSON.stringify({ user: { id: '1', name: body.name } }));
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/api/v1/preauthkey') {
+        if (!body.user || !users.has(body.user)) {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ code: 2, message: 'user not found' }));
+          return;
+        }
+        res.end(JSON.stringify({ preAuthKey: { user: body.user, key: 'hskey-live-ok', aclTags: body.aclTags } }));
+        return;
+      }
+      if (req.method === 'PUT' && req.url === '/api/v1/policy') {
+        const parsed = JSON.parse(body.policy);
+        if (!Array.isArray(parsed.acls) || parsed.acls.length === 0) {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ code: 2, message: 'loading ACL policy file: empty policy' }));
+          return;
+        }
+        policies.push(parsed);
+        res.end(JSON.stringify({ policy: body.policy }));
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/api/v1/node') {
+        res.end(JSON.stringify({
+          nodes: [
+            { id: '9', online: true, forcedTags: ['tag:desk-host-d1'], ipAddresses: ['100.64.0.9'] },
+          ],
+        }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end('{}');
+    });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  context.after(() => server.close());
+  const { port } = server.address();
+
+  const hs = createHeadscaleClient({
+    url: 'https://mesh.remote.aifansuper.com',
+    internalUrl: `http://127.0.0.1:${port}`,
+    apiKey: 'hs-secret',
+    user: 'desk-infra',
+  });
+
+  // 1. Enrollment returns public HTTPS server while talking over internalUrl HTTP and auto-creating desk-infra user
+  const enrolled = await hs.enroll('tag:desk-host-d1');
+  assert.equal(enrolled.server, 'https://mesh.remote.aifansuper.com');
+  assert.equal(enrolled.key, 'hskey-live-ok');
+
+  // 2. Zero-session policy publish still emits a valid non-empty ACL list for Headscale v0.23
+  await hs.publish(['tag:desk-host-d1'], [], id => nodeTag('controller', id));
+  assert.equal(policies.length, 1);
+  assert.deepEqual(policies[0].tagOwners['tag:desk-host-d1'], ['desk-infra']);
+  assert.equal(policies[0].acls.length, 1);
+
+  // 3. Active session publish emits GameStream TCP + UDP rules and forcedTags resolve node IP
+  await hs.publish(['tag:desk-controller-c1', 'tag:desk-host-d1'], [{ controller: 'c1', device: 'd1' }], id => nodeTag('controller', id));
+  assert.equal(policies.length, 2);
+  assert.equal(policies[1].acls.length, 2);
+  assert.equal(await hs.addressForTag('tag:desk-host-d1'), '100.64.0.9');
+});
+

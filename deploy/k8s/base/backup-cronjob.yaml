@@ -19,9 +19,13 @@ spec:
           restartPolicy: OnFailure
           securityContext:
             runAsNonRoot: true
+            runAsUser: 100
+            runAsGroup: 101
+            fsGroup: 101
           containers:
             - name: pg-backup
               image: ghcr.io/dizzy12138/desk-remote-server:1.0.0
+              imagePullPolicy: IfNotPresent
               command: ["/app/scripts/backup-db.sh"]
               env:
                 - name: DESK_BACKUP_DIR

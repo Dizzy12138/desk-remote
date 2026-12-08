@@ -7,26 +7,41 @@ export const nodeTag = (role, id) => `tag:desk-${role}-${id}`;
  * Single Headscale instance client with short-TTL tag indexing so concurrent session starts do not re-fetch the
  * full node list on every request.
  */
-export function createHeadscaleClient({ url, apiKey, nodeCacheMs = 2_000 }) {
+export function createHeadscaleClient({ url, internalUrl = null, apiKey, user = 'desk-infra', nodeCacheMs = 2_000 }) {
   if (!url || !apiKey) throw new Error('Headscale 分片需要同时提供 url 和 apiKey。');
   const origin = new URL(url);
   if (origin.protocol !== 'https:' || origin.username || origin.password ||
       origin.pathname !== '/' || origin.search || origin.hash) {
     throw new Error('Headscale 地址必须为可验证的 HTTPS 服务根地址。');
   }
+  const apiOrigin = internalUrl ? new URL(internalUrl) : origin;
+  if (!['http:', 'https:'].includes(apiOrigin.protocol) || apiOrigin.username || apiOrigin.password ||
+      apiOrigin.pathname !== '/' || apiOrigin.search || apiOrigin.hash) {
+    throw new Error('Headscale 内部通信地址必须为有效的 HTTP/HTTPS 服务根地址。');
+  }
 
   let cache = null;
   let inflight = null;
+  let userEnsured = false;
 
   async function call(path, method = 'GET', body) {
     const headers = { authorization: `Bearer ${apiKey}` };
     if (body) headers['content-type'] = 'application/json';
-    const res = await fetch(new URL('/api/v1/' + path, origin), {
+    const res = await fetch(new URL('/api/v1/' + path, apiOrigin), {
       method, headers, body: body && JSON.stringify(body),
       redirect: 'error', signal: AbortSignal.timeout(6000),
     });
-    if (!res.ok) throw new Error(`Headscale ${method} ${path} HTTP ${res.status}`);
+    if (!res.ok) {
+      const detail = await res.text().catch(() => '');
+      throw new Error(`Headscale ${method} ${path} HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+    }
     return res.json();
+  }
+
+  async function ensureInfraUser() {
+    if (userEnsured) return;
+    await call('user', 'POST', { name: user }).catch(() => {});
+    userEnsured = true;
   }
 
   function indexNodes(nodes) {
@@ -34,7 +49,8 @@ export function createHeadscaleClient({ url, apiKey, nodeCacheMs = 2_000 }) {
     const countsByTag = new Map();
     const allTags = new Set();
     for (const node of nodes) {
-      for (const tag of node.tags ?? []) {
+      const nodeTags = [...new Set([...(node.tags ?? []), ...(node.forcedTags ?? []), ...(node.validTags ?? [])])];
+      for (const tag of nodeTags) {
         allTags.add(tag);
         if (node.online) {
           countsByTag.set(tag, (countsByTag.get(tag) ?? 0) + 1);
@@ -63,25 +79,40 @@ export function createHeadscaleClient({ url, apiKey, nodeCacheMs = 2_000 }) {
     return inflight;
   }
 
+  function nodeHasTag(node, tag) {
+    return (node.tags?.includes(tag)) || (node.forcedTags?.includes(tag)) || (node.validTags?.includes(tag));
+  }
+
   return {
     server: origin.origin,
     invalidateCache() {
       cache = null;
     },
     async publish(tags, assignments, controllerTag) {
-      const owners = Object.fromEntries(tags.map(tag => [tag, []]));
-      // Only GameStream ports are reachable. The Sunshine administration API stays local.
-      const grants = assignments.map(({ controller, device }) => ({
-        src: [controllerTag(controller)], dst: [nodeTag('host', device)],
-        ip: ['tcp:47984', 'tcp:47989', 'tcp:48010', 'udp:47998', 'udp:47999', 'udp:48000', 'udp:48002', 'udp:48010'],
-      }));
-      await call('policy', 'PUT', { policy: JSON.stringify({ tagOwners: owners, grants }) });
+      await ensureInfraUser();
+      const owners = Object.fromEntries(tags.map(tag => [tag, [user]]));
+      // Only GameStream TCP/UDP ports are reachable. The Sunshine administration API (47990) stays local.
+      const acls = [];
+      for (const { controller, device } of assignments) {
+        const src = [controllerTag(controller)];
+        const host = nodeTag('host', device);
+        acls.push(
+          { action: 'accept', proto: 'tcp', src, dst: [`${host}:47984,47989,48010`] },
+          { action: 'accept', proto: 'udp', src, dst: [`${host}:47998,47999,48000,48002,48010`] },
+        );
+      }
+      // Headscale v0.23 rejects policies whose `acls` list is completely empty ("empty policy").
+      // Keep a non-routable loopback placeholder when zero sessions are active so all peer traffic stays blocked.
+      if (!acls.length) {
+        acls.push({ action: 'accept', proto: 'tcp', src: ['127.0.0.1/32'], dst: ['127.0.0.1/32:9'] });
+      }
+      await call('policy', 'PUT', { policy: JSON.stringify({ tagOwners: owners, acls }) });
     },
     async nodes() {
       return (await loadSnapshot()).nodes;
     },
     address(nodes, tag) {
-      const matched = nodes.filter(node => node.tags?.includes(tag) && node.online);
+      const matched = nodes.filter(node => nodeHasTag(node, tag) && node.online);
       if (matched.length !== 1) return null;
       return matched[0].ipAddresses?.find(value => networkIP.test(value)) ?? null;
     },
@@ -94,10 +125,26 @@ export function createHeadscaleClient({ url, apiKey, nodeCacheMs = 2_000 }) {
       return snapshot.allTags.has(tag);
     },
     async enroll(tag) {
-      const result = await call('preauthkey', 'POST', {
-        aclTags: [tag], reusable: false, ephemeral: false,
+      await ensureInfraUser();
+      const payload = {
+        user,
+        aclTags: [tag],
+        reusable: false,
+        ephemeral: false,
         expiration: new Date(Date.now() + 300_000).toISOString(),
-      });
+      };
+      let result;
+      try {
+        result = await call('preauthkey', 'POST', payload);
+      } catch (err) {
+        if (String(err?.message).includes('user not found')) {
+          userEnsured = false;
+          await ensureInfraUser();
+          result = await call('preauthkey', 'POST', payload);
+        } else {
+          throw err;
+        }
+      }
       const key = result.preAuthKey?.key;
       if (!key) throw new Error('Headscale 没有返回入网凭据。');
       cache = null;
@@ -105,7 +152,7 @@ export function createHeadscaleClient({ url, apiKey, nodeCacheMs = 2_000 }) {
     },
     async removeNodes(tag) {
       const { nodes } = await call('node');
-      const matched = (nodes ?? []).filter(node => node.tags?.includes(tag));
+      const matched = (nodes ?? []).filter(node => nodeHasTag(node, tag));
       for (const node of matched) await call(`node/${encodeURIComponent(node.id)}`, 'DELETE');
       cache = null;
       return matched.length;
@@ -175,6 +222,7 @@ function enhanceShard(shard) {
  */
 export function headscaleFromEnvironment(environment) {
   const nodeCacheMs = Number(environment.DESK_HEADSCALE_NODE_CACHE_MS ?? '2000');
+  const defaultUser = environment.DESK_HEADSCALE_USER || 'desk-infra';
   if (environment.DESK_HEADSCALE_SHARDS) {
     let parsed;
     try {
@@ -188,13 +236,29 @@ export function headscaleFromEnvironment(environment) {
     }
     const shards = new Map(entries.map(([id, cfg]) => [
       id,
-      createHeadscaleClient({ url: cfg.url, apiKey: cfg.apiKey, nodeCacheMs }),
+      createHeadscaleClient({
+        url: cfg.url,
+        internalUrl: cfg.internalUrl ?? null,
+        apiKey: cfg.apiKey,
+        user: cfg.user || defaultUser,
+        nodeCacheMs,
+      }),
     ]));
     return normalizeNetworkProvider({ shards });
   }
 
-  const { DESK_HEADSCALE_URL: server, DESK_HEADSCALE_API_KEY: apiKey } = environment;
+  const {
+    DESK_HEADSCALE_URL: server,
+    DESK_HEADSCALE_INTERNAL_URL: internalUrl,
+    DESK_HEADSCALE_API_KEY: apiKey,
+  } = environment;
   if (!server && !apiKey) return null;
   if (!server || !apiKey) throw new Error('同时设置 DESK_HEADSCALE_URL 和 DESK_HEADSCALE_API_KEY。');
-  return normalizeNetworkProvider(createHeadscaleClient({ url: server, apiKey, nodeCacheMs }));
+  return normalizeNetworkProvider(createHeadscaleClient({
+    url: server,
+    internalUrl: internalUrl ?? null,
+    apiKey,
+    user: defaultUser,
+    nodeCacheMs,
+  }));
 }

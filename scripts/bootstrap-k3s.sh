@@ -159,6 +159,12 @@ vm.overcommit_memory = 1
   else
     printf '%s' "$SYSCTL_CONTENT" > "$SYSCTL_FILE"
     sysctl --system >/dev/null
+    # Multi-NIC bare-metal servers often have Netplan source-routing rules (e.g. pref 200 from <host-ip> lookup 200)
+    # that lack cni0 routes, causing k3s apiserver replies to Pod CIDR 10.42.0.0/16 to egress out the physical gateway.
+    if command -v ip >/dev/null 2>&1; then
+      ip rule show | grep -q 'to 10.42.0.0/16 lookup main' || ip rule add pref 100 to 10.42.0.0/16 lookup main
+      ip rule show | grep -q 'to 10.43.0.0/16 lookup main' || ip rule add pref 101 to 10.43.0.0/16 lookup main
+    fi
   fi
 else
   echo "==> [2/7] 已跳过 sysctl 内核调优。"
@@ -198,9 +204,9 @@ if [[ "$LOCAL_IMAGE" -eq 1 ]]; then
   echo "==> [4/7] 在本机构建 ${IMAGE_TAG} 并导入 k3s containerd"
   run_cmd docker build -f "$REPO_ROOT/server/Dockerfile" -t "$IMAGE_TAG" "$REPO_ROOT"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] docker save $IMAGE_TAG | k3s ctr images import -"
+    echo "[dry-run] docker save $IMAGE_TAG | k3s ctr -n k8s.io images import -"
   else
-    docker save "$IMAGE_TAG" | k3s ctr images import -
+    docker save "$IMAGE_TAG" | k3s ctr -n k8s.io images import -
   fi
 else
   echo "==> [4/7] 使用远端容器镜像（如需本机源码构建导入可加 --local-image）。"
@@ -235,7 +241,7 @@ else
 
   # Auto-mint Headscale API key on first bootstrap if still set to placeholder
   if grep -q "PENDING_HEADSCALE_BOOTSTRAP" "$CONFIG_DIR/credentials.env"; then
-    HS_KEY="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale apikeys create --expiration 365d | tr -d '\r\n ')"
+    HS_KEY="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale apikeys create --expiration 365d | tail -n 1 | tr -d '\r\n ')"
     if [[ -n "$HS_KEY" ]]; then
       node "$REPO_ROOT/scripts/render-k3s-config.mjs" "${RENDER_ARGS[@]}" --headscale-api-key "$HS_KEY" --output "$CONFIG_DIR" >/dev/null
       "${KUBECTL[@]}" apply -f "$CONFIG_DIR/desk-secrets.yaml"
@@ -247,22 +253,25 @@ else
   # Ensure DERP verify-clients sidecar is joined to Headscale under system user 'desk-infra'
   "${KUBECTL[@]}" -n desk-remote rollout status deployment/desk-derp --timeout=180s
   "${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale users create desk-infra >/dev/null 2>&1 || true
-  INFRA_USER_ID="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale users list -o json | node -e '
-    let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", () => {
-      const list = JSON.parse(s || "[]");
-      const u = list.find(x => x.name === "desk-infra");
-      if (u && u.id !== undefined) process.stdout.write(String(u.id));
-    });
-  ')"
-  if [[ -n "$INFRA_USER_ID" ]]; then
-    DERP_PREAUTH="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale preauthkeys create --user "$INFRA_USER_ID" --expiration 24h | tr -d '\r\n ')"
-    if [[ -n "$DERP_PREAUTH" ]]; then
-      "${KUBECTL[@]}" -n desk-remote exec deployment/desk-derp -c tailscaled -- \
-        tailscale --socket=/var/run/tailscale/tailscaled.sock up \
-        --login-server="http://desk-headscale.desk-remote.svc.cluster.local:8080" \
-        --authkey="$DERP_PREAUTH" --hostname="desk-derp-${REGION}" --accept-dns=false >/dev/null 2>&1 || true
-      echo "    自建 DERP (-verify-clients) 节点已完成组网鉴权绑定。"
+  DERP_PREAUTH="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale preauthkeys create --user desk-infra --expiration 24h 2>/dev/null | tail -n 1 | tr -d '\r\n ' || true)"
+  if [[ -z "$DERP_PREAUTH" ]]; then
+    INFRA_USER_ID="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale users list -o json | node -e '
+      let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", () => {
+        const list = JSON.parse(s || "[]");
+        const u = list.find(x => x.name === "desk-infra");
+        if (u && u.id !== undefined) process.stdout.write(String(u.id));
+      });
+    ')"
+    if [[ -n "$INFRA_USER_ID" ]]; then
+      DERP_PREAUTH="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale preauthkeys create --user "$INFRA_USER_ID" --expiration 24h | tail -n 1 | tr -d '\r\n ')"
     fi
+  fi
+  if [[ -n "$DERP_PREAUTH" ]]; then
+    "${KUBECTL[@]}" -n desk-remote exec deployment/desk-derp -c tailscaled -- \
+      tailscale --socket=/var/run/tailscale/tailscaled.sock up \
+      --login-server="http://desk-headscale.desk-remote.svc.cluster.local:8080" \
+      --authkey="$DERP_PREAUTH" --hostname="desk-derp-${REGION}" --accept-dns=false >/dev/null 2>&1 || true
+    echo "    自建 DERP (-verify-clients) 节点已完成组网鉴权绑定。"
   fi
 fi
 

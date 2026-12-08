@@ -10,6 +10,7 @@ import { approvalCode, deviceIDPattern, durations, hash, privateIPv4, validName,
 const pendingPerSource = 10;
 const pendingTotal = 5_000;
 const registrationLimit = { max: 30, timeWindow: '1 minute' };
+const deploymentLimit = { max: 300, timeWindow: '1 minute' };
 
 const nameProperty = { type: 'string', minLength: 1, maxLength: 100 };
 const tokenProperty = { type: 'string', pattern: '^[A-Za-z0-9_-]{32,128}$' };
@@ -165,7 +166,7 @@ export default async function registrationRoutes(app) {
   });
 
   app.post('/v1/deploy', {
-    config: { rateLimit: registrationLimit, invalidMessage: '注册需要有效的安装票据和本机身份' },
+    config: { rateLimit: deploymentLimit, invalidMessage: '注册需要有效的安装票据和本机身份' },
     schema: {
       tags: ['registration'], summary: 'Register a machine with a deployment ticket (host-only by default)', security: [],
       body: {

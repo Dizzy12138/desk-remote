@@ -7,7 +7,7 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 FROM node:22-alpine
 RUN apk add --no-cache postgresql17-client openssl aws-cli curl \
-    && addgroup -S desk && adduser -S -G desk desk
+    && addgroup -g 101 -S desk && adduser -u 100 -S -G desk desk
 WORKDIR /app/server
 
 COPY --from=deps /app/server/node_modules ./node_modules
@@ -19,9 +19,9 @@ COPY server/src ./src
 COPY server/web ./web
 
 RUN chmod +x /app/scripts/backup-db.sh /app/scripts/restore-db.sh \
-    && chown -R desk:desk /app
+    && chown -R 100:101 /app
 
-USER desk
+USER 100:101
 ENV NODE_ENV=production \
     DESK_BIND=0.0.0.0 \
     DESK_PORT=8787
