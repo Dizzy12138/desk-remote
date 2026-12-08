@@ -1,9 +1,23 @@
+import ApplicationServices
 import Darwin
 import DeskCore
 import Foundation
 import Security
 
-private struct AgentState: Codable {
+private struct StoredAgentState: Codable {
+    let server: String
+    var credential: String?
+    let name: String
+    let address: String?
+    var pendingInvitation: String?
+    var id: String?
+    var awaitingApproval: Bool?
+    var controllerKey: String?
+    var deploymentRegistered: Bool?
+    var hostOnlyDeployment: Bool?
+}
+
+private struct AgentState {
     let server: String
     let credential: String
     let name: String
@@ -13,8 +27,44 @@ private struct AgentState: Codable {
     var awaitingApproval: Bool?
     var controllerKey: String?
     var deploymentRegistered: Bool?
+    var hostOnlyDeployment: Bool?
 
     var isRegistered: Bool { pendingInvitation == nil && awaitingApproval != true }
+}
+
+private enum AgentKeychain {
+    private static let service = "com.deskremote.agent"
+
+    static func read(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+        ]
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func write(_ value: String, account: String) -> Bool {
+        let data = Data(value.utf8)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecSuccess { return true }
+        if status == errSecItemNotFound {
+            var item = query
+            item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
 }
 
 @main
@@ -23,6 +73,8 @@ enum DeskAgent {
     private static let stateFile = environment["DESK_AGENT_STATE"].map { URL(fileURLWithPath: $0) }
         ?? URL.applicationSupportDirectory.appending(path: "DeskRemote/agent.json")
     private static var captureRetryFile: URL { stateFile.deletingLastPathComponent().appending(path: "retry-capture") }
+    private static var disconnectStreamFile: URL { stateFile.deletingLastPathComponent().appending(path: "disconnect-stream") }
+    private static var keychainPrefix: String { stateFile.standardizedFileURL.path }
 
     static func main() async {
         umask(0o077)
@@ -39,10 +91,14 @@ enum DeskAgent {
                 }
             case "local-identity":
                 let state = try load()
-                guard state.deploymentRegistered == true, let id = state.id, let key = state.controllerKey else {
+                guard state.deploymentRegistered == true, let id = state.id else {
                     throw DeskError.response("本机尚未完成安装登记。")
                 }
-                FileHandle.standardOutput.write(try JSONEncoder().encode(["id": id, "server": state.server, "key": key]))
+                var payload: [String: String] = ["id": id, "server": state.server]
+                if let key = state.controllerKey, state.hostOnlyDeployment != true {
+                    payload["key"] = key
+                }
+                FileHandle.standardOutput.write(try JSONEncoder().encode(payload))
             case "device-code", "device-health", "connection-password", "assistance-password":
                 let state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
@@ -56,6 +112,27 @@ enum DeskAgent {
                 } else {
                     print(try await api.generateConnectionPassword())
                 }
+            case "approve-session", "reject-session", "disconnect-session":
+                guard arguments.count == 2 else { throw DeskError.response("缺少会话标识。") }
+                let state = try load()
+                guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
+                let api = try deviceAPI(state)
+                if arguments.first == "approve-session" {
+                    try await api.decideHostSession(lease: arguments[1], approve: true)
+                } else if arguments.first == "reject-session" {
+                    try await api.decideHostSession(lease: arguments[1], approve: false)
+                } else {
+                    try await api.disconnectHostSession(lease: arguments[1])
+                    try? Data().write(to: disconnectStreamFile, options: .atomic)
+                }
+            case "bind-controller-host":
+                guard arguments.count == 3 else { throw DeskError.response("缺少控制端地址或凭据。") }
+                let state = try load()
+                guard state.isRegistered, serverMatches(arguments[1], state: state) else {
+                    throw DeskError.response("本机尚未登记到同一管理服务。")
+                }
+                let controllerAPI = try DeskAPI(server: arguments[1], key: arguments[2])
+                _ = try await controllerAPI.bindControllerHost(deviceCredential: state.credential)
             case "registration-status":
                 try writeRegistration(await registrationStatus(load()))
             case "retry-capture":
@@ -80,14 +157,21 @@ enum DeskAgent {
                     throw DeskError.response("注册配置文件无效。")
                 }
                 let profile = try JSONDecoder().decode(DeskEnrollmentProfile.self, from: data)
-                let state: AgentState
-                if profile.deployment == true {
-                    state = try await deploy(profile)
-                    try? await heartbeat(state: state, api: deviceAPI(state))
-                } else {
-                    state = try await register(server: profile.server, invitation: profile.invitation)
-                    try await heartbeat(state: state, api: deviceAPI(state))
+                let state = try await applyProfile(profile)
+                print(state.id.map { "设备 ID：\($0)" } ?? "此 Mac 已注册。")
+            case "setup-url":
+                guard arguments.count == 2 else { throw DeskError.response("用法：desk-agent setup-url <deskremote://enroll?...>") }
+                let link = try DeskEnrollmentLink(string: arguments[1])
+                guard link.mode != .controller else {
+                    throw DeskError.response("此链接用于登记控制端，请在 Desk Remote 应用中打开。")
                 }
+                let state = try await applyProfile(link.profile)
+                print(state.id.map { "设备 ID：\($0)" } ?? "此 Mac 已注册。")
+            case "setup-managed":
+                guard let link = DeskManagedPolicy.current().enrollmentLink, link.mode != .controller else {
+                    throw DeskError.response("未检测到企业 MDM 托管登记配置。")
+                }
+                let state = try await applyProfile(link.profile)
                 print(state.id.map { "设备 ID：\($0)" } ?? "此 Mac 已注册。")
             case "enroll":
                 let state = try await register(server: environment["DESK_SERVER"], invitation: environment["DESK_INVITATION"])
@@ -102,11 +186,23 @@ enum DeskAgent {
                     try await monitor(state: state, api: api)
                 }
             default:
-                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <注册配置.json> | enroll | run | once")
+                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <配置.json> | setup-url <链接> | setup-managed | enroll | run | once")
             }
         } catch {
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
             exit(1)
+        }
+    }
+
+    private static func applyProfile(_ profile: DeskEnrollmentProfile) async throws -> AgentState {
+        if profile.deployment == true {
+            let state = try await deploy(profile)
+            try? await heartbeat(state: state, api: deviceAPI(state))
+            return state
+        } else {
+            let state = try await register(server: profile.server, invitation: profile.invitation)
+            try await heartbeat(state: state, api: deviceAPI(state))
+            return state
         }
     }
 
@@ -220,16 +316,22 @@ enum DeskAgent {
         try requireMatchingServer(profile.server, state: state)
         if state.deploymentRegistered == true { return state }
         let id = state.id ?? UUID().uuidString.lowercased()
-        let key = try state.controllerKey ?? generateCredential()
+        let wantsController = profile.hostOnly == false
+        let key = wantsController ? try (state.controllerKey ?? generateCredential()) : nil
         state.id = id
-        state.controllerKey = key
+        if let key { state.controllerKey = key }
         try save(state)
         let api = try deviceAPI(state)
-        state.id = try await api.deploy(invitation: profile.invitation, credential: state.credential,
-                                        controllerKey: key, id: id, name: state.name)
+        let deployed = try await api.deploy(invitation: profile.invitation, credential: state.credential,
+                                            controllerKey: key, id: id, name: state.name)
+        state.id = deployed.id
         state.awaitingApproval = nil
         state.pendingInvitation = nil
         state.deploymentRegistered = true
+        state.hostOnlyDeployment = deployed.hostOnly ?? !wantsController
+        if state.hostOnlyDeployment == true {
+            state.controllerKey = nil
+        }
         try save(state)
         return state
     }
@@ -284,8 +386,11 @@ enum DeskAgent {
         var nextHeartbeat = ContinuousClock.now
         var lastError: String?
         while !Task.isCancelled {
-            if (try? FileManager.default.removeItem(at: captureRetryFile)) != nil,
-               let issue = await sunshine.issue(), issue != .starting {
+            if (try? FileManager.default.removeItem(at: disconnectStreamFile)) != nil {
+                await sunshine.stop()
+                nextHeartbeat = .now
+            } else if (try? FileManager.default.removeItem(at: captureRetryFile)) != nil,
+                      let issue = await sunshine.issue(), issue != .starting {
                 await sunshine.stop()
                 nextHeartbeat = .now
             }
@@ -302,7 +407,10 @@ enum DeskAgent {
                         FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
                     }
                 }
-                let issue: DeskHostIssue? = if address != nil { await sunshine.issue() } else { .network }
+                var issue: DeskHostIssue? = if address != nil { await sunshine.issue() } else { .network }
+                if issue == nil && !AXIsProcessTrusted() {
+                    issue = .accessibilityPermission
+                }
                 do { try await api.heartbeat(ready: issue == nil, address: address, issue: issue) }
                 catch DeskError.unauthorized(let message) { throw DeskError.unauthorized(message) }
                 catch { /* Retry the heartbeat on the next interval. */ }
@@ -348,12 +456,65 @@ enum DeskAgent {
     }
 
     private static func load() throws -> AgentState {
-        try JSONDecoder().decode(AgentState.self, from: Data(contentsOf: stateFile))
+        let raw = try JSONDecoder().decode(StoredAgentState.self, from: Data(contentsOf: stateFile))
+        let deviceAccount = "device:\(keychainPrefix)"
+        let controllerAccount = "controller:\(keychainPrefix)"
+        let useKeychain = environment["DESK_AGENT_USE_KEYCHAIN"] != "0"
+        let credential: String
+        var shouldRewrite = false
+        if useKeychain, let stored = AgentKeychain.read(account: deviceAccount) {
+            credential = stored
+            if raw.credential != nil { shouldRewrite = true }
+        } else if let plain = raw.credential {
+            credential = plain
+            if useKeychain && AgentKeychain.write(plain, account: deviceAccount) {
+                shouldRewrite = true
+            }
+        } else {
+            throw DeskError.response("无法从 macOS 钥匙串读取本机设备密钥。")
+        }
+
+        var controllerKey = raw.controllerKey
+        if useKeychain {
+            if let storedController = AgentKeychain.read(account: controllerAccount) {
+                controllerKey = storedController
+                if raw.controllerKey != nil { shouldRewrite = true }
+            } else if let plainController = raw.controllerKey,
+                      AgentKeychain.write(plainController, account: controllerAccount) {
+                shouldRewrite = true
+            }
+        }
+
+        let state = AgentState(
+            server: raw.server, credential: credential, name: raw.name, address: raw.address,
+            pendingInvitation: raw.pendingInvitation, id: raw.id, awaitingApproval: raw.awaitingApproval,
+            controllerKey: controllerKey, deploymentRegistered: raw.deploymentRegistered,
+            hostOnlyDeployment: raw.hostOnlyDeployment
+        )
+        if shouldRewrite { try? save(state) }
+        return state
     }
 
     private static func save(_ state: AgentState) throws {
         try FileManager.default.createDirectory(at: stateFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(state).write(to: stateFile, options: .atomic)
+        let useKeychain = environment["DESK_AGENT_USE_KEYCHAIN"] != "0"
+        let deviceInKeychain = useKeychain && AgentKeychain.write(state.credential, account: "device:\(keychainPrefix)")
+        let controllerInKeychain = useKeychain && (state.controllerKey.map {
+            AgentKeychain.write($0, account: "controller:\(keychainPrefix)")
+        } ?? true)
+        let disk = StoredAgentState(
+            server: state.server,
+            credential: deviceInKeychain ? nil : state.credential,
+            name: state.name,
+            address: state.address,
+            pendingInvitation: state.pendingInvitation,
+            id: state.id,
+            awaitingApproval: state.awaitingApproval,
+            controllerKey: controllerInKeychain ? nil : state.controllerKey,
+            deploymentRegistered: state.deploymentRegistered,
+            hostOnlyDeployment: state.hostOnlyDeployment
+        )
+        try JSONEncoder().encode(disk).write(to: stateFile, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateFile.path)
     }
 

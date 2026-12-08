@@ -1,7 +1,7 @@
 import { all } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
-import { deploymentDeviceIDs } from './devices.mjs';
+import { controllerHostMap } from './devices.mjs';
 
 const policyLock = 7_315_202;
 
@@ -18,8 +18,8 @@ export function createPolicyPublisher({ db, network, now, log }) {
     const client = await db.connect();
     try {
       await client.query('SELECT pg_advisory_lock($1)', [policyLock]);
-      const deployed = await deploymentDeviceIDs(client);
-      const controllerTag = id => nodeTag(deployed.has(id) ? 'host' : 'controller', id);
+      const hostMap = await controllerHostMap(client);
+      const controllerTag = id => (hostMap.has(id) ? nodeTag('host', hostMap.get(id)) : nodeTag('controller', id));
       const controllers = (await all(client, 'SELECT id FROM controllers')).map(({ id }) => controllerTag(id));
       const hosts = (await all(client, 'SELECT id FROM devices')).map(({ id }) => nodeTag('host', id));
       const assignments = await all(client, `
@@ -28,11 +28,11 @@ export function createPolicyPublisher({ db, network, now, log }) {
         JOIN organizations co ON co.id = c.org_id JOIN organizations dor ON dor.id = d.org_id
         LEFT JOIN users u ON u.id = c.user_id
         WHERE NOT c.disabled AND NOT d.disabled AND NOT co.disabled AND NOT dor.disabled AND c.id <> d.id
-          AND (c.user_id IS NULL OR NOT u.disabled)
+          AND (c.user_id IS NULL OR NOT u.disabled) AND NOT dor.require_host_consent
         UNION
         SELECT l.controller_id, l.device_id FROM leases l
         JOIN controllers c ON c.id = l.controller_id JOIN devices d ON d.id = l.device_id
-        WHERE l.temporary AND l.expires > $1 AND NOT c.disabled AND NOT d.disabled
+        WHERE l.state = 'active' AND l.expires > $1 AND NOT c.disabled AND NOT d.disabled
         ORDER BY 1, 2
       `, [now()]);
       await network.publish([...new Set([...controllers, ...hosts])], assignments, controllerTag);

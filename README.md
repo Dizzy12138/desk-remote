@@ -45,8 +45,12 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 | `DESK_DEFAULT_ORG_NAME` | 默认组织名称 |
 | `DESK_LAN_TLS_BIND` / `_CERT` / `_KEY` / `_PORT` | 局域网试点的可选 HTTPS 监听 |
 | `DESK_DATA_KEY` | 加密两步验证密钥和 SSO Client Secret 的密钥（建议 32 字节以上随机值，生产必填并单独备份）；未设置时由 `DESK_ADMIN_KEY` 派生 |
-| `DESK_PUBLIC_URL` | 对外访问地址，如 `https://desk.example.cn`，用于生成单点登录回调地址 |
+| `DESK_PUBLIC_URL` | 对外访问地址，如 `https://desk.example.cn`，用于生成单点登录回调地址与设备登记链接 |
 | `DESK_OIDC_ALLOW_PRIVATE` | 设为 `true` 允许内网身份提供方（仅私有化部署；托管环境要求公网 HTTPS，防止 SSRF） |
+| `DESK_UPDATE_ENABLED` | 是否开启客户端自动更新提示与更新源（默认 `true`，私有化可设 `false`） |
+| `DESK_CLIENT_LATEST_VERSION` / `DESK_CLIENT_MIN_VERSION` | 最新客户端版本与最低兼容版本（默认 `0.7.0` / `0.6.0`；低于最低版本返回 `426 UPGRADE_REQUIRED`） |
+| `DESK_MACOS_DOWNLOAD_URL` / `DESK_WINDOWS_DOWNLOAD_URL` | macOS `.pkg` 与 Windows `.msi` 下载地址；配置后服务端自动提供 Sparkle 2.x 更新源 `/v1/client/appcast.xml` |
+| `DESK_SPARKLE_EDDSA_SIGNATURE` / `DESK_MACOS_DOWNLOAD_LENGTH` | 可选，Sparkle 更新包的 EdDSA 签名与字节长度 |
 
 > 0.7.0 起服务端改用 PostgreSQL，旧版 `local/desk.sqlite` 数据不会自动迁移，试点设备需重新登记。
 
@@ -79,13 +83,18 @@ curl -sX POST https://desk.example.org/v1/platform/organizations \
 
 ### 控制端跟人走
 
-控制端 App 仍用原来的「创建控制端密钥」流程：App 打开网页后台并带入审批码，员工用自己的账号登录后选择「添加为我的个人控制端」。此后该控制端的权限来自这个人：授权给他本人或他所在用户组的设备都会出现在列表里；暂停或删除这个人，他名下所有电脑上的控制端立即失效。员工可在「我的账号」里退出某台电脑。原有的共享（机器）控制端继续可用。
+控制端 App 点击「网页登录并绑定此控制端」后打开网页后台并带入审批码，员工用自己的账号或单点登录确认「添加为我的个人控制端」。此后该控制端的权限来自这个人：授权给他本人或他所在用户组的设备都会出现在列表里；暂停或删除这个人，他名下所有电脑上的控制端立即失效。员工可在「我的账号」或客户端设置里退出某台电脑。原有的共享（机器）控制端继续可用。
 
 授权在「分组与授权」中配置：把**人员、用户组或控制端**授权给**设备或设备分组**。调整分组成员或撤销授权时，失去权限的进行中会话会被立即结束。
 
+### 被控端连接提示、本机确认与一键断开
+
+- **常驻状态与一键断开**：macOS 菜单栏（`MenuBarExtra`）与主窗口、Windows 系统托盘与主窗口在被远控时常驻提示「正在被 [组织 · 姓名] 远程控制」，被控电脑前的人员可随时一键「立即断开」（服务端立即撤销租约与 Headscale 网络策略，本机同步重启串流会话）。
+- **本机确认策略**：组织可在「组织设置」开启「要求被控端本机确认才允许连接」（`requireHostConsent`）；**跨组织临时协助始终强制要求被控端本机确认**。确认前不放行 Headscale 网络访问、不下发串流配对码，界面同时展示请求方组织名与人员姓名。
+
 组织可在 `PATCH /v1/admin/organization` 中关闭 `allowExternalAssistance`，禁止其他组织的控制端用临时协助密码连接本组织设备。长期连接密码只在本组织内有效。会话历史与审计分别见 `GET /v1/admin/sessions`、`GET /v1/admin/audit`，网页后台「活动记录」页展示最近记录。完整接口见 [`server/openapi.json`](server/openapi.json)（运行时也可访问 `/openapi.json`）。错误响应统一为 `{"code": "...", "message": "..."}`，客户端应按 `code` 判断。
 
-用于多机时，通过现有 HTTPS 反向代理提供设备可访问的管理地址。被控 Mac 通过出站 HTTPS 注册和上报心跳，无需固定公网 IP 或入站端口。`127.0.0.1` 只适用于运行管理服务的那台 Mac。
+用于多机时，通过现有 HTTPS 反向代理提供设备可访问的管理地址。被控端通过出站 HTTPS 注册和上报心跳，无需固定公网 IP 或入站端口。`127.0.0.1` 只适用于运行管理服务的那台本机。
 
 ## 部署自动组网
 
@@ -96,23 +105,50 @@ export DESK_HEADSCALE_URL='https://mesh.example.org'
 export DESK_HEADSCALE_API_KEY="$(cat /path/to/headscale-api.key)"
 ```
 
-Desk Remote 会在该实例发布根据设备分配生成的网络访问规则，现有规则会被覆盖。两端自动申请一次性入网凭据，使用 Tailscale 建立加密连接。网络允许时直连，无法直连时使用 Headscale 配置的 DERP。两台 Mac 都只需出站连接。建议沿用 Headscale 的默认 Tailscale IPv4 地址段。
+Desk Remote 会在该实例发布根据设备分配生成的网络访问规则，现有规则会被覆盖。两端自动申请一次性入网凭据，使用 Tailscale 建立加密连接。网络允许时直连，无法直连时使用 Headscale 配置的 DERP。两台电脑都只需出站连接。建议沿用 Headscale 的默认 Tailscale IPv4 地址段。
 
-Mac 安装包从 `DESK_VENDOR_DIR` 读取已验证签名的 `Sunshine.app` 和 `Moonlight.app`。从 `DESK_MAC_NETWORK_DIR`（默认 `local/network-bin`）读取开源组网工具 `tailscale`、`tailscaled` 和其 `LICENSE`。有 Go 1.27.4 及 Xcode 工具链时，可运行 `scripts/build-mac-network.sh` 构建。通用安装包在已登录用户的 Mac 上安装 Desk Remote 专用后台服务，使用独立的本机套接字与组网身份。当前试点使用 Apple 芯片 Mac。同一份安装包可发给多台受信任的 Mac，内置票据有效期为 24 小时，最多可登记构建时指定的数量。每台 Mac 独立生成设备身份。Mac 已连接其他 Tailscale 身份时，先确认该设备是否专用于此部署。
+## 构建通用签名安装包与运行时登记（推荐）
 
-## 构建通用安装包
+每个平台只构建并签名一份**不含任何服务器地址或票据**的通用安装包，安装后通过**一键登记链接、MDM / MSI 属性或 JSON 文件**注入登记信息，不会破坏公证与数字签名。部署票据默认仅授予被控身份（`hostOnly: true`），控制端按人员账号登录绑定。
 
-所有 Mac 安装同一份包，安装时自动登记本机。首次打开会补做未完成的登记，同时显示本机设备 ID 和被分配的远程设备。在网页后台为每台控制 Mac 分配可访问的设备，分配前新设备没有主动连接权限。
+### 1. 构建与签名
+
+**macOS 通用安装包（Developer ID 签名 + Apple 公证）：**
 
 ```sh
-DESK_DEFAULT_SERVER='https://desk.example.org' \
+DESK_CODESIGN_IDENTITY='Developer ID Application: Your Company (TEAMID)' \
+DESK_INSTALLER_IDENTITY='Developer ID Installer: Your Company (TEAMID)' \
+DESK_NOTARY_PROFILE='desk-notary' \
 DESK_VENDOR_DIR="$PWD/local/vendor" \
-DESK_DEPLOY_LIMIT=10 \
 DESK_PKG_OUTPUT="$PWD/local/Desk Remote.pkg" \
-scripts/build-preauthorized-mac.sh
+scripts/package-mac.sh
 ```
 
-构建从 `DESK_ADMIN_KEY` 或 `local/admin.key` 读取管理密钥，安装包仅携带有期限和数量限制的安装票据。本机试点可以省略 `DESK_DEFAULT_SERVER`，使用 `127.0.0.1:8787`。安装包尚未做发行签名和公证。
+（本地开发省略上述签名变量时自动使用临时 ad-hoc 签名。）
+
+**Windows 通用安装包（EV 代码签名 + WiX v5 MSI）：**
+
+```sh
+DESK_CERT_SHA1='<EV 证书指纹>' \
+DESK_BUILD_MSI=1 \
+scripts/build-windows.sh
+```
+
+产出通用单文件 `Desk Remote 0.7.0 Windows x64.exe` 与安装到 `Program Files\Desk Remote` 的企业安装包 `DeskRemote-0.7.0-x64.msi`（安装时自动配置 `DeskRemoteNetwork` 系统服务与组网防火墙规则，普通员工启动无需管理员弹窗）。
+
+### 2. 三种运行时登记方式
+
+1. **一键登记链接 / 二维码（≤ 3 步）**：在管理后台「设备管理 → 生成登记链接」生成 `deskremote://enroll?server=...&ticket=...&mode=deploy` 链接发给员工；安装客户端后点击链接（或粘贴到客户端），自动完成被控登记。
+2. **企业批量静默部署**：
+   - **Windows MSI / 组策略**：
+     ```powershell
+     msiexec /i DeskRemote-0.7.0-x64.msi SERVER="https://desk.example.cn" TICKET="<批量票据>" MODE="deploy" /qn
+     ```
+     或写入注册表 `HKLM\SOFTWARE\Policies\DeskRemote`（`Server`、`Ticket`、`Mode`、`UpdateUrl`、`DisableAutoUpdate`）。
+   - **macOS MDM**：下发配置描述文件 `com.deskremote`（写入 `/Library/Managed Preferences/com.deskremote.plist` 的 `Server`、`Ticket`、`Mode`、`UpdateURL`、`DisableAutoUpdate`），安装 `.pkg` 时自动完成登记。
+3. **JSON 配置文件导入**（保留兼容）：从后台下载 `.json` 文件，在客户端导入或运行 `scripts/install-agent.sh "/path/to/Desk Enrollment.json"`。
+
+（旧版把单次部署票据打进包内的试点脚本 `scripts/build-preauthorized-mac.sh` 仍保留兼容，正式分发请改用 `scripts/package-mac.sh`。）
 
 普通客户端也保留申请注册和配置导入：
 

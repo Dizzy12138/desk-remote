@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { audit } from '../audit.mjs';
 import { one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
@@ -18,25 +19,29 @@ export async function endSessions(db, timestamp, reason) {
   `, [timestamp, reason]);
 }
 
-/** Expires temporary grants and closes history for lapsed leases. Returns true when the network policy changed. */
+/** Expires lapsed leases and pending consent requests. Returns true when the network policy may have changed. */
 export async function sweepSessions(db, timestamp) {
   return transaction(db, async client => {
-    const removed = (await client.query('DELETE FROM leases WHERE temporary AND expires <= $1', [timestamp])).rowCount;
     await client.query(`
-      UPDATE sessions_history h SET ended_at = l.expires, end_reason = 'expired'
+      UPDATE sessions_history h SET ended_at = l.expires,
+        end_reason = CASE WHEN l.state = 'pending' THEN 'consent-timeout' ELSE 'expired' END
       FROM leases l WHERE l.id = h.id AND h.ended_at IS NULL AND l.expires <= $1
     `, [timestamp]);
+    const removedActive = (await client.query(`
+      DELETE FROM leases WHERE expires <= $1 RETURNING state
+    `, [timestamp])).rows.some(row => row.state === 'active');
     await endSessions(client, timestamp, 'expired');
     await client.query('DELETE FROM pairing_jobs WHERE expires <= $1', [timestamp]);
     await client.query('DELETE FROM network_admissions WHERE expires <= $1', [timestamp]);
     await client.query('DELETE FROM connection_attempts WHERE window_ends <= $1', [timestamp]);
-    return removed > 0;
+    return removedActive;
   });
 }
 
 /**
- * Starts a remote-control session.
- * @param controller  { id, orgId, name }
+ * Starts a remote-control session (or queues a pending consent request on the host when policy requires it).
+ * Cross-organization external assistance ALWAYS requires local confirmation on the controlled host.
+ * @param controller  { id, orgId, orgName, name, displayName }
  * @param device      row with id, org_id, name, address, lastSeen, ready, healthReason and, for password methods, password
  * @param method      'assigned' | 'password' | 'assistance' | 'external-assistance'
  */
@@ -46,6 +51,11 @@ export async function startSession(app, { controller, device, method, ip }) {
   const assistance = method === 'assistance' || method === 'external-assistance';
   const status = deviceStatus(device, now());
   if (status !== 'ready') throw unavailable(device, status);
+
+  const orgPolicy = device.requireHostConsent !== undefined
+    ? { require_host_consent: device.requireHostConsent }
+    : await one(db, 'SELECT require_host_consent FROM organizations WHERE id = $1', [device.org_id]);
+  const requireConsent = Boolean(orgPolicy?.require_host_consent) || method === 'external-assistance';
 
   let source = null;
   if (network) {
@@ -73,22 +83,38 @@ export async function startSession(app, { controller, device, method, ip }) {
 
   const lease = randomUUID();
   const issuedAt = now();
-  const expires = issuedAt + durations.lease;
+  const state = requireConsent ? 'pending' : 'active';
+  const expires = issuedAt + (requireConsent ? durations.consent : durations.lease);
+  const controllerLabel = controller.displayName ?? controller.name;
+  const controllerOrgName = controller.orgName ?? '';
+
+  // Close history on any lapsed lease for this device before replacing it.
+  await db.query(`
+    UPDATE sessions_history h SET ended_at = l.expires,
+      end_reason = CASE WHEN l.state = 'pending' THEN 'consent-timeout' ELSE 'expired' END
+    FROM leases l WHERE l.id = h.id AND l.device_id = $1 AND h.ended_at IS NULL AND l.expires <= $2
+  `, [device.id, issuedAt]);
+
   const inserted = await db.query(`
-    INSERT INTO leases (device_id, id, expires, controller_id, temporary) VALUES ($1, $2, $3, $4, $5)
-    ON CONFLICT (device_id) DO UPDATE SET id = excluded.id, expires = excluded.expires,
-      controller_id = excluded.controller_id, temporary = excluded.temporary
-    WHERE leases.expires <= $6
-  `, [device.id, lease, expires, controller.id, temporary, issuedAt]);
-  if (!inserted.rowCount) throw issue(409, 'DEVICE_OCCUPIED', '设备正在被控制');
-  // A replaced, lapsed lease ends its history row.
+    INSERT INTO leases (
+      device_id, id, expires, controller_id, temporary, state, method,
+      controller_name, controller_org_id, controller_org_name, source_address, started_at
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+    ON CONFLICT (device_id) DO UPDATE SET
+      id = excluded.id, expires = excluded.expires, controller_id = excluded.controller_id,
+      temporary = excluded.temporary, state = excluded.state, method = excluded.method,
+      controller_name = excluded.controller_name, controller_org_id = excluded.controller_org_id,
+      controller_org_name = excluded.controller_org_name, source_address = excluded.source_address,
+      started_at = excluded.started_at
+    WHERE leases.expires <= $13
+  `, [
+    device.id, lease, expires, controller.id, temporary, state, method,
+    controllerLabel, controller.orgId, controllerOrgName, source, requireConsent ? null : issuedAt, issuedAt,
+  ]);
+  if (!inserted.rowCount) throw issue(409, 'DEVICE_OCCUPIED', '设备正在被控制或等待本机确认');
   await endSessions(db, issuedAt, 'expired');
 
   try {
-    if (source) {
-      await publishPolicy();
-      if (!await one(db, 'SELECT 1 FROM leases WHERE id = $1 AND expires > $2', [lease, now()])) throw revoked();
-    }
     if (assistance) {
       const consumed = (await db.query(`
         UPDATE devices SET assistance_password = NULL, assistance_expires = NULL
@@ -96,9 +122,13 @@ export async function startSession(app, { controller, device, method, ip }) {
       `, [device.id, device.password, now()])).rowCount;
       if (!consumed) throw issue(403, 'ASSISTANCE_EXPIRED', '临时协助密码已失效');
     }
+    if (!requireConsent && source) {
+      await publishPolicy();
+      if (!await one(db, 'SELECT 1 FROM leases WHERE id = $1 AND expires > $2', [lease, now()])) throw revoked();
+    }
   } catch (error) {
     await db.query('DELETE FROM leases WHERE id = $1', [lease]);
-    if (source) await publishPolicy().catch(() => {});
+    if (!requireConsent && source) await publishPolicy().catch(() => {});
     throw error;
   }
 
@@ -106,14 +136,142 @@ export async function startSession(app, { controller, device, method, ip }) {
     INSERT INTO sessions_history (id, device_org_id, controller_org_id, device_id, device_name, controller_id,
       controller_name, method, source_ip, started_at)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-  `, [lease, device.org_id, controller.orgId, device.id, device.name, controller.id, controller.name, method, ip, issuedAt]);
+  `, [lease, device.org_id, controller.orgId, device.id, device.name, controller.id, controllerLabel, method, ip, issuedAt]);
 
-  if (!source) return { lease, address: device.address };
+  if (requireConsent) {
+    return { lease, state: 'pending', expires, deviceID: device.id };
+  }
+  if (!source) return { lease, state: 'active', address: device.address };
   const pin = pairingPin();
   await db.query(`
     INSERT INTO pairing_jobs (device_id, lease, pin, source, expires) VALUES ($1, $2, $3, $4, $5)
     ON CONFLICT (device_id) DO UPDATE SET lease = excluded.lease, pin = excluded.pin, source = excluded.source,
       expires = excluded.expires
   `, [device.id, lease, pin, source, expires]);
-  return { lease, address: device.address, pin, deviceID: device.id };
+  return { lease, state: 'active', address: device.address, pin, deviceID: device.id };
+}
+
+/** Host user approves or rejects a pending incoming connection on the controlled machine. */
+export async function decideHostSession(app, { deviceId, orgId, leaseId, approve, ip }) {
+  const { db, now, publishPolicy } = app.desk;
+  const timestamp = now();
+  if (!approve) {
+    const rejected = await transaction(db, async client => {
+      const row = await one(client, `
+        DELETE FROM leases WHERE id = $1 AND device_id = $2 AND state = 'pending' AND expires > $3
+        RETURNING controller_id, controller_org_id, controller_name, method
+      `, [leaseId, deviceId, timestamp]);
+      if (!row) throw issue(404, 'SESSION_NOT_FOUND', '连接请求不存在或已过期');
+      await endSessions(client, timestamp, 'host-rejected');
+      const orgs = row.controller_org_id && row.controller_org_id !== orgId ? [orgId, row.controller_org_id] : [orgId];
+      for (const targetOrg of orgs) {
+        await audit(client, timestamp, {
+          orgId: targetOrg, actorType: 'device', actorId: deviceId, action: 'session.consent-rejected',
+          targetType: 'session', targetId: leaseId, ip,
+          detail: { controllerId: row.controller_id, controllerName: row.controller_name, method: row.method },
+        });
+      }
+      return row;
+    });
+    return { ok: true, state: 'rejected', method: rejected.method };
+  }
+
+  const approved = await transaction(db, async client => {
+    const row = await one(client, `
+      SELECT * FROM leases WHERE id = $1 AND device_id = $2 AND state = 'pending' AND expires > $3 FOR UPDATE
+    `, [leaseId, deviceId, timestamp]);
+    if (!row) throw issue(404, 'SESSION_NOT_FOUND', '连接请求不存在或已过期');
+    const validController = await one(client, `
+      SELECT 1 FROM controllers c JOIN organizations o ON o.id = c.org_id LEFT JOIN users u ON u.id = c.user_id
+      WHERE c.id = $1 AND NOT c.disabled AND NOT o.disabled AND (c.user_id IS NULL OR NOT u.disabled)
+    `, [row.controller_id]);
+    const stillAssigned = row.temporary || await one(client, `
+      SELECT 1 FROM effective_assignments WHERE controller_id = $1 AND device_id = $2
+    `, [row.controller_id, deviceId]);
+    if (!validController || !stillAssigned) {
+      await client.query('DELETE FROM leases WHERE id = $1', [leaseId]);
+      await endSessions(client, timestamp, 'access-revoked');
+      throw revoked();
+    }
+    const activeExpires = timestamp + durations.lease;
+    await client.query(`
+      UPDATE leases SET state = 'active', expires = $2, started_at = $3 WHERE id = $1
+    `, [leaseId, activeExpires, timestamp]);
+    if (row.source_address) {
+      await client.query(`
+        INSERT INTO pairing_jobs (device_id, lease, pin, source, expires) VALUES ($1, $2, $3, $4, $5)
+        ON CONFLICT (device_id) DO UPDATE SET lease = excluded.lease, pin = excluded.pin,
+          source = excluded.source, expires = excluded.expires
+      `, [deviceId, leaseId, pairingPin(), row.source_address, activeExpires]);
+    }
+    const orgs = row.controller_org_id && row.controller_org_id !== orgId ? [orgId, row.controller_org_id] : [orgId];
+    for (const targetOrg of orgs) {
+      await audit(client, timestamp, {
+        orgId: targetOrg, actorType: 'device', actorId: deviceId, action: 'session.consent-approved',
+        targetType: 'session', targetId: leaseId, ip,
+        detail: { controllerId: row.controller_id, controllerName: row.controller_name, method: row.method },
+      });
+    }
+    return row;
+  });
+  await publishPolicy();
+  return { ok: true, state: 'active', method: approved.method };
+}
+
+/** Host user immediately terminates an active (or pending) session from the controlled machine. */
+export async function disconnectHostSession(app, { deviceId, orgId, leaseId, ip }) {
+  const { db, now, publishPolicy } = app.desk;
+  const timestamp = now();
+  const removed = await transaction(db, async client => {
+    const row = await one(client, `
+      DELETE FROM leases WHERE id = $1 AND device_id = $2
+      RETURNING controller_id, controller_org_id, controller_name, state, method
+    `, [leaseId, deviceId]);
+    if (!row) throw issue(404, 'SESSION_NOT_FOUND', '当前没有进行中的连接');
+    await client.query('DELETE FROM pairing_jobs WHERE device_id = $1 AND lease = $2', [deviceId, leaseId]);
+    const reason = row.state === 'pending' ? 'host-rejected' : 'host-disconnected';
+    await endSessions(client, timestamp, reason);
+    const orgs = row.controller_org_id && row.controller_org_id !== orgId ? [orgId, row.controller_org_id] : [orgId];
+    for (const targetOrg of orgs) {
+      await audit(client, timestamp, {
+        orgId: targetOrg, actorType: 'device', actorId: deviceId, action: 'session.host-disconnected',
+        targetType: 'session', targetId: leaseId, ip,
+        detail: { controllerId: row.controller_id, controllerName: row.controller_name, method: row.method, previousState: row.state },
+      });
+    }
+    return row;
+  });
+  if (removed.state === 'active') await publishPolicy();
+  return { ok: true };
+}
+
+/** Controller polls the state of a session that is waiting for host confirmation. */
+export async function inspectControllerSession(app, { controllerId, leaseId }) {
+  const { db, now } = app.desk;
+  const timestamp = now();
+  const row = await one(db, `
+    SELECT l.id, l.device_id, l.state, l.expires, d.address, p.pin
+    FROM leases l JOIN devices d ON d.id = l.device_id
+    LEFT JOIN pairing_jobs p ON p.device_id = l.device_id AND p.lease = l.id AND p.expires > $3
+    WHERE l.id = $1 AND l.controller_id = $2
+  `, [leaseId, controllerId, timestamp]);
+  if (row && row.expires > timestamp) {
+    if (row.state === 'pending') {
+      return { lease: row.id, state: 'pending', expires: row.expires, deviceID: row.device_id };
+    }
+    return {
+      lease: row.id, state: 'active', address: row.address,
+      ...(row.pin ? { pin: row.pin } : {}), deviceID: row.device_id,
+    };
+  }
+  if (row && row.expires <= timestamp) {
+    await sweepSessions(db, timestamp);
+    if (row.state === 'pending') throw issue(409, 'CONSENT_TIMEOUT', '对方未在规定时间内确认连接');
+  }
+  const history = await one(db, 'SELECT end_reason FROM sessions_history WHERE id = $1 AND controller_id = $2',
+    [leaseId, controllerId]);
+  if (history?.end_reason === 'host-rejected') throw issue(403, 'SESSION_REJECTED', '对方拒绝了远程连接');
+  if (history?.end_reason === 'host-disconnected') throw issue(409, 'SESSION_DISCONNECTED', '对方已断开远程连接');
+  if (history?.end_reason === 'consent-timeout') throw issue(409, 'CONSENT_TIMEOUT', '对方未在规定时间内确认连接');
+  throw issue(409, 'SESSION_EXPIRED', '会话已过期');
 }

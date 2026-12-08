@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 struct LocalIdentity: Decodable {
     let id: String
     let server: String
-    let key: String
+    let key: String?
 }
 
 enum HostDeployment {
@@ -13,6 +13,9 @@ enum HostDeployment {
     static let completedServerKey = "completedHostRegistrationServer"
 
     static var presetServer: String? {
+        if let managed = DeskManagedPolicy.current().server, (try? DeskAPI(server: managed)) != nil {
+            return managed
+        }
         guard let server = Bundle.main.object(forInfoDictionaryKey: "DeskDefaultServer") as? String,
               (try? DeskAPI(server: server)) != nil else { return nil }
         return server
@@ -40,10 +43,12 @@ struct HostSetupView: View {
     }
 
     let suggestedServer: String?
+    var onCompleted: ((String) -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @AppStorage("hostServer") private var savedServer = ""
     @State private var server = ""
+    @State private var enrollLinkText = ""
     @State private var showAdvanced = false
     @State private var choosing = false
     @State private var running = false
@@ -53,34 +58,51 @@ struct HostSetupView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("注册这台 Mac").font(.title2.bold())
+            Text("登记这台 Mac").font(.title2.bold())
             if let result {
                 Text(result).textSelection(.enabled)
-            } else if let pending {
-                Text("等待网页后台批准").font(.headline)
-                Text("核对这台 Mac 的名称和设备 ID 后批准，客户端会自动完成注册。")
-                    .foregroundStyle(.secondary)
-                LabeledContent("审批码") {
-                    Text(pending.id).monospaced().textSelection(.enabled)
-                }
-                if let deviceID = pending.deviceID {
-                    LabeledContent("设备 ID") {
-                        Text(deviceID).font(.callout.monospaced()).textSelection(.enabled)
-                    }
-                }
             } else {
-                if running || failure == nil {
-                    ProgressView("正在提交注册申请…")
-                }
-                DisclosureGroup("高级设置", isExpanded: $showAdvanced) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        TextField("管理地址", text: $server, prompt: Text(HostDeployment.localServer))
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("方式一：粘贴管理后台生成的登记链接").font(.subheadline.weight(.semibold))
+                    HStack {
+                        TextField("deskremote://enroll?server=...", text: $enrollLinkText)
                             .textFieldStyle(.roundedBorder)
-                        Button("导入注册配置") { choosing = true }
+                        Button("立即登记") { Task { await submitLink() } }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(running || enrollLinkText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
-                    .padding(.top, 8)
                 }
-                .disabled(running)
+                Divider()
+                if let pending {
+                    Text("等待网页后台批准").font(.headline)
+                    Text("核对这台 Mac 的名称和设备 ID 后批准，客户端会自动完成登记。")
+                        .foregroundStyle(.secondary)
+                    LabeledContent("审批码") {
+                        Text(pending.id).monospaced().textSelection(.enabled)
+                    }
+                    if let deviceID = pending.deviceID {
+                        LabeledContent("设备 ID") {
+                            Text(deviceID).font(.callout.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                } else {
+                    DisclosureGroup("方式二：输入管理地址申请审批或导入配置文件", isExpanded: $showAdvanced) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                TextField("管理地址", text: $server, prompt: Text(HostDeployment.localServer))
+                                    .textFieldStyle(.roundedBorder)
+                                Button("提交申请") { Task { await submit() } }
+                                    .disabled(running || server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                            Button("导入 JSON 登记文件…") { choosing = true }
+                        }
+                        .padding(.top, 8)
+                    }
+                    .disabled(running)
+                }
+                if running {
+                    ProgressView("正在登记本机…")
+                }
             }
             if let failure {
                 Label(failure, systemImage: "exclamationmark.circle")
@@ -92,22 +114,19 @@ struct HostSetupView: View {
                 if let pending {
                     Button("打开网页后台") { openURL(pending.approvalURL) }
                         .buttonStyle(.borderedProminent)
-                } else if result == nil && failure != nil {
-                    Button("重试注册") { Task { await submit() } }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut(.defaultAction)
-                        .disabled(running || server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }
         .padding(24)
-        .frame(width: 485)
+        .frame(width: 510)
         .interactiveDismissDisabled(running)
         .task {
             let registered = try? await Self.existingServer()
             guard !Task.isCancelled else { return }
             server = registered ?? HostDeployment.initialServer(suggested: suggestedServer)
-            await submit()
+            if HostDeployment.enrollOnLaunch {
+                await submit()
+            }
         }
         .task(id: pending?.id) {
             if pending != nil { await waitForApproval() }
@@ -117,6 +136,21 @@ struct HostSetupView: View {
             case .success(let file): Task { await importProfile(file) }
             case .failure(let error): failure = error.localizedDescription
             }
+        }
+    }
+
+    private func submitLink() async {
+        guard !running else { return }
+        running = true
+        failure = nil
+        defer { running = false }
+        do {
+            let link = try DeskEnrollmentLink(string: enrollLinkText)
+            result = try await Self.enrollWithURL(link.url.absoluteString)
+            markCompleted(server: link.server)
+            onCompleted?(link.server)
+        } catch {
+            if !Task.isCancelled { failure = error.localizedDescription }
         }
     }
 
@@ -131,6 +165,7 @@ struct HostSetupView: View {
             if let profile = HostDeployment.enrollmentProfile, address == HostDeployment.presetServer {
                 result = try await Self.runInstaller(arguments: [profile.path])
                 markCompleted(server: address)
+                onCompleted?(address)
                 return
             }
             let progress = try await Self.registration(["request-registration", address])
@@ -186,6 +221,7 @@ struct HostSetupView: View {
         result = try await Self.runInstaller(arguments: ["--finish-registration"])
         failure = nil
         markCompleted(server: savedServer)
+        onCompleted?(savedServer)
     }
 
     private func markCompleted(server: String) {
@@ -201,6 +237,10 @@ struct HostSetupView: View {
         defer { if hasAccess { file.stopAccessingSecurityScopedResource() } }
         do {
             result = try await Self.runInstaller(arguments: [file.path])
+            if let srv = try? await Self.existingServer() {
+                markCompleted(server: srv)
+                onCompleted?(srv)
+            }
         } catch {
             failure = error.localizedDescription
         }
@@ -215,6 +255,19 @@ struct HostSetupView: View {
     static func localValue(_ command: String) async throws -> String {
         let data = try await run(executable: bundledAgent(), arguments: [command])
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func hostCommand(_ arguments: [String]) async throws -> String {
+        let data = try await run(executable: bundledAgent(), arguments: arguments)
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func enrollWithURL(_ link: String) async throws -> String {
+        try await runInstaller(arguments: ["--url", link])
+    }
+
+    static func enrollManaged() async throws -> String {
+        try await runInstaller(arguments: ["--managed"])
     }
 
     static func loadLocalIdentity(_ profile: URL) async throws -> LocalIdentity {
@@ -234,7 +287,7 @@ struct HostSetupView: View {
         return identity
     }
 
-    private static func existingServer() async throws -> String? {
+    static func existingServer() async throws -> String? {
         let output = try await run(executable: bundledAgent(), arguments: ["registered-server"])
         let server = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return (try? DeskAPI(server: server)) == nil ? nil : server

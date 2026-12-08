@@ -1,8 +1,8 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Security;
 using System.Net.Http.Json;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
@@ -10,15 +10,97 @@ using System.Text.Json;
 
 namespace DeskWindows;
 
-internal record Enrollment(string Server, string Invitation, bool Deployment);
-internal record Identity(string Server, string Id, string DeviceKey, string ControllerKey, bool Registered);
+internal record Enrollment(string Server, string Invitation, bool Deployment = false, bool? HostOnly = true, string? Mode = null);
+
+internal record Identity(
+    string Server,
+    string Id,
+    string DeviceKey,
+    string? ControllerKey,
+    bool Registered,
+    string? ControllerServer = null
+);
+
 internal record Device(string Id, string Name, string? Code, string Status, bool Occupied, string? StatusDetail);
-internal record StreamLease(string Lease, string Address, string? Pin);
+internal record StreamLease(string Lease, string? State, string? Address, string? Pin, long? Expires = null);
 internal record Pairing(string Lease, string Source, string Pin);
 internal record Assistance(string Code, string Password, long Expires);
 
+internal record HostSessionInfo(
+    string Lease,
+    string ControllerName,
+    string ControllerOrgName,
+    bool External,
+    string Method,
+    long? Expires,
+    long? StartedAt
+)
+{
+    internal string DisplayCaller =>
+        string.IsNullOrWhiteSpace(ControllerOrgName) ? ControllerName : $"{ControllerOrgName} · {ControllerName}";
+}
+
+internal record LocalDeviceInfo(
+    string Code,
+    string? StatusDetail,
+    string? HealthReason,
+    HostSessionInfo? PendingSession,
+    HostSessionInfo? ActiveSession
+);
+
+internal record UpdateInfo(
+    bool Enabled,
+    string LatestVersion,
+    string MinVersion,
+    bool UpdateAvailable,
+    bool ForceUpdate,
+    string? DownloadUrl,
+    string? Notes
+);
+
+internal record ControllerApprovalDraft(string Server, string PendingKey, string Code, long Expires, Uri ApprovalUrl);
+
+internal static class EnrollmentLink
+{
+    internal static Enrollment Parse(string raw)
+    {
+        if (!Uri.TryCreate(raw?.Trim(), UriKind.Absolute, out var uri) ||
+            !string.Equals(uri.Scheme, "deskremote", StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(uri.Host, "enroll", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("请输入有效的 deskremote://enroll 登记链接。");
+
+        var query = ParseQuery(uri.Query);
+        if (!query.TryGetValue("server", out var server) || string.IsNullOrWhiteSpace(server) ||
+            !query.TryGetValue("ticket", out var ticket) || !ValidTicket(ticket))
+            throw new InvalidDataException("登记链接缺少有效的服务地址或票据。");
+
+        _ = DeskClient.SecureServer(server);
+        string mode = query.TryGetValue("mode", out var m) && !string.IsNullOrWhiteSpace(m)
+            ? m.ToLowerInvariant() : "invite";
+        if (mode is not ("invite" or "deploy" or "controller")) mode = "invite";
+        return new Enrollment(server, ticket, Deployment: mode == "deploy", HostOnly: true, Mode: mode);
+    }
+
+    private static Dictionary<string, string> ParseQuery(string query)
+    {
+        var result = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string part in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = part.IndexOf('=');
+            if (eq <= 0) continue;
+            result[Uri.UnescapeDataString(part[..eq])] = Uri.UnescapeDataString(part[(eq + 1)..]);
+        }
+        return result;
+    }
+
+    internal static bool ValidTicket(string value) =>
+        value.Length is >= 32 and <= 128 &&
+        value.All(ch => char.IsAsciiLetterOrDigit(ch) || ch is '-' or '_');
+}
+
 internal sealed class DeskClient
 {
+    internal const string ClientPlatform = "windows";
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskRemote");
     private static readonly string IdentityFile = Path.Combine(Data, "identity.dpapi");
@@ -46,7 +128,11 @@ internal sealed class DeskClient
     private static readonly HttpMethod Patch = new("PATCH");
 
     internal Identity? Local { get; private set; }
-    internal bool Registered => Local?.Registered == true;
+    internal bool Registered => Local?.Registered == true && !string.IsNullOrEmpty(Local.DeviceKey);
+    internal bool HasController => !string.IsNullOrEmpty(Local?.ControllerKey) && !string.IsNullOrEmpty(ControllerOrigin);
+    internal string? HostOrigin => Registered ? Local?.Server : null;
+    internal string? ControllerOrigin => Local?.ControllerServer ?? ( !string.IsNullOrEmpty(Local?.ControllerKey) ? Local?.Server : null );
+    internal string? AnyOrigin => HostOrigin ?? ControllerOrigin ?? Installation.ReadManagedPolicy().Server;
 
     internal DeskClient()
     {
@@ -61,29 +147,108 @@ internal sealed class DeskClient
 
     internal static Uri SecureServer(string value)
     {
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
+        string normalized = value.Trim();
+        if (!Uri.TryCreate(normalized, UriKind.Absolute, out var uri) || uri.Scheme != "https" ||
             uri.AbsolutePath != "/" || uri.UserInfo.Length != 0 || uri.Query.Length != 0 || uri.Fragment.Length != 0 ||
-            uri.IsLoopback) throw new InvalidOperationException("需要此 Windows 可访问的 HTTPS 服务地址。Mac 上的 127.0.0.1 无法跨机使用。");
+            uri.IsLoopback)
+            throw new InvalidOperationException("需要此 Windows 可访问的 HTTPS 服务地址。本机回环地址 127.0.0.1 无法跨机使用。");
         return uri;
     }
 
     internal async Task Enroll(Enrollment profile)
     {
         var origin = SecureServer(profile.Server).AbsoluteUri;
-        if (!profile.Deployment || string.IsNullOrWhiteSpace(profile.Invitation))
-            throw new InvalidDataException("请选择后台下载的跨平台登记配置。");
-        if (Local is not null && Local.Server != origin)
+        if (string.IsNullOrWhiteSpace(profile.Invitation))
+            throw new InvalidDataException("登记配置缺少有效票据。");
+
+        if (string.Equals(profile.Mode, "controller", StringComparison.OrdinalIgnoreCase))
+        {
+            string key = RandomKey();
+            await SendTo(origin, HttpMethod.Post, "v1/controller-enroll", key, new { invitation = profile.Invitation });
+            var baseIdentity = Local ?? new Identity(origin, Guid.NewGuid().ToString(), RandomKey(), null, false);
+            Save(baseIdentity with { ControllerKey = key, ControllerServer = origin });
+            return;
+        }
+
+        if (Registered && Local!.Server != origin)
             throw new InvalidOperationException("本机已登记到其他管理服务。");
         if (Registered) return;
-        var identity = Local ?? new Identity(origin, Guid.NewGuid().ToString(), RandomKey(), RandomKey(), false);
+
+        bool bidirectional = profile.Deployment && profile.HostOnly == false;
+        string deviceId = !string.IsNullOrEmpty(Local?.Id) ? Local.Id : Guid.NewGuid().ToString();
+        string deviceKey = !string.IsNullOrEmpty(Local?.DeviceKey) ? Local.DeviceKey : RandomKey();
+        string? controllerKey = bidirectional ? (Local?.ControllerKey ?? RandomKey()) : Local?.ControllerKey;
+        var identity = new Identity(origin, deviceId, deviceKey, controllerKey, false, Local?.ControllerServer);
         Save(identity);
-        var response = await Send(HttpMethod.Post, "v1/deploy", body: new
+
+        if (profile.Deployment)
         {
-            profile.Invitation, credential = identity.DeviceKey, controllerKey = identity.ControllerKey,
-            identity.Id, name = Environment.MachineName
+            object body = bidirectional
+                ? new { profile.Invitation, credential = identity.DeviceKey, controllerKey, identity.Id, name = Environment.MachineName }
+                : new { profile.Invitation, credential = identity.DeviceKey, identity.Id, name = Environment.MachineName };
+            var response = await SendTo(origin, HttpMethod.Post, "v1/deploy", body: body);
+            if (response.GetProperty("id").GetString() != identity.Id)
+                throw new InvalidDataException("登记返回了无效设备身份。");
+            bool hostOnly = !response.TryGetProperty("hostOnly", out var ho) || ho.GetBoolean();
+            Save(identity with
+            {
+                Registered = true,
+                ControllerKey = hostOnly ? Local?.ControllerKey : controllerKey,
+                ControllerServer = hostOnly ? Local?.ControllerServer : origin
+            });
+        }
+        else
+        {
+            var response = await SendTo(origin, HttpMethod.Post, "v1/enroll", body: new
+            {
+                invitation = profile.Invitation, credential = identity.DeviceKey, identity.Id, name = Environment.MachineName
+            });
+            string enrolledId = response.GetProperty("id").GetString() ?? identity.Id;
+            Save(identity with { Id = enrolledId, Registered = true });
+        }
+    }
+
+    internal async Task<ControllerApprovalDraft> BeginControllerSignIn(string serverInput)
+    {
+        var uri = SecureServer(serverInput);
+        string origin = uri.AbsoluteUri;
+        string pendingKey = RandomKey();
+        var response = await SendTo(origin, HttpMethod.Post, "v1/controller-request", pendingKey, new
+        {
+            name = Environment.MachineName
         });
-        if (response.GetProperty("id").GetString() != identity.Id) throw new InvalidDataException("登记返回了无效设备身份。");
-        Save(identity with { Registered = true });
+        string code = response.GetProperty("code").GetString()!;
+        long expires = response.GetProperty("expires").GetInt64();
+        var approvalUrl = new Uri(uri, $"admin#approve={code}");
+        return new ControllerApprovalDraft(origin, pendingKey, code, expires, approvalUrl);
+    }
+
+    internal async Task<bool> CompleteControllerSignInIfApproved(ControllerApprovalDraft draft)
+    {
+        var response = await SendTo(draft.Server, HttpMethod.Get, "v1/controller-request", draft.PendingKey);
+        if (response.GetProperty("state").GetString() != "approved") return false;
+        var current = Local ?? new Identity(draft.Server, Guid.NewGuid().ToString(), RandomKey(), null, false);
+        Save(current with { ControllerKey = draft.PendingKey, ControllerServer = draft.Server });
+        return true;
+    }
+
+    internal void SignOutController()
+    {
+        if (Local is null) return;
+        Save(Local with { ControllerKey = null, ControllerServer = null });
+    }
+
+    internal async Task BindControllerToLocalHostIfPossible()
+    {
+        if (!Registered || !HasController || Local!.Server != ControllerOrigin) return;
+        try
+        {
+            await Control(HttpMethod.Post, "v1/network/controller/bind-host", new { deviceCredential = Local.DeviceKey });
+        }
+        catch
+        {
+            // Non-fatal: controller can still use its own node if host binding is unavailable.
+        }
     }
 
     private void Save(Identity identity)
@@ -96,27 +261,52 @@ internal sealed class DeskClient
         Local = identity;
     }
 
-    internal async Task<JsonElement> Send(HttpMethod method, string route, string? key = null, object? body = null)
+    internal Task<JsonElement> Send(HttpMethod method, string route, string? key = null, object? body = null) =>
+        SendTo(AnyOrigin ?? throw new InvalidOperationException("尚未配置管理服务地址。"), method, route, key, body);
+
+    internal async Task<JsonElement> SendTo(string serverOrigin, HttpMethod method, string route, string? key = null, object? body = null)
     {
-        using var request = new HttpRequestMessage(method, new Uri(SecureServer(Local!.Server), route));
+        using var request = new HttpRequestMessage(method, new Uri(SecureServer(serverOrigin), route));
+        request.Headers.TryAddWithoutValidation("X-Desk-Client-Platform", ClientPlatform);
+        request.Headers.TryAddWithoutValidation("X-Desk-Client-Version", Installation.Revision);
         if (key is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         if (body is not null) request.Content = JsonContent.Create(body, options: Json);
         using var response = await Http.SendAsync(request);
         var payload = await response.Content.ReadFromJsonAsync<JsonElement>();
         if (!response.IsSuccessStatusCode)
-            throw new InvalidOperationException(payload.TryGetProperty("message", out var message)
-                ? message.GetString() : $"管理服务返回 HTTP {(int)response.StatusCode}。");
+        {
+            string? code = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("code", out var c) ? c.GetString() : null;
+            string text = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("message", out var message) && message.GetString() is { } msg
+                ? msg : $"管理服务返回 HTTP {(int)response.StatusCode}。";
+            throw new DeskApiException(text, (int)response.StatusCode, code);
+        }
         return payload;
     }
 
-    internal Task<JsonElement> Host(HttpMethod method, string route, object? body = null) => Send(method, route, Local!.DeviceKey, body);
-    internal Task<JsonElement> Control(HttpMethod method, string route, object? body = null) => Send(method, route, Local!.ControllerKey, body);
-    internal async Task<string> Code() => (await Host(HttpMethod.Get, "v1/local-device")).GetProperty("code").GetString()!;
+    internal Task<JsonElement> Host(HttpMethod method, string route, object? body = null) =>
+        SendTo(Local!.Server, method, route, Local.DeviceKey, body);
+
+    internal Task<JsonElement> Control(HttpMethod method, string route, object? body = null) =>
+        SendTo(ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"), method, route, Local!.ControllerKey, body);
+
+    internal async Task<LocalDeviceInfo> LocalDeviceStatus() =>
+        (await Host(HttpMethod.Get, "v1/local-device")).Deserialize<LocalDeviceInfo>(Json)
+            ?? throw new InvalidDataException("无法读取本机设备状态。");
+
+    internal async Task<string> Code() => (await LocalDeviceStatus()).Code;
     internal async Task<string> Password() => (await Host(HttpMethod.Post, "v1/connection-password")).GetProperty("password").GetString()!;
     internal async Task<Assistance> GenerateAssistance() =>
         (await Host(HttpMethod.Post, "v1/assistance-password")).Deserialize<Assistance>(Json)
             ?? throw new InvalidDataException("未能生成临时密码。");
+
+    internal Task DecideHostSession(string lease, bool approve) =>
+        Host(HttpMethod.Post, $"v1/host/sessions/{Guid.Parse(lease):D}/decision", new { approve });
+
+    internal Task DisconnectHostSession(string lease) =>
+        Host(HttpMethod.Delete, $"v1/host/sessions/{Guid.Parse(lease):D}");
+
     internal async Task<Device[]> Devices() => (await Control(HttpMethod.Get, "v1/devices")).Deserialize<Device[]>(Json) ?? [];
+
     internal async Task<StreamLease> Acquire(string? id, string code, string password)
     {
         var payload = id is null
@@ -125,11 +315,68 @@ internal sealed class DeskClient
         return payload.Deserialize<StreamLease>(Json) ?? throw new InvalidDataException("会话未创建。");
     }
 
+    internal async Task<StreamLease> PollSession(string lease) =>
+        (await Control(HttpMethod.Get, $"v1/sessions/{Guid.Parse(lease):D}")).Deserialize<StreamLease>(Json)
+            ?? throw new InvalidDataException("无法读取会话确认状态。");
+
     internal Task Heartbeat(string? issue, string? address) =>
-        Host(HttpMethod.Post, "v1/heartbeat", new { ready = issue is null, address, healthReason = issue });
+        Host(HttpMethod.Post, "v1/heartbeat", new
+        {
+            ready = issue is null,
+            address,
+            healthReason = issue,
+            platform = ClientPlatform,
+            clientVersion = Installation.Revision
+        });
+
     internal Task Complete(string lease) => Control(HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/pairing-complete");
     internal Task Renew(string lease) => Control(Patch, $"v1/sessions/{Guid.Parse(lease):D}");
     internal Task Release(string lease) => Control(HttpMethod.Delete, $"v1/sessions/{Guid.Parse(lease):D}");
+
+    internal async Task<UpdateInfo?> CheckVersion()
+    {
+        var policy = Installation.ReadManagedPolicy();
+        string? origin = AnyOrigin;
+        if (string.IsNullOrWhiteSpace(origin)) return null;
+        var payload = await SendTo(origin, HttpMethod.Get, $"v1/client/version?platform=windows&version={Uri.EscapeDataString(Installation.Revision)}");
+        var info = payload.Deserialize<UpdateInfo>(Json);
+        if (info is null) return null;
+        if (policy.DisableAutoUpdate && !info.ForceUpdate) return null;
+        if (!string.IsNullOrWhiteSpace(policy.UpdateUrl))
+            info = info with { DownloadUrl = policy.UpdateUrl };
+        return info;
+    }
+
+    internal static async Task DownloadAndLaunchUpdate(string downloadUrl)
+    {
+        var uri = SecureServerOriginAllowed(downloadUrl);
+        if (!uri.AbsolutePath.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
+        {
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+            return;
+        }
+        string tempDir = Path.Combine(Path.GetTempPath(), $"desk-update-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        string msiPath = Path.Combine(tempDir, "DeskRemote-Update.msi");
+        using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
+        response.EnsureSuccessStatusCode();
+        await using (var output = File.Create(msiPath))
+        {
+            await response.Content.CopyToAsync(output);
+        }
+        Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "msiexec.exe"))
+        {
+            UseShellExecute = true,
+            ArgumentList = { "/i", msiPath, "/passive" }
+        });
+    }
+
+    private static Uri SecureServerOriginAllowed(string url)
+    {
+        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.UserInfo.Length != 0)
+            throw new InvalidOperationException("更新下载地址必须使用 HTTPS。");
+        return uri;
+    }
 
     internal static bool TailnetAddress(string? address) =>
         IPAddress.TryParse(address, out var ip) && ip.AddressFamily == AddressFamily.InterNetwork &&
@@ -140,7 +387,7 @@ internal sealed class DeskClient
 
     internal static Process Launch(string binary, IEnumerable<string> args, bool capture = false)
     {
-        if (!File.Exists(binary)) throw new FileNotFoundException($"缺少 {Path.GetFileName(binary)}。请重新下载 Desk Remote。");
+        if (!File.Exists(binary)) throw new FileNotFoundException($"缺少 {Path.GetFileName(binary)}。请重新安装 Desk Remote。");
         var info = new ProcessStartInfo(binary)
         {
             UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(binary)!,
@@ -167,4 +414,10 @@ internal sealed class DeskClient
             throw new TimeoutException($"{Path.GetFileName(binary)} 响应超时。");
         }
     }
+}
+
+internal sealed class DeskApiException(string message, int statusCode, string? code = null) : InvalidOperationException(message)
+{
+    internal int StatusCode { get; } = statusCode;
+    internal string? Code { get; } = code;
 }

@@ -120,7 +120,7 @@ function showIdentity() {
 
 function applyPermissions() {
   const manage = can('manage');
-  for (const id of ['invite', 'deployment-profile', 'device-approval-form', 'create-controller', 'controller-approval-form',
+  for (const id of ['invite', 'deployment-profile', 'open-enrollment', 'device-approval-form', 'create-controller', 'controller-approval-form',
     'create-grant', 'create-device-group', 'create-user-group', 'generate-connection-password', 'password-hint']) {
     byID(id).hidden = !manage;
   }
@@ -169,6 +169,7 @@ async function enterConsole() {
 function resetConsole() {
   generation += 1;
   if (passwordDialog.open) passwordDialog.close();
+  if (byID('enrollment-dialog').open) byID('enrollment-dialog').close();
   mode = null;
   adminKey = '';
   csrf = '';
@@ -575,9 +576,11 @@ function details(device) {
   passwordDialogVersion += 1;
   clearConnectionPassword();
   byID('detail-title').textContent = device.name;
+  const platformLabel = device.platform === 'macos' ? 'macOS' : device.platform === 'windows' ? 'Windows' : (device.platform ?? '');
+  const versionText = [platformLabel, device.clientVersion].filter(Boolean).join(' ') || '—';
   const fields = [
-    ['设备码', device.code ?? '—'], ['状态', deviceStatus(device)[0]], ['注册时间', displayDate(device.registeredAt)],
-    ['私网地址', device.address ?? '等待组网'], ['最近心跳', displayDate(device.lastSeen)],
+    ['设备码', device.code ?? '—'], ['状态', deviceStatus(device)[0]], ['客户端版本', versionText],
+    ['注册时间', displayDate(device.registeredAt)], ['私网地址', device.address ?? '等待组网'], ['最近心跳', displayDate(device.lastSeen)],
   ];
   byID('detail-fields').replaceChildren(...fields.flatMap(([label, value]) => [node('dt', label), node('dd', value)]));
   byID('device-details').showModal();
@@ -625,14 +628,15 @@ function renderDeviceList() {
   const matches = registrations.filter(device => [device.name, device.code ?? '', device.id, device.address ?? '']
     .some(value => value.toLowerCase().includes(query)));
   byID('device-rows').replaceChildren(...(matches.length ? matches.map(renderDevice)
-    : [emptyRow(query ? '没有匹配的设备。' : '还没有注册的 Mac。', 6)]));
+    : [emptyRow(query ? '没有匹配的设备。' : '还没有注册的设备。', 6)]));
 }
 
 let updatingDevices = false;
 setInterval(async () => {
   const current = generation;
   const canRefresh = () => current === generation && can('read') && currentView() === 'devices' && !busy && !document.hidden &&
-    !byID('console').hidden && !passwordDialog.open && !byID('device-rows').contains(document.activeElement);
+    !byID('console').hidden && !passwordDialog.open && !byID('enrollment-dialog').open &&
+    !byID('device-rows').contains(document.activeElement);
   if (updatingDevices || !canRefresh()) return;
   updatingDevices = true;
   try {
@@ -914,6 +918,7 @@ const endReasons = {
   released: '主动结束', expired: '超时', 'access-revoked': '权限撤销', 'controller-disabled': '控制端暂停',
   'controller-deleted': '控制端删除', 'device-disabled': '设备暂停', 'device-deleted': '设备删除',
   'password-rotated': '密码更换', 'organization-disabled': '组织暂停', 'user-disabled': '用户暂停', 'user-deleted': '用户删除',
+  'host-rejected': '被控端拒绝', 'host-disconnected': '被控端断开', 'consent-timeout': '确认超时',
 };
 const actorTypes = { user: '用户', 'org-token': 'API 令牌', platform: '平台', controller: '控制端', device: '设备' };
 
@@ -949,6 +954,7 @@ async function refreshSettings() {
   byID('org-usage').textContent = `${organization.deviceCount ?? 0} / ${organization.deviceLimit ?? '不限'}`;
   byID('org-name').value = organization.name;
   byID('org-external').checked = Boolean(organization.allowExternalAssistance);
+  byID('org-require-consent').checked = Boolean(organization.requireHostConsent);
   byID('org-require-totp').checked = Boolean(organization.requireTotp);
   byID('sso-redirect').value = sso.redirectUri ?? '';
   const config = sso.config;
@@ -970,7 +976,7 @@ byID('organization-form').addEventListener('submit', event => {
   void run(async () => {
     await request('/v1/admin/organization', 'PATCH', {
       name: byID('org-name').value.trim(), allowExternalAssistance: byID('org-external').checked,
-      requireTotp: byID('org-require-totp').checked,
+      requireHostConsent: byID('org-require-consent').checked, requireTotp: byID('org-require-totp').checked,
     });
     await refreshSettings();
     if (mode === 'account') {
@@ -1148,18 +1154,105 @@ function downloadProfile(filename, profile) {
 
 byID('deployment-profile').addEventListener('click', event => run(async () => {
   if (location.protocol !== 'https:' || ['127.0.0.1', 'localhost', '[::1]'].includes(location.hostname)) {
-    throw new Error('请从 Windows 可访问的 HTTPS 后台下载配置。当前本机地址无法跨机使用。');
+    throw new Error('请从跨机可访问的 HTTPS 后台下载批量配置。当前本机地址无法跨机使用。');
   }
-  const profile = await request('/v1/admin/deployments', 'POST', { limit: 2 });
-  downloadProfile('Desk Remote Deployment.json', { ...profile, deployment: true });
-  notify('登记配置已下载，有效期 24 小时，最多登记两台设备。');
+  const { invitation, expires, hostOnly } = await request('/v1/admin/deployments', 'POST', { limit: 20, hostOnly: true });
+  downloadProfile('Desk Remote Deployment.json', { invitation, expires, deployment: true, hostOnly });
+  notify('批量登记配置已下载，有效期 24 小时，最多登记 20 台设备（仅被控身份）。');
 }, event.currentTarget));
 
 byID('invite').addEventListener('click', event => run(async () => {
-  downloadProfile('Desk Enrollment.json', await request('/v1/invitations', 'POST'));
+  const { invitation, expires } = await request('/v1/invitations', 'POST');
+  downloadProfile('Desk Enrollment.json', { invitation, expires });
   await refresh();
-  notify('注册配置已下载。有效期一小时，可注册一台 Mac。');
+  notify('单机登记配置已下载，有效期 1 小时。');
 }, event.currentTarget));
+
+const enrollmentDialog = byID('enrollment-dialog');
+let latestEnrollment = null;
+
+function enrollmentMessage(text) {
+  byID('enrollment-message').textContent = text ?? '';
+  byID('enrollment-message').hidden = !text;
+}
+
+function resetEnrollmentDialog() {
+  latestEnrollment = null;
+  byID('enrollment-result').hidden = true;
+  byID('enrollment-link').value = '';
+  byID('enrollment-msi-command').value = '';
+  byID('enrollment-qr').removeAttribute('src');
+  enrollmentMessage('');
+}
+
+byID('enroll-mode').addEventListener('change', () => {
+  byID('enroll-limit-row').hidden = byID('enroll-mode').value !== 'deploy';
+  resetEnrollmentDialog();
+});
+enrollmentDialog.addEventListener('close', resetEnrollmentDialog);
+byID('open-enrollment').addEventListener('click', () => {
+  resetEnrollmentDialog();
+  byID('enroll-limit-row').hidden = byID('enroll-mode').value !== 'deploy';
+  enrollmentDialog.showModal();
+});
+
+byID('generate-enrollment').addEventListener('click', async event => {
+  const button = event.currentTarget;
+  button.disabled = true;
+  enrollmentMessage('');
+  try {
+    const deployMode = byID('enroll-mode').value === 'deploy';
+    const limit = Number(byID('enroll-limit').value || 20);
+    const result = deployMode
+      ? await request('/v1/admin/deployments', 'POST', { limit, hostOnly: true })
+      : await request('/v1/invitations', 'POST');
+    latestEnrollment = { ...result, deployMode, limit };
+    byID('enrollment-link').value = result.link;
+    byID('enrollment-qr').src = result.qr;
+    const modeFlag = deployMode ? ' MODE="deploy"' : ' MODE="invite"';
+    byID('enrollment-msi-command').value = `msiexec /i DeskRemote.msi SERVER="${location.origin}" TICKET="${result.invitation}"${modeFlag} /qn`;
+    byID('enrollment-expiry').textContent = deployMode
+      ? `有效期至 ${displayDate(result.expires)}，最多登记 ${limit} 台设备（仅授予被控身份）。`
+      : `有效期至 ${displayDate(result.expires)}，仅限 1 台设备使用。`;
+    byID('enrollment-result').hidden = false;
+    if (!deployMode) await refresh();
+  } catch (error) {
+    enrollmentMessage(error.message);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+byID('copy-enrollment-link').addEventListener('click', async () => {
+  const field = byID('enrollment-link');
+  field.select();
+  try {
+    await navigator.clipboard.writeText(field.value);
+    enrollmentMessage('已复制一键登记链接。');
+  } catch {
+    enrollmentMessage('请按 ⌘C 或 Ctrl+C 复制。');
+  }
+});
+
+byID('copy-enrollment-msi').addEventListener('click', async () => {
+  const field = byID('enrollment-msi-command');
+  field.select();
+  try {
+    await navigator.clipboard.writeText(field.value);
+    enrollmentMessage('已复制 Windows MSI 部署命令。');
+  } catch {
+    enrollmentMessage('请按 ⌘C 或 Ctrl+C 复制。');
+  }
+});
+
+byID('download-enrollment-file').addEventListener('click', () => {
+  if (!latestEnrollment) return;
+  const { invitation, expires, deployMode, hostOnly } = latestEnrollment;
+  downloadProfile(
+    deployMode ? 'Desk Remote Deployment.json' : 'Desk Enrollment.json',
+    deployMode ? { invitation, expires, deployment: true, hostOnly } : { invitation, expires },
+  );
+});
 
 function bindApproval(kind, label, success) {
   const form = byID(`${kind}-approval-form`);

@@ -12,10 +12,12 @@ struct SettingsView: View {
     }
 
     let model: ControllerModel
+    var suggestedServer: String? = nil
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
     @State private var server = ""
     @State private var key = ""
+    @State private var showKeyInput = false
     @State private var error: String?
     @State private var saving = false
     @State private var importing = false
@@ -23,7 +25,7 @@ struct SettingsView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("连接设置").font(.title2.bold())
+            Text("控制端账号与连接设置").font(.title2.bold())
             if let pending {
                 approvalPanel(pending)
             } else {
@@ -33,9 +35,12 @@ struct SettingsView: View {
         }
         .textFieldStyle(.roundedBorder)
         .padding(22)
-        .frame(width: 480)
+        .frame(width: 495)
         .onAppear {
-            server = model.settings?.server ?? "http://127.0.0.1:8787"
+            server = model.settings?.server
+                ?? suggestedServer
+                ?? HostDeployment.presetServer
+                ?? "http://127.0.0.1:8787"
             key = model.settings?.key ?? ""
         }
         .task(id: pending?.request.code) {
@@ -46,30 +51,50 @@ struct SettingsView: View {
 
     private var connectionFields: some View {
         Group {
-            TextField("管理地址", text: $server, prompt: Text("http://127.0.0.1:8787"))
+            Text("使用你的企业账号或单点登录（SSO）在浏览器中批准并绑定这台控制端，可访问的设备会自动跟随你的账号。")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            TextField("管理服务地址", text: $server, prompt: Text("https://desk.example.com"))
             HStack {
-                Button("创建控制端密钥") { Task { await createController() } }
+                Button("网页登录并绑定此控制端") { Task { await createController() } }
+                    .buttonStyle(.borderedProminent)
                     .disabled(saving || trimmedServer.isEmpty)
-                Button("导入控制端配置") { importing = true }.disabled(saving)
+                Button("导入控制端配置…") { importing = true }.disabled(saving)
+                if model.settings != nil {
+                    Spacer()
+                    Button("退出控制端") {
+                        model.signOutController()
+                        key = ""
+                        dismiss()
+                    }
+                    .disabled(saving)
+                }
             }
-            SecureField("已有控制端密钥", text: $key)
+            DisclosureGroup("使用已有控制端密钥", isExpanded: $showKeyInput) {
+                VStack(alignment: .leading, spacing: 10) {
+                    SecureField("控制端密钥", text: $key)
+                    HStack {
+                        Spacer()
+                        Button(saving ? "正在验证…" : "使用密钥连接") {
+                            let settings = ControllerSettings(server: trimmedServer, key: key.trimmingCharacters(in: .whitespacesAndNewlines))
+                            Task { await connect(settings) }
+                        }
+                        .disabled(saving || trimmedServer.isEmpty || key.isEmpty)
+                    }
+                }
+                .padding(.top, 8)
+            }
             HStack {
                 Spacer()
-                Button("取消") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
-                Button(saving ? "正在验证…" : "连接") {
-                    let settings = ControllerSettings(server: trimmedServer, key: key.trimmingCharacters(in: .whitespacesAndNewlines))
-                    Task { await connect(settings) }
-                }
-                .keyboardShortcut(.defaultAction)
-                .disabled(saving || trimmedServer.isEmpty || key.isEmpty)
+                Button("关闭") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
             }
         }
     }
 
     private func approvalPanel(_ pending: PendingController) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("等待管理员批准").font(.headline)
-            Text("请在网页后台核对并批准此申请。批准后，这台控制端会自动连接管理服务。")
+            Text("请在浏览器中登录并确认绑定").font(.headline)
+            Text("核对下方八位审批码，选择「添加为我的个人控制端」即可完成登录绑定。")
                 .foregroundStyle(.secondary)
             Text(pending.request.code)
                 .font(.system(.title2, design: .monospaced).bold())
@@ -86,7 +111,7 @@ struct SettingsView: View {
                 .keyboardShortcut(.cancelAction)
                 .disabled(saving)
                 Spacer()
-                Button("打开网页后台") { openURL(pending.approvalURL) }
+                Button("打开浏览器登录") { openURL(pending.approvalURL) }
                     .buttonStyle(.borderedProminent)
             }
         }

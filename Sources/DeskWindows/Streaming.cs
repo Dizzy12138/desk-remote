@@ -1,9 +1,9 @@
 using System.Diagnostics;
 using System.IO.Pipes;
-using System.Security.Principal;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Security.Cryptography.X509Certificates;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 
@@ -35,8 +35,8 @@ internal sealed class Streaming(DeskClient client)
         },
     }) { Timeout = TimeSpan.FromSeconds(8) };
 
-    private readonly string sunshine = DeskClient.Vendor("Sunshine", "sunshine.exe");
-    private readonly string moonlight = DeskClient.Vendor("Moonlight", "Moonlight.exe");
+    private static string SunshineExe => DeskClient.Vendor("Sunshine", "sunshine.exe");
+    private static string MoonlightExe => DeskClient.Vendor("Moonlight", "Moonlight.exe");
     private readonly string sunshineData = Path.Combine(DeskClient.Data, "Sunshine");
     private Process? host;
     private string? hostAddress;
@@ -44,16 +44,30 @@ internal sealed class Streaming(DeskClient client)
     private long startupLogOffset;
     private string? captureIssue;
 
-    internal async Task<string> Join()
+    internal async Task<string> Join(bool forController = false)
     {
         await joining.WaitAsync();
         try
         {
             string cli = Installation.NetworkCLI;
-            if (!(await client.Send(HttpMethod.Get, "v1/network")).GetProperty("managed").GetBoolean())
+            bool useHostIdentity = !forController || (client.Registered && client.HostOrigin == client.ControllerOrigin);
+            if (forController && useHostIdentity)
+            {
+                await client.BindControllerToLocalHostIfPossible();
+            }
+
+            string serverOrigin = useHostIdentity
+                ? (client.HostOrigin ?? throw new InvalidOperationException("本机尚未登记为被控设备。"))
+                : (client.ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"));
+
+            if (!(await client.SendTo(serverOrigin, HttpMethod.Get, "v1/network")).GetProperty("managed").GetBoolean())
                 throw new InvalidOperationException("管理服务还没启用 Headscale。");
-            const string route = "v1/network/host";
-            var identity = await client.Host(HttpMethod.Get, route);
+
+            string route = useHostIdentity ? "v1/network/host" : "v1/network/controller";
+            var identity = useHostIdentity
+                ? await client.Host(HttpMethod.Get, route)
+                : await client.Control(HttpMethod.Get, route);
+
             var origin = DeskClient.SecureServer(identity.GetProperty("server").GetString()!);
             string tag = identity.GetProperty("tag").GetString()!;
             var status = await ReadNetwork(tag);
@@ -71,7 +85,9 @@ internal sealed class Streaming(DeskClient client)
             }
             else
             {
-                var ticket = await client.Host(HttpMethod.Post, route);
+                var ticket = useHostIdentity
+                    ? await client.Host(HttpMethod.Post, route)
+                    : await client.Control(HttpMethod.Post, route);
                 if (DeskClient.SecureServer(ticket.GetProperty("server").GetString()!) != origin)
                     throw new InvalidDataException("入网凭据与组网服务不匹配。");
                 var keyFile = Path.Combine(DeskClient.Data, $"join-{Guid.NewGuid():N}");
@@ -98,7 +114,6 @@ internal sealed class Streaming(DeskClient client)
             throw new InvalidOperationException("后台已响应，但接入协调服务器时超时。", error);
         }
         if (update.ExitCode == 0) return;
-        // CLI diagnostics can include an authentication URL. Keep those out of the UI.
         string detail = update.Error + "\n" + update.Output;
         if (detail.Contains("Access is denied", StringComparison.OrdinalIgnoreCase) ||
             detail.Contains("拒绝访问", StringComparison.Ordinal))
@@ -219,15 +234,25 @@ internal sealed class Streaming(DeskClient client)
             await File.WriteAllTextAsync(FileInHost("local-password"), DeskClient.RandomKey());
         if (!File.Exists(FileInHost("credentials.json")))
         {
-            var credentials = await DeskClient.Run(sunshine, [config, "--creds", "desk-local", await File.ReadAllTextAsync(FileInHost("local-password"))]);
+            var credentials = await DeskClient.Run(SunshineExe, [config, "--creds", "desk-local", await File.ReadAllTextAsync(FileInHost("local-password"))]);
             if (credentials.ExitCode != 0 || !File.Exists(FileInHost("credentials.json")))
                 throw new InvalidOperationException("无法初始化 Windows 串流组件。");
         }
         var log = new FileInfo(FileInHost("sunshine.log"));
         startupLogOffset = log.Exists ? log.Length : 0;
         captureIssue = "starting";
-        host = DeskClient.Launch(sunshine, [config]);
+        host = DeskClient.Launch(SunshineExe, [config]);
         hostAddress = address;
+    }
+
+    internal async Task RestartHostIfRunning()
+    {
+        string? address = hostAddress;
+        StopHost();
+        if (address is not null)
+        {
+            await StartHost(address);
+        }
     }
 
     internal void StopHost()
@@ -264,7 +289,7 @@ internal sealed class Streaming(DeskClient client)
                     captureIssue = "capture";
             }
         }
-        catch (IOException) { } // The process may still be creating or rotating the log.
+        catch (IOException) { }
         catch (UnauthorizedAccessException) { return "stream"; }
         if (captureIssue == "capture") return captureIssue;
         if (host is not { HasExited: false }) return "stream";
@@ -310,24 +335,27 @@ internal sealed class Streaming(DeskClient client)
 
     internal async Task<Process> OpenStream(StreamLease session, bool ultra, Action<string> reportStage)
     {
-        if (!DeskClient.TailnetAddress(session.Address) || session.Pin is not { Length: 4 } pin || !pin.All(char.IsAsciiDigit))
-            throw new InvalidDataException("串流会话缺少有效组网地址或配对信息。");
-        reportStage("正在配对");
-        if (await ReadPaired(session.Address) == false)
+        if (!DeskClient.TailnetAddress(session.Address))
+            throw new InvalidDataException("串流会话缺少有效的组网地址。");
+        if (session.Pin is { Length: 4 } pin && pin.All(char.IsAsciiDigit))
         {
-            var pairing = await DeskClient.Run(moonlight, ["pair", session.Address, "--pin", pin], 24);
-            if (pairing.ExitCode != 0 && !await ReadPaired(session.Address))
-                throw new InvalidOperationException("自动配对失败，请检查远端串流服务。");
+            reportStage("正在配对");
+            if (await ReadPaired(session.Address!) == false)
+            {
+                var pairing = await DeskClient.Run(MoonlightExe, ["pair", session.Address!, "--pin", pin], 24);
+                if (pairing.ExitCode != 0 && !await ReadPaired(session.Address!))
+                    throw new InvalidOperationException("自动配对失败，请检查远端串流服务。");
+            }
+            await client.Complete(session.Lease);
         }
-        await client.Complete(session.Lease);
         reportStage("正在打开远程画面");
-        return DeskClient.Launch(moonlight, ["stream", session.Address, "Desktop", "--resolution", ultra ? "3840x2160" : "1920x1080", "--fps", "60",
+        return DeskClient.Launch(MoonlightExe, ["stream", session.Address!, "Desktop", "--resolution", ultra ? "3840x2160" : "1920x1080", "--fps", "60",
             "--bitrate", ultra ? "40000" : "15000", "--display-mode", "windowed", "--absolute-mouse", "--no-game-optimization"]);
     }
 
-    private async Task<bool> ReadPaired(string address)
+    private static async Task<bool> ReadPaired(string address)
     {
-        try { return (await DeskClient.Run(moonlight, ["list", address], 6)).ExitCode == 0; }
+        try { return (await DeskClient.Run(MoonlightExe, ["list", address], 6)).ExitCode == 0; }
         catch (TimeoutException) { return false; }
     }
 

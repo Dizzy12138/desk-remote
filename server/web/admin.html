@@ -80,8 +80,9 @@
           </div>
           <div class="actions">
             <button id="refresh" class="secondary">刷新</button>
-            <button id="invite" class="secondary">下载 Mac 注册配置</button>
-            <button id="deployment-profile" class="primary">下载跨平台登记配置</button>
+            <button id="invite" class="secondary">下载单机配置</button>
+            <button id="deployment-profile" class="secondary">下载批量配置</button>
+            <button id="open-enrollment" class="primary">生成登记链接</button>
           </div>
         </div>
         <dl class="fleet-summary" aria-label="设备状态总览">
@@ -259,6 +260,7 @@
             <label for="org-name">组织名称</label>
             <input id="org-name" maxlength="100" required>
             <label class="check"><input id="org-external" type="checkbox">允许其他组织临时协助</label>
+            <label class="check"><input id="org-require-consent" type="checkbox">要求被控端本机确认才允许连接（跨组织临时协助始终要求本机确认）</label>
             <label class="check"><input id="org-require-totp" type="checkbox">要求所有成员启用两步验证</label>
             <div class="actions"><button class="primary">保存设置</button></div>
           </fieldset>
@@ -369,6 +371,41 @@
       <div class="actions">
         <button id="generate-connection-password" class="secondary" type="button">生成连接密码</button>
         <form method="dialog"><button class="primary">关闭</button></form>
+      </div>
+    </dialog>
+    <dialog id="enrollment-dialog">
+      <h2>生成设备登记链接</h2>
+      <p>安装通用签名客户端后，点击登记链接或用企业批量命令即可完成登记（默认仅授予被控身份）。</p>
+      <div class="field">
+        <label for="enroll-mode">登记方式</label>
+        <select id="enroll-mode">
+          <option value="invite">单台设备邀请（1 小时有效）</option>
+          <option value="deploy">批量部署票据（24 小时有效，可装多台）</option>
+        </select>
+      </div>
+      <div id="enroll-limit-row" class="field" hidden>
+        <label for="enroll-limit">最多登记台数（1–1000）</label>
+        <input id="enroll-limit" type="number" min="1" max="1000" value="20">
+      </div>
+      <div id="enrollment-result" class="credential" hidden>
+        <label for="enrollment-link">一键登记链接 · 点击或发给终端用户</label>
+        <div class="actions">
+          <input id="enrollment-link" type="text" readonly>
+          <button id="copy-enrollment-link" class="secondary" type="button">复制链接</button>
+          <button id="download-enrollment-file" class="secondary" type="button">下载 JSON</button>
+        </div>
+        <div class="qr"><img id="enrollment-qr" width="168" height="168" alt="设备登记二维码"></div>
+        <label for="enrollment-msi-command">Windows 企业静默部署命令（MSI）</label>
+        <div class="actions">
+          <input id="enrollment-msi-command" type="text" readonly>
+          <button id="copy-enrollment-msi" class="secondary" type="button">复制命令</button>
+        </div>
+        <p id="enrollment-expiry" class="hint"></p>
+      </div>
+      <p id="enrollment-message" aria-live="polite" hidden></p>
+      <div class="actions">
+        <button id="generate-enrollment" class="primary" type="button">生成链接与二维码</button>
+        <form method="dialog"><button class="secondary">关闭</button></form>
       </div>
     </dialog>
   </main>

@@ -1,5 +1,11 @@
 import Foundation
 
+public enum DeskClientInfo {
+    public static let version = "0.7.0"
+    public static let platform = "macos"
+    public static let bundleIdentifier = "com.deskremote.app"
+}
+
 public struct DeskDevice: Decodable, Identifiable, Sendable {
     public enum Status: String, Decodable, Sendable {
         case ready, unavailable, offline
@@ -26,10 +32,27 @@ public struct DeskDevice: Decodable, Identifiable, Sendable {
     }
 }
 
-public struct DeskLocalDevice: Codable, Sendable {
+public struct DeskHostSession: Codable, Equatable, Sendable {
+    public let lease: String
+    public let controllerName: String
+    public let controllerOrgName: String
+    public let external: Bool
+    public let method: String
+    public let expires: Double?
+    public let startedAt: Double?
+
+    public var displayCaller: String {
+        if controllerOrgName.isEmpty { return controllerName }
+        return "\(controllerOrgName) · \(controllerName)"
+    }
+}
+
+public struct DeskLocalDevice: Codable, Equatable, Sendable {
     public let code: String
     public let statusDetail: String?
     public let healthReason: String?
+    public let pendingSession: DeskHostSession?
+    public let activeSession: DeskHostSession?
 }
 
 public struct DeskAssistance: Codable, Sendable {
@@ -41,6 +64,7 @@ public struct DeskAssistance: Codable, Sendable {
 public enum DeskHostIssue: String, Sendable {
     case network, capture, starting, stream
     case capturePermission = "capture-permission"
+    case accessibilityPermission = "accessibility-permission"
 }
 
 public struct DeskEnrollmentProfile: Codable, Sendable {
@@ -48,19 +72,156 @@ public struct DeskEnrollmentProfile: Codable, Sendable {
     public let invitation: String
     public let expires: Double
     public var deployment: Bool? = nil
+    public var hostOnly: Bool? = nil
 
-    public init(server: String, invitation: String, expires: Double) {
+    public init(server: String, invitation: String, expires: Double, deployment: Bool? = nil, hostOnly: Bool? = nil) {
         self.server = server
         self.invitation = invitation
         self.expires = expires
+        self.deployment = deployment
+        self.hostOnly = hostOnly
     }
+}
+
+public struct DeskEnrollmentLink: Equatable, Sendable {
+    public enum Mode: String, Codable, Sendable {
+        case invite, deploy, controller
+    }
+
+    public let server: String
+    public let ticket: String
+    public let mode: Mode
+
+    public init(server: String, ticket: String, mode: Mode = .invite) throws {
+        _ = try DeskAPI(server: server)
+        guard Self.isValidTicket(ticket) else {
+            throw DeskError.response("登记链接中的票据无效。")
+        }
+        self.server = server.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        self.ticket = ticket
+        self.mode = mode
+    }
+
+    public init(url: URL) throws {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "deskremote",
+              components.host?.lowercased() == "enroll" else {
+            throw DeskError.response("无法识别的 Desk Remote 登记链接。")
+        }
+        let items = components.queryItems ?? []
+        func value(_ name: String) -> String? { items.first(where: { $0.name == name })?.value }
+        guard let rawServer = value("server"), let rawTicket = value("ticket") else {
+            throw DeskError.response("登记链接缺少服务地址或票据。")
+        }
+        let mode = Mode(rawValue: value("mode") ?? "invite") ?? .invite
+        try self.init(server: rawServer, ticket: rawTicket, mode: mode)
+    }
+
+    public init(string: String) throws {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed) else {
+            throw DeskError.response("请输入有效的 deskremote://enroll 登记链接。")
+        }
+        try self.init(url: url)
+    }
+
+    public var url: URL {
+        var components = URLComponents()
+        components.scheme = "deskremote"
+        components.host = "enroll"
+        components.queryItems = [
+            URLQueryItem(name: "server", value: server),
+            URLQueryItem(name: "ticket", value: ticket),
+            URLQueryItem(name: "mode", value: mode.rawValue),
+        ]
+        return components.url!
+    }
+
+    public var profile: DeskEnrollmentProfile {
+        DeskEnrollmentProfile(
+            server: server,
+            invitation: ticket,
+            expires: Date().timeIntervalSince1970 * 1000 + 3_600_000,
+            deployment: mode == .deploy ? true : nil,
+            hostOnly: mode == .deploy ? true : nil
+        )
+    }
+
+    private static func isValidTicket(_ value: String) -> Bool {
+        guard (32...128).contains(value.utf8.count) else { return false }
+        return value.utf8.allSatisfy { byte in
+            (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || byte == 45 || byte == 95
+        }
+    }
+}
+
+public struct DeskManagedPolicy: Equatable, Sendable {
+    public let server: String?
+    public let ticket: String?
+    public let mode: DeskEnrollmentLink.Mode
+    public let updateURL: String?
+    public let disableAutoUpdate: Bool
+
+    public static func current() -> Self {
+        var values: [String: Any] = [:]
+        let managedPlist = URL(fileURLWithPath: "/Library/Managed Preferences/com.deskremote.plist")
+        if let dict = NSDictionary(contentsOf: managedPlist) as? [String: Any] {
+            values.merge(dict) { _, new in new }
+        }
+        if let defaults = UserDefaults(suiteName: "com.deskremote") {
+            for key in ["Server", "Ticket", "Mode", "UpdateURL", "DisableAutoUpdate"] {
+                if let object = defaults.object(forKey: key) { values[key] = object }
+            }
+        }
+        let systemProfile = URL(fileURLWithPath: "/Library/Application Support/DeskRemote/enrollment.json")
+        if values["Ticket"] == nil,
+           let data = try? Data(contentsOf: systemProfile),
+           let profile = try? JSONDecoder().decode(DeskEnrollmentProfile.self, from: data) {
+            values["Server"] = values["Server"] ?? profile.server
+            values["Ticket"] = profile.invitation
+            values["Mode"] = profile.deployment == true ? "deploy" : "invite"
+        }
+        let mode = (values["Mode"] as? String).flatMap(DeskEnrollmentLink.Mode.init(rawValue:)) ?? .deploy
+        return Self(
+            server: (values["Server"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            ticket: (values["Ticket"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            mode: mode,
+            updateURL: (values["UpdateURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+            disableAutoUpdate: (values["DisableAutoUpdate"] as? Bool) == true
+        )
+    }
+
+    public var enrollmentLink: DeskEnrollmentLink? {
+        guard let server, !server.isEmpty, let ticket, !ticket.isEmpty else { return nil }
+        return try? DeskEnrollmentLink(server: server, ticket: ticket, mode: mode)
+    }
+}
+
+public struct DeskUpdateStatus: Decodable, Equatable, Sendable {
+    public let enabled: Bool
+    public let latestVersion: String
+    public let minVersion: String
+    public let updateAvailable: Bool
+    public let forceUpdate: Bool
+    public let downloadUrl: String?
+    public let feedUrl: String?
+    public let notes: String?
 }
 
 public struct DeskLease: Decodable, Sendable {
     public let lease: String
-    public let address: String
+    public let state: String?
+    public let address: String?
     public let pin: String?
     public let deviceID: String?
+    public let expires: Double?
+
+    public var isPending: Bool { state == "pending" }
+}
+
+public struct DeskDeployResult: Decodable, Sendable {
+    public let id: String
+    public let hostOnly: Bool?
 }
 
 public struct NetworkIdentity: Decodable, Sendable {
@@ -111,13 +272,14 @@ public enum DeskError: LocalizedError {
     case invalidServer
     case invalidAddress
     case unauthorized(String)
+    case upgradeRequired(String)
     case response(String, status: Int? = nil)
 
     public var errorDescription: String? {
         switch self {
         case .invalidServer: "请输入 HTTPS 管理地址。本机调试可以使用 http://127.0.0.1:8787。"
         case .invalidAddress: "设备没有可用的私网 IPv4 地址。"
-        case .unauthorized(let message), .response(let message, _): message
+        case .unauthorized(let message), .upgradeRequired(let message), .response(let message, _): message
         }
     }
 }
@@ -157,6 +319,16 @@ public struct DeskAPI: Sendable {
         try await request("v1/devices")
     }
 
+    public func clientVersion() async throws -> DeskUpdateStatus {
+        var components = URLComponents(url: baseURL.appending(path: "v1/client/version"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [
+            URLQueryItem(name: "platform", value: DeskClientInfo.platform),
+            URLQueryItem(name: "version", value: DeskClientInfo.version),
+        ]
+        guard let url = components?.url else { throw DeskError.invalidServer }
+        return try await requestURL(url)
+    }
+
     public func usesManagedNetwork() async throws -> Bool {
         do {
             let response: NetworkStatus = try await request("v1/network")
@@ -168,6 +340,12 @@ public struct DeskAPI: Sendable {
 
     public func networkIdentity(role: NetworkRole) async throws -> NetworkIdentity {
         try await request("v1/network/\(role.rawValue)")
+    }
+
+    public func bindControllerHost(deviceCredential: String) async throws -> NetworkIdentity {
+        struct Bound: Decodable { let server: String?; let tag: String }
+        let bound: Bound = try await request("v1/network/controller/bind-host", method: "POST", body: ["deviceCredential": deviceCredential])
+        return NetworkIdentity(server: bound.server ?? "", tag: bound.tag)
     }
 
     public func redeemControllerInvitation(_ invitation: String) async throws {
@@ -225,11 +403,12 @@ public struct DeskAPI: Sendable {
         return result.id
     }
 
-    public func deploy(invitation: String, credential: String, controllerKey: String, id: String, name: String) async throws -> String {
-        let response: Enrollment = try await request("v1/deploy", method: "POST", body: [
-            "invitation": invitation, "credential": credential, "controllerKey": controllerKey, "id": id, "name": name,
-        ])
-        return response.id
+    public func deploy(invitation: String, credential: String, controllerKey: String? = nil, id: String, name: String) async throws -> DeskDeployResult {
+        var fields: [String: any Sendable] = [
+            "invitation": invitation, "credential": credential, "id": id, "name": name,
+        ]
+        if let controllerKey { fields["controllerKey"] = controllerKey }
+        return try await request("v1/deploy", method: "POST", body: fields)
     }
 
     public func requestDeviceRegistration(id: String, name: String) async throws -> DeskDeviceRegistration {
@@ -242,7 +421,12 @@ public struct DeskAPI: Sendable {
 
     public func heartbeat(ready: Bool, address: String?, issue: DeskHostIssue? = nil) async throws {
         let value: any Sendable = address.map { $0 as any Sendable } ?? NSNull()
-        var body: [String: any Sendable] = ["ready": ready, "address": value]
+        var body: [String: any Sendable] = [
+            "ready": ready,
+            "address": value,
+            "platform": DeskClientInfo.platform,
+            "clientVersion": DeskClientInfo.version,
+        ]
         if let issue { body["healthReason"] = issue.rawValue }
         let _: OK = try await request("v1/heartbeat", method: "POST", body: body)
     }
@@ -250,6 +434,21 @@ public struct DeskAPI: Sendable {
     public func acquire(deviceID: String) async throws -> DeskLease {
         guard let uuid = UUID(uuidString: deviceID) else { throw DeskError.response("设备标识无效。") }
         return try await request("v1/devices/\(uuid.uuidString.lowercased())/session", method: "POST")
+    }
+
+    public func sessionStatus(lease: String) async throws -> DeskLease {
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        return try await request("v1/sessions/\(uuid.uuidString.lowercased())")
+    }
+
+    public func decideHostSession(lease: String, approve: Bool) async throws {
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        let _: OK = try await request("v1/host/sessions/\(uuid.uuidString.lowercased())/decision", method: "POST", body: ["approve": approve])
+    }
+
+    public func disconnectHostSession(lease: String) async throws {
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        let _: OK = try await request("v1/host/sessions/\(uuid.uuidString.lowercased())", method: "DELETE")
     }
 
     public func localDeviceCode() async throws -> String {
@@ -275,11 +474,13 @@ public struct DeskAPI: Sendable {
     }
 
     public func renew(_ lease: String) async throws {
-        let _: OK = try await request("v1/sessions/\(lease)", method: "PATCH")
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        let _: OK = try await request("v1/sessions/\(uuid.uuidString.lowercased())", method: "PATCH")
     }
 
     public func release(_ lease: String) async throws {
-        let _: OK = try await request("v1/sessions/\(lease)", method: "DELETE")
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        let _: OK = try await request("v1/sessions/\(uuid.uuidString.lowercased())", method: "DELETE")
     }
 
     public static func sunshineReady() async -> Bool {
@@ -295,8 +496,16 @@ public struct DeskAPI: Sendable {
     private func request<T: Decodable>(
         _ path: String, method: String = "GET", body: [String: any Sendable]? = nil
     ) async throws -> T {
-        var request = URLRequest(url: baseURL.appending(path: path))
+        try await requestURL(baseURL.appending(path: path), method: method, body: body)
+    }
+
+    private func requestURL<T: Decodable>(
+        _ url: URL, method: String = "GET", body: [String: any Sendable]? = nil
+    ) async throws -> T {
+        var request = URLRequest(url: url)
         request.httpMethod = method
+        request.setValue(DeskClientInfo.platform, forHTTPHeaderField: "X-Desk-Client-Platform")
+        request.setValue(DeskClientInfo.version, forHTTPHeaderField: "X-Desk-Client-Version")
         if !key.isEmpty { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
         if let body {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -309,6 +518,7 @@ public struct DeskAPI: Sendable {
             let message = (try? decoder.decode(ServerMessage.self, from: data))?.message
                 ?? "服务请求失败（\(http.statusCode)）。"
             if http.statusCode == 401 { throw DeskError.unauthorized(message) }
+            if http.statusCode == 426 { throw DeskError.upgradeRequired(message) }
             throw DeskError.response(message, status: http.statusCode)
         }
         return try decoder.decode(T.self, from: data)
@@ -320,7 +530,7 @@ private struct NetworkStatus: Decodable { let managed: Bool }
 private struct PairingQueue: Decodable { let job: PairingJob? }
 private struct ControllerStatus: Decodable { let state: String }
 private struct OK: Decodable { let ok: Bool }
-private struct ServerMessage: Decodable { let message: String }
+private struct ServerMessage: Decodable { let code: String?; let message: String }
 
 public func isPrivateIPv4(_ address: String) -> Bool {
     let parts = address.split(separator: ".", omittingEmptySubsequences: false)

@@ -167,9 +167,9 @@ export default async function registrationRoutes(app) {
   app.post('/v1/deploy', {
     config: { rateLimit: registrationLimit, invalidMessage: '注册需要有效的安装票据和本机身份' },
     schema: {
-      tags: ['registration'], summary: 'Register a machine (host + controller) with a deployment ticket', security: [],
+      tags: ['registration'], summary: 'Register a machine with a deployment ticket (host-only by default)', security: [],
       body: {
-        type: 'object', required: ['invitation', 'credential', 'controllerKey', 'id', 'name'],
+        type: 'object', required: ['invitation', 'credential', 'id', 'name'],
         properties: {
           invitation: tokenProperty, credential: tokenProperty, controllerKey: tokenProperty,
           id: deviceIDProperty, name: nameProperty,
@@ -178,38 +178,50 @@ export default async function registrationRoutes(app) {
     },
   }, async request => {
     const { invitation, credential, controllerKey, id, name } = request.body;
-    if (credential === controllerKey || !validName(name)) {
+    if ((controllerKey && credential === controllerKey) || !validName(name)) {
       throw issue(400, 'INVALID_REQUEST', '注册需要有效的安装票据和本机身份');
     }
     const deviceHash = hash(credential);
-    const controllerHash = hash(controllerKey);
+    const controllerHash = controllerKey ? hash(controllerKey) : null;
     const timestamp = now();
     return transaction(db, async client => {
       await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`desk-deploy:${id}`]);
-      const device = await one(client, 'SELECT credential, disabled FROM devices WHERE id = $1', [id]);
+      const device = await one(client, 'SELECT org_id, credential, disabled, deployed FROM devices WHERE id = $1', [id]);
       const controller = await one(client, 'SELECT credential FROM controllers WHERE id = $1', [id]);
       if (device && (device.credential !== deviceHash || device.disabled)) {
         throw issue(403, 'DEVICE_IDENTITY_INVALID', '设备身份无效或已暂停');
       }
       if (controller) {
-        if (controller.credential !== controllerHash ||
+        if (!controllerHash || controller.credential !== controllerHash ||
             !await one(client, 'SELECT 1 FROM deployment_devices WHERE device_id = $1', [id])) {
           throw issue(409, 'CONTROLLER_IDENTITY_CONFLICT', '设备已有其他控制端身份');
         }
-        return { id };
+        return { id, hostOnly: false };
+      }
+      if (device?.deployed) {
+        return { id, hostOnly: true };
       }
       const ticket = await one(client, `
         UPDATE deployments SET remaining = remaining - 1
-        WHERE code = $1 AND expires > $2 AND remaining > 0 RETURNING org_id
+        WHERE code = $1 AND expires > $2 AND remaining > 0 RETURNING org_id, host_only
       `, [hash(invitation), timestamp]);
       if (!ticket) throw issue(403, 'DEPLOYMENT_INVALID', '安装票据无效、已过期或已达到安装数量');
+      if (device && device.org_id !== ticket.org_id) {
+        throw issue(403, 'DEVICE_IDENTITY_INVALID', '设备已登记到其他组织');
+      }
+      if (!ticket.host_only && !controllerHash) {
+        throw issue(400, 'INVALID_REQUEST', '此双向安装票据需要提供控制端凭据');
+      }
       if (!device) await insertDevice(client, { id, orgId: ticket.org_id, name, credential: deviceHash }, timestamp);
-      await client.query('INSERT INTO controllers (id, org_id, name, credential, created_at) VALUES ($1, $2, $3, $4, $5)',
-        [id, ticket.org_id, name.trim(), controllerHash, timestamp]);
-      await client.query('INSERT INTO deployment_devices (device_id) VALUES ($1)', [id]);
+      await client.query('UPDATE devices SET deployed = TRUE WHERE id = $1', [id]);
+      if (!ticket.host_only) {
+        await client.query('INSERT INTO controllers (id, org_id, name, credential, created_at) VALUES ($1, $2, $3, $4, $5)',
+          [id, ticket.org_id, name.trim(), controllerHash, timestamp]);
+        await client.query('INSERT INTO deployment_devices (device_id) VALUES ($1)', [id]);
+      }
       await audit(client, timestamp, { orgId: ticket.org_id, actorType: 'device', actorId: id, action: 'device.deploy',
-        targetType: 'device', targetId: id, ip: request.ip, detail: { name: name.trim() } });
-      return { id };
+        targetType: 'device', targetId: id, ip: request.ip, detail: { name: name.trim(), hostOnly: ticket.host_only } });
+      return { id, hostOnly: ticket.host_only };
     });
   });
 

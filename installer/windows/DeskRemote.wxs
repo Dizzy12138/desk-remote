@@ -1,0 +1,137 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+    Name="Desk Remote"
+    Manufacturer="Desk Remote"
+    Version="$(var.ProductVersion)"
+    UpgradeCode="8F4E2B61-9A34-4D17-B5C8-71E02F94D3A1"
+    Scope="perMachine"
+    InstallerVersion="500"
+    Compressed="yes">
+
+    <MajorUpgrade
+      DowngradeErrorMessage="已安装更新版本的 Desk Remote，无法降级安装。"
+      Schedule="afterInstallInitialize" />
+
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="DeskRemoteIcon" SourceFile="$(var.RepoRoot)\assets\DeskRemote.ico" />
+    <Property Id="ARPPRODUCTICON" Value="DeskRemoteIcon" />
+
+    <!-- Enterprise deployment properties: msiexec /i DeskRemote.msi SERVER="https://..." TICKET="..." MODE="deploy" /qn -->
+    <Property Id="SERVER" Secure="yes" />
+    <Property Id="TICKET" Secure="yes" />
+    <Property Id="MODE" Value="deploy" Secure="yes" />
+    <Property Id="UPDATEURL" Secure="yes" />
+    <Property Id="DISABLEAUTOUPDATE" Value="0" Secure="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Desk Remote">
+        <Directory Id="NETWORKFOLDER" Name="Network" />
+        <Directory Id="SUNSHINEFOLDER" Name="Sunshine" />
+        <Directory Id="MOONLIGHTFOLDER" Name="Moonlight" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Desk Remote" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="CoreApplication" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Bitness="always64">
+        <File Id="DeskRemoteExe" Source="$(var.StageDir)\Desk Remote.exe" KeyPath="yes">
+          <Shortcut
+            Id="StartMenuShortcut"
+            Directory="ApplicationProgramsFolder"
+            Name="Desk Remote"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="DeskRemoteIcon"
+            Advertise="no" />
+        </File>
+        <RemoveFolder Id="CleanStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
+
+        <!-- Machine-wide deskremote:// deep-link protocol handler -->
+        <RegistryKey Root="HKLM" Key="SOFTWARE\Classes\deskremote">
+          <RegistryValue Type="string" Value="URL:Desk Remote Enrollment" />
+          <RegistryValue Name="URL Protocol" Type="string" Value="" />
+          <RegistryValue Key="DefaultIcon" Type="string" Value="&quot;[INSTALLFOLDER]Desk Remote.exe&quot;,0" />
+          <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLFOLDER]Desk Remote.exe&quot; &quot;%1&quot;" />
+        </RegistryKey>
+
+        <!-- Auto-launch tray client at user sign-in -->
+        <RegistryValue
+          Root="HKLM"
+          Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+          Name="DeskRemote"
+          Type="string"
+          Value="&quot;[INSTALLFOLDER]Desk Remote.exe&quot;" />
+      </Component>
+
+      <Component Id="ThirdPartyNotices" Bitness="always64">
+        <File Id="ThirdPartyTxt" Source="$(var.RepoRoot)\scripts\THIRD-PARTY.txt" KeyPath="yes" />
+      </Component>
+
+      <Component Id="EnterpriseEnrollmentRegistry" Bitness="always64">
+        <RegistryKey Root="HKLM" Key="SOFTWARE\DeskRemote">
+          <RegistryValue Name="InstalledVersion" Type="string" Value="$(var.ProductVersion)" KeyPath="yes" />
+          <RegistryValue Name="Mode" Type="string" Value="[MODE]" />
+          <RegistryValue Name="DisableAutoUpdate" Type="integer" Value="[DISABLEAUTOUPDATE]" />
+        </RegistryKey>
+      </Component>
+
+      <Component Id="EnterpriseServerProperty" Bitness="always64" Condition="SERVER &lt;&gt; &quot;&quot;">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\DeskRemote" Name="Server" Type="string" Value="[SERVER]" KeyPath="yes" />
+      </Component>
+
+      <Component Id="EnterpriseTicketProperty" Bitness="always64" Condition="TICKET &lt;&gt; &quot;&quot;">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\DeskRemote" Name="Ticket" Type="string" Value="[TICKET]" KeyPath="yes" />
+      </Component>
+
+      <Component Id="EnterpriseUpdateProperty" Bitness="always64" Condition="UPDATEURL &lt;&gt; &quot;&quot;">
+        <RegistryValue Root="HKLM" Key="SOFTWARE\DeskRemote" Name="UpdateUrl" Type="string" Value="[UPDATEURL]" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="NetworkDaemon" Directory="NETWORKFOLDER">
+      <Component Id="NetworkBinaries" Bitness="always64">
+        <File Id="TailscaledExe" Source="$(var.NetworkDir)\tailscaled.exe" KeyPath="yes" />
+        <File Id="TailscaleExe" Source="$(var.NetworkDir)\tailscale.exe" />
+        <File Id="WintunDll" Source="$(var.NetworkDir)\wintun.dll" />
+        <File Id="TailscaleLicense" Source="$(var.NetworkDir)\LICENSE" />
+        <File Id="WintunLicense" Source="$(var.NetworkDir)\WINTUN-LICENSE.txt" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="StreamingFiles">
+      <Files Directory="SUNSHINEFOLDER" Include="$(var.StageDir)\Sunshine\**" />
+      <Files Directory="MOONLIGHTFOLDER" Include="$(var.StageDir)\Moonlight\**" />
+    </ComponentGroup>
+
+    <!-- Configure DeskRemoteNetwork daemon and tailnet-scoped (100.64.0.0/10) firewall rules at MSI install time -->
+    <CustomAction
+      Id="ConfigureNetworkAndFirewall"
+      Directory="INSTALLFOLDER"
+      Execute="deferred"
+      Impersonate="no"
+      Return="check"
+      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; '[NETWORKFOLDER]tailscaled.exe' install-system-daemon; Start-Service NetSetupSvc -ErrorAction SilentlyContinue; Start-Service DeskRemoteNetwork; $p='[SUNSHINEFOLDER]sunshine.exe'; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule -Name 'DeskRemote.Stream.TCP' -DisplayName 'Desk Remote Streaming TCP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort 47984,47989,48010 | Out-Null; New-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -DisplayName 'Desk Remote Streaming UDP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 | Out-Null&quot;" />
+
+    <CustomAction
+      Id="CleanupNetworkAndFirewall"
+      Directory="INSTALLFOLDER"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore"
+      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Stop-Service DeskRemoteNetwork -Force -ErrorAction SilentlyContinue; &amp; '[NETWORKFOLDER]tailscaled.exe' uninstall-system-daemon; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP' -ErrorAction SilentlyContinue&quot;" />
+
+    <InstallExecuteSequence>
+      <Custom Action="ConfigureNetworkAndFirewall" After="InstallFiles" Condition="NOT Installed OR REINSTALL" />
+      <Custom Action="CleanupNetworkAndFirewall" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <Feature Id="Complete" Title="Desk Remote" Level="1">
+      <ComponentGroupRef Id="CoreApplication" />
+      <ComponentGroupRef Id="NetworkDaemon" />
+      <ComponentGroupRef Id="StreamingFiles" />
+    </Feature>
+  </Package>
+</Wix>

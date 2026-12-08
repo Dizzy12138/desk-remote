@@ -7,9 +7,17 @@ login_user="$(/usr/bin/stat -f %Su /dev/console)"
 [[ "$login_user" != root && "$login_user" != loginwindow && "$login_user" != _mbsetupuser ]] || exit 0
 uid="$(/usr/bin/id -u "$login_user")"
 resources="/Applications/Desk Remote.app/Contents/Resources"
-[[ -f "$resources/enrollment.json" ]] || exit 0
-if ! /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$login_user" \
-  /usr/bin/env "DESK_AGENT_BINARY=$resources/desk-agent" \
-  /bin/bash "$resources/install-agent.sh" "$resources/enrollment.json"; then
-    printf '%s\n' 'Desk Remote will retry device enrollment on first launch.'
+
+if [[ -f "/Library/Managed Preferences/com.deskremote.plist" || -f "/Library/Application Support/DeskRemote/enrollment.json" ]]; then
+    if ! /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$login_user" \
+      /usr/bin/env "DESK_AGENT_BINARY=$resources/desk-agent" \
+      /bin/bash "$resources/install-agent.sh" --managed; then
+        printf '%s\n' 'Desk Remote will retry managed device enrollment on first launch.'
+    fi
+elif [[ -f "$resources/enrollment.json" ]]; then
+    if ! /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$login_user" \
+      /usr/bin/env "DESK_AGENT_BINARY=$resources/desk-agent" \
+      /bin/bash "$resources/install-agent.sh" "$resources/enrollment.json"; then
+        printf '%s\n' 'Desk Remote will retry device enrollment on first launch.'
+    fi
 fi

@@ -1,0 +1,32 @@
+name: clients
+
+on:
+  push:
+    branches: [main]
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', '.github/workflows/clients.yml']
+  pull_request:
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', '.github/workflows/clients.yml']
+
+jobs:
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and test Swift client & agent
+        run: |
+          swift build
+          swift test
+
+  windows:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Build Windows client (cross-targeted)
+        run: dotnet build Sources/DeskWindows/DeskWindows.csproj --configuration Release --nologo -warnaserror
+      - name: Validate WiX MSI manifest XML and packaging scripts
+        run: |
+          python3 -c "import xml.etree.ElementTree as ET; ET.parse('installer/windows/DeskRemote.wxs'); ET.parse('installer/windows/DeskRemote.wixproj')"
+          bash -n scripts/build-mac.sh scripts/package-mac.sh scripts/build-windows.sh scripts/install-agent.sh scripts/host-package/postinstall

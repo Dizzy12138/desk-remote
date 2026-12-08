@@ -12,6 +12,7 @@ import { createOidcClient } from './providers/oidc.mjs';
 import { durations, hash, validToken } from './util.mjs';
 import accountRoutes from './routes/account.mjs';
 import adminRoutes from './routes/admin.mjs';
+import clientRoutes from './routes/client.mjs';
 import controllerRoutes from './routes/controller.mjs';
 import groupRoutes from './routes/groups.mjs';
 import hostRoutes from './routes/host.mjs';
@@ -49,10 +50,11 @@ const adminHeaders = {
  * @param options.publicUrl    external base URL, used for single sign-on redirects (DESK_PUBLIC_URL)
  * @param options.oidcAllowPrivate  allow identity providers on private networks (on-prem only)
  * @param options.oidcFetch    fetch implementation for identity provider calls (tests)
+ * @param options.clientReleases  update feed and minimum compatible version settings
  */
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
-  publicUrl = null, oidcAllowPrivate = false, oidcFetch = fetch, productName = 'Desk Remote' }) {
+  publicUrl = null, oidcAllowPrivate = false, oidcFetch = fetch, productName = 'Desk Remote', clientReleases = {} }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
   const db = pool ?? createPool(databaseUrl);
   const ownsPool = !pool;
@@ -77,6 +79,17 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     secrets: createSecretBox(dataKey ?? adminKey),
     oidc: createOidcClient({ allowPrivate: oidcAllowPrivate, fetchImpl: oidcFetch }),
     publishPolicy: createPolicyPublisher({ db, network, now, log: app.log }),
+    clientReleases: {
+      enabled: clientReleases.enabled ?? true,
+      latestVersion: clientReleases.latestVersion ?? '0.7.0',
+      minVersion: clientReleases.minVersion ?? '0.6.0',
+      macosDownloadUrl: clientReleases.macosDownloadUrl ?? null,
+      windowsDownloadUrl: clientReleases.windowsDownloadUrl ?? null,
+      macosSparkleFeedUrl: clientReleases.macosSparkleFeedUrl ?? null,
+      sparkleEdSignature: clientReleases.sparkleEdSignature ?? null,
+      macosDownloadLength: clientReleases.macosDownloadLength ?? null,
+      releaseNotes: clientReleases.releaseNotes ?? null,
+    },
   });
 
   await app.register(swagger, {
@@ -129,6 +142,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   });
   app.get('/openapi.json', { schema: { hide: true } }, async () => app.swagger());
 
+  await app.register(clientRoutes);
   await app.register(accountRoutes);
   await app.register(oidcRoutes);
   await app.register(meRoutes);

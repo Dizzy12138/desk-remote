@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import QRCode from 'qrcode';
 import { adminContext } from '../auth.mjs';
 import { adminActor, audit } from '../audit.mjs';
 import { all, one, transaction } from '../db.mjs';
@@ -7,7 +8,7 @@ import { nodeTag } from '../providers/headscale.mjs';
 import { deviceStatus, deviceStatusDetail, deviceStatusReason, insertDevice } from '../services/devices.mjs';
 import { dropGrantsFor, revokeStaleLeases } from '../services/access.mjs';
 import { endSessions } from '../services/sessions.mjs';
-import { approvalCodePattern, durations, hash, token, uuidPattern, validName } from '../util.mjs';
+import { approvalCodePattern, durations, enrollmentLink, hash, token, uuidPattern, validName } from '../util.mjs';
 import { rotateConnectionPassword } from './host.mjs';
 
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
@@ -30,6 +31,13 @@ const sessionQuery = {
 };
 const pageLimit = query => Math.min(Number(query.limit ?? 100), 500) || 100;
 
+async function buildEnrollmentPayload(app, request, { ticket, mode }) {
+  const server = app.desk.publicUrl ?? `${request.protocol}://${request.host}`;
+  const link = enrollmentLink({ server, ticket, mode });
+  const svg = await QRCode.toString(link, { type: 'svg', margin: 1, errorCorrectionLevel: 'M' });
+  return { link, qr: `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}` };
+}
+
 /** Organization administration. Every query is scoped to the caller's organization. */
 export default async function adminRoutes(app) {
   const { db, now } = app.desk;
@@ -39,7 +47,7 @@ export default async function adminRoutes(app) {
     const { orgId } = await adminContext(app, request);
     return one(db, `
       SELECT id, name, slug, plan, device_limit AS "deviceLimit", allow_external_assistance AS "allowExternalAssistance",
-             require_totp AS "requireTotp",
+             require_totp AS "requireTotp", require_host_consent AS "requireHostConsent",
              (SELECT COUNT(*)::int FROM devices WHERE org_id = $1) AS "deviceCount"
       FROM organizations WHERE id = $1
     `, [orgId]);
@@ -55,49 +63,60 @@ export default async function adminRoutes(app) {
           name: { type: 'string', minLength: 1, maxLength: 100 },
           allowExternalAssistance: { type: 'boolean' },
           requireTotp: { type: 'boolean' },
+          requireHostConsent: { type: 'boolean' },
         },
       },
     },
   }, async request => {
     const context = await adminContext(app, request, 'settings');
-    const { name, allowExternalAssistance, requireTotp } = request.body;
+    const { name, allowExternalAssistance, requireTotp, requireHostConsent } = request.body;
     if (name !== undefined && !validName(name)) throw issue(400, 'INVALID_REQUEST', '请输入有效的组织名称');
     await transaction(db, async client => {
       await client.query(`
         UPDATE organizations SET name = COALESCE($2, name),
           allow_external_assistance = COALESCE($3, allow_external_assistance),
-          require_totp = COALESCE($4, require_totp) WHERE id = $1
-      `, [context.orgId, name?.trim() ?? null, allowExternalAssistance ?? null, requireTotp ?? null]);
+          require_totp = COALESCE($4, require_totp),
+          require_host_consent = COALESCE($5, require_host_consent) WHERE id = $1
+      `, [context.orgId, name?.trim() ?? null, allowExternalAssistance ?? null, requireTotp ?? null, requireHostConsent ?? null]);
       await audit(client, now(), { ...adminActor(context, request), action: 'organization.update',
         targetType: 'organization', targetId: context.orgId, detail: request.body });
     });
+    if (requireHostConsent !== undefined) await app.desk.publishPolicy();
     return { ok: true };
   });
 
-  app.post('/v1/invitations', { schema: { tags, summary: 'One-time device invitation (1 hour)' } }, async request => {
+  app.post('/v1/invitations', { schema: { tags, summary: 'One-time device invitation (1 hour) with deep link & QR' } }, async request => {
     const context = await adminContext(app, request, 'manage');
     const invitation = token();
     const expires = now() + durations.invitation;
     await db.query('INSERT INTO invitations (code, org_id, expires) VALUES ($1, $2, $3)', [hash(invitation), context.orgId, expires]);
     await audit(db, now(), { ...adminActor(context, request), action: 'invitation.create', detail: { expires } });
-    return { invitation, expires };
+    const extra = await buildEnrollmentPayload(app, request, { ticket: invitation, mode: 'invite' });
+    return { invitation, expires, ...extra };
   });
 
   app.post('/v1/admin/deployments', {
     config: { invalidMessage: '安装数量须为 1 到 1000' },
     schema: {
-      tags, summary: 'Deployment ticket for N machines (24 hours)',
-      body: { type: 'object', required: ['limit'], properties: { limit: { type: 'integer', minimum: 1, maximum: 1000 } } },
+      tags, summary: 'Deployment ticket for N machines (24 hours, host-only by default)',
+      body: {
+        type: 'object', required: ['limit'], additionalProperties: false,
+        properties: {
+          limit: { type: 'integer', minimum: 1, maximum: 1000 },
+          hostOnly: { type: 'boolean' },
+        },
+      },
     },
   }, async request => {
     const context = await adminContext(app, request, 'manage');
-    const { limit } = request.body;
+    const { limit, hostOnly = true } = request.body;
     const invitation = token();
     const expires = now() + durations.deployment;
-    await db.query('INSERT INTO deployments (code, org_id, expires, remaining) VALUES ($1, $2, $3, $4)',
-      [hash(invitation), context.orgId, expires, limit]);
-    await audit(db, now(), { ...adminActor(context, request), action: 'deployment.create', detail: { limit, expires } });
-    return { invitation, expires };
+    await db.query('INSERT INTO deployments (code, org_id, expires, remaining, host_only) VALUES ($1, $2, $3, $4, $5)',
+      [hash(invitation), context.orgId, expires, limit, hostOnly]);
+    await audit(db, now(), { ...adminActor(context, request), action: 'deployment.create', detail: { limit, expires, hostOnly } });
+    const extra = await buildEnrollmentPayload(app, request, { ticket: invitation, mode: 'deploy' });
+    return { invitation, expires, hostOnly, ...extra };
   });
 
   for (const kind of ['device', 'controller']) {
@@ -134,7 +153,8 @@ export default async function adminRoutes(app) {
       await audit(client, now(), { ...adminActor(context, request), action: 'controller-invitation.create',
         targetType: 'controller', targetId: id, detail: { name: name.trim() } });
     });
-    return { id, invitation, expires };
+    const extra = await buildEnrollmentPayload(app, request, { ticket: invitation, mode: 'controller' });
+    return { id, invitation, expires, ...extra };
   });
 
   app.get('/v1/admin/devices', { schema: { tags, summary: 'Devices, controllers and registration overview' } },
@@ -143,7 +163,7 @@ export default async function adminRoutes(app) {
       const timestamp = now();
       const devices = (await all(db, `
         SELECT id, access_code AS code, name, address, registered_at AS "registeredAt", last_seen AS "lastSeen",
-               ready, disabled, health_reason AS "healthReason"
+               ready, disabled, health_reason AS "healthReason", platform, client_version AS "clientVersion"
         FROM devices WHERE org_id = $1 ORDER BY registered_at DESC, lower(name)
       `, [orgId])).map(({ ready, healthReason, ...device }) => {
         const status = deviceStatus({ ...device, ready }, timestamp);
