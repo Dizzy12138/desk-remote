@@ -3348,6 +3348,28 @@
             "description": "Default Response"
           }
         }
+      },
+      "delete": {
+        "summary": "Permanently delete a non-default organization, revoking sessions and removing network nodes",
+        "tags": [
+          "platform"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-z0-9-]{1,64}$"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
       }
     },
     "/v1/platform/organizations/{id}/tokens": {

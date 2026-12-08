@@ -310,6 +310,58 @@ export default async function platformRoutes(app) {
     });
   });
 
+  app.delete('/v1/platform/organizations/:id', {
+    schema: {
+      tags,
+      summary: 'Permanently delete a non-default organization, revoking sessions and removing network nodes',
+      params: orgParams,
+    },
+  }, async request => {
+    const context = await platformContext(app, request);
+    const { id } = request.params;
+    if (id === app.desk.defaultOrgId) {
+      throw issue(409, 'DEFAULT_ORGANIZATION', '不能删除默认组织');
+    }
+    const removed = await transaction(db, async client => {
+      const current = await one(client, 'SELECT id, name, slug, network_shard FROM organizations WHERE id = $1 FOR UPDATE', [id]);
+      if (!current) throw issue(404, 'ORGANIZATION_NOT_FOUND', '组织不存在');
+      const hostIds = (await all(client, 'SELECT id FROM devices WHERE org_id = $1', [id])).map(r => r.id);
+      const ctrlIds = (await all(client, 'SELECT id FROM controllers WHERE org_id = $1', [id])).map(r => r.id);
+      await client.query(`
+        DELETE FROM network_admissions WHERE tag IN (
+          SELECT 'tag:desk-host-' || id FROM devices WHERE org_id = $1
+          UNION
+          SELECT 'tag:desk-controller-' || id FROM controllers WHERE org_id = $1
+        )
+      `, [id]);
+      await client.query('DELETE FROM sessions_history WHERE device_org_id = $1 AND controller_org_id = $1', [id]);
+      await client.query('DELETE FROM organizations WHERE id = $1', [id]);
+      await audit(client, now(), {
+        ...adminActor(context, request),
+        orgId: null,
+        action: 'organization.delete',
+        targetType: 'organization',
+        targetId: id,
+        detail: { slug: current.slug, name: current.name },
+      });
+      return { shard: current.network_shard, hostIds, ctrlIds };
+    });
+
+    await app.desk.publishPolicy(removed.shard);
+    if (app.desk.network) {
+      const shardNet = app.desk.network.forShard(removed.shard);
+      if (shardNet.removeNodes) {
+        for (const hid of removed.hostIds) {
+          await shardNet.removeNodes(`tag:desk-host-${hid}`).catch(() => {});
+        }
+        for (const cid of removed.ctrlIds) {
+          await shardNet.removeNodes(`tag:desk-controller-${cid}`).catch(() => {});
+        }
+      }
+    }
+    return { ok: true };
+  });
+
   app.delete('/v1/platform/tokens/:id', {
     schema: {
       tags, summary: 'Revoke an organization administration token',
