@@ -55,3 +55,11 @@ import Testing
         #expect(throws: DeskError.self) { try DeskEnrollmentLink(string: invalid) }
     }
 }
+
+@Test func formatsMultiDisplayLabelsAndClientVersion() {
+    #expect(DeskClientInfo.version == "1.0.0")
+    let primary = DeskDisplayInfo(index: 0, name: "主显示器", width: 3840, height: 2160, primary: true)
+    let secondary = DeskDisplayInfo(index: 1, name: nil, width: 2560, height: 1440, primary: false)
+    #expect(primary.displayName == "主显示器 (3840×2160 · 主屏)")
+    #expect(secondary.displayName == "显示器 2 (2560×1440)")
+}

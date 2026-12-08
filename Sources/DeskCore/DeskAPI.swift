@@ -657,12 +657,12 @@ public struct DeskAPI: Sendable {
         onEvent: @Sendable (DeskHostEventPayload) async -> Void
     ) async throws {
         let url = baseURL.appending(path: "v1/host/events")
-        try await readServerSentEvents(url: url, onConnected: onConnected) { event, payload in
+        let _: Never? = try await readServerSentEvents(url: url, onConnected: onConnected) { (event, payload) -> Never? in
             guard event == "snapshot" || event == "update",
                   let data = payload.data(using: .utf8),
                   let decoded = try? JSONDecoder().decode(DeskHostEventPayload.self, from: data) else { return nil }
             await onEvent(decoded)
-            return nil as Never?
+            return nil
         }
     }
 
@@ -672,7 +672,7 @@ public struct DeskAPI: Sendable {
         components?.queryItems = [URLQueryItem(name: "lease", value: uuid.uuidString.lowercased())]
         guard let url = components?.url else { throw DeskError.invalidServer }
         struct EndedPayload: Decodable { let status: Int?; let message: String }
-        let resolved: DeskLease? = try await readServerSentEvents(url: url, onConnected: nil) { event, payload in
+        let resolved: DeskLease? = try await readServerSentEvents(url: url, onConnected: nil) { (event, payload) -> DeskLease? in
             guard let data = payload.data(using: .utf8) else { return nil }
             if event == "session", let status = try? JSONDecoder().decode(DeskLease.self, from: data), !status.isPending {
                 return status
