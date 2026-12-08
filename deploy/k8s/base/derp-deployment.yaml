@@ -38,10 +38,12 @@ spec:
               cpu: 500m
               memory: 256Mi
         - name: derper
-          image: ghcr.io/fredliang44/derper-docker:latest
+          image: fredliang/derper:latest
           env:
             - name: DERP_ADDR
               value: ":8443"
+            - name: DERP_HTTP_PORT
+              value: "-1"
             - name: DERP_STUN_PORT
               value: "3478"
             - name: DERP_VERIFY_CLIENTS
