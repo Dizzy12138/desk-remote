@@ -29,4 +29,4 @@ jobs:
       - name: Validate WiX MSI manifest XML and packaging scripts
         run: |
           python3 -c "import xml.etree.ElementTree as ET; ET.parse('installer/windows/DeskRemote.wxs'); ET.parse('installer/windows/DeskRemote.wixproj')"
-          bash -n scripts/build-mac.sh scripts/package-mac.sh scripts/build-windows.sh scripts/install-agent.sh scripts/host-package/postinstall
+          bash -n scripts/build-mac.sh scripts/package-mac.sh scripts/build-windows.sh scripts/install-agent.sh scripts/host-package/postinstall scripts/bootstrap-k3s.sh

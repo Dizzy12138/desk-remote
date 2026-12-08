@@ -135,14 +135,26 @@ Desk Remote 会在该实例发布根据设备分配生成的网络访问规则�
 
 - **实时推送（SSE + 自动降级轮询）**：被控端与控制端分别通过 `GET /v1/host/events` 与 `GET /v1/controller/events?lease=...` 订阅实时配对、本机确认与一键断开推送；多 Pod 经 Redis Pub/Sub 跨节点扇出，代理缓冲或断线时客户端自动回退到 HTTP 轮询。
 - **Headscale 多分片隔离**：通过 `DESK_HEADSCALE_SHARDS` 配置多个 Headscale 控制面分片，平台接口 `GET /v1/platform/network-shards` 查看分片容量，创建或更新组织时用 `networkShard` 把大客户隔离到专属分片。
-- **k3s 多 Pod 零停机部署（`cn` 境内 / `global` 海外独立区域）**：
+- **k3s 多 Pod 零停机部署与实机一键引导（`cn` 境内跨境机房物理机 / `global` 海外云主机）**：
+  详见实机上线手册 [`docs/production-golive-cn-global.md`](docs/production-golive-cn-global.md)。
   ```sh
-  # 构建生产镜像（非 root Alpine）
-  docker build -f server/Dockerfile -t ghcr.io/dizzy12138/desk-remote-server:0.8.0 .
+  # 1) 一键生成高强度随机密钥、Headscale 数据库策略与自建 DERP 配置并引导 k3s（cn 区自动启用国内 k3s 镜像源）：
+  sudo scripts/bootstrap-k3s.sh \
+    --region cn \
+    --domain cn.deskremote.cn \
+    --base-domain deskremote.cn \
+    --tls-cert /etc/ssl/desk/fullchain.pem \
+    --tls-key  /etc/ssl/desk/privkey.pem \
+    --icp "粤ICP备XXXXXXXX号-1" \
+    --s3-endpoint "https://cos.ap-guangzhou.myqcloud.com" \
+    --s3-uri "s3://desk-remote-backups-cn/postgres" \
+    --local-image
 
-  # 按 deploy/k8s/base/secret.example.yaml 创建 desk-secrets 后，分别部署境内 cn（3 副本 API + 境内对象存储备份）或海外 global：
-  kubectl apply -k deploy/k8s/overlays/cn
-  kubectl apply -k deploy/k8s/overlays/global
+  # （也可仅生成 0600 权限的 Kustomize 生产清单与凭据：node scripts/render-k3s-config.mjs --region cn --domain cn.deskremote.cn）
+
+  # 2) 上线冒烟与多租户高并发压测验收（在隔离临时组织内压测心跳/SSE/切屏/剪贴板/文件传输，结束后自动清理）：
+  set -a && source local/k3s-cn/credentials.env && set +a
+  node scripts/loadtest-hosted.mjs --url "$DESK_PUBLIC_URL" --admin-key "$DESK_ADMIN_KEY" --metrics-token "$DESK_METRICS_TOKEN" --devices 100 --sessions 30
   ```
   包含自建鉴权 DERP（`-verify-clients`）、`RollingUpdate (maxUnavailable: 0)`、`PodDisruptionBudget`、`/healthz` 与 `/readyz`（同时校验 PostgreSQL 与 Redis），以及 `deploy/k8s/base/prometheus-alerts.yaml` 告警规则（抓取 `GET /metrics`）。
 - **加密异地备份与恢复演练**：

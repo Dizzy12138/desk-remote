@@ -4,6 +4,7 @@
 **/bin
 **/obj
 .build
+local
 dist
 *.msi
 *.pkg

@@ -1,0 +1,465 @@
+#!/usr/bin/env node
+/**
+ * Desk Remote Production k3s Manifest & Secret Generator (`cn` bare-metal / `global` cloud VM).
+ *
+ * Generates an isolated, 0600-protected Kustomize overlay directory with cryptographically random
+ * secrets (preserving existing keys across re-runs so DESK_DATA_KEY and POSTGRES_PASSWORD are never
+ * accidentally rotated), Headscale database-policy ConfigMap, self-hosted authenticated DERP map,
+ * and regional Ingress / backup settings.
+ *
+ * Example (`cn` bare-metal server in domestic cross-border IDC):
+ *   node scripts/render-k3s-config.mjs \
+ *     --region cn \
+ *     --domain cn.deskremote.cn \
+ *     --base-domain deskremote.cn \
+ *     --icp "粤ICP备20260001号-1" \
+ *     --psb "粤公网安备 44030502009999号" \
+ *     --s3-endpoint "https://cos.ap-guangzhou.myqcloud.com" \
+ *     --s3-uri "s3://desk-backups-cn/postgres"
+ */
+import { randomBytes } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+
+function urlSafeSecret(bytes = 32) {
+  return randomBytes(bytes).toString('base64url');
+}
+
+function parseArgs(argv) {
+  const opts = {
+    region: 'cn',
+    domain: '',
+    meshDomain: '',
+    derpDomain: '',
+    baseDomain: '',
+    extraDerps: [],
+    replicas: null,
+    image: 'ghcr.io/dizzy12138/desk-remote-server:1.0.0',
+    tlsSecret: '',
+    icp: '',
+    psb: '',
+    mailFrom: '',
+    mailWebhookUrl: '',
+    mailWebhookToken: '',
+    s3Endpoint: '',
+    s3Uri: '',
+    s3AccessKey: '',
+    s3SecretKey: '',
+    headscaleApiKey: 'PENDING_HEADSCALE_BOOTSTRAP',
+    allowSelfSignup: 'true',
+    output: '',
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const flag = argv[i];
+    const next = () => {
+      if (i + 1 >= argv.length) throw new Error(`参数 ${flag} 缺少值`);
+      i += 1;
+      return argv[i];
+    };
+    switch (flag) {
+      case '--region': opts.region = next().trim().toLowerCase(); break;
+      case '--domain': opts.domain = next().trim().toLowerCase(); break;
+      case '--mesh-domain': opts.meshDomain = next().trim().toLowerCase(); break;
+      case '--derp-domain': opts.derpDomain = next().trim().toLowerCase(); break;
+      case '--base-domain': opts.baseDomain = next().trim().toLowerCase(); break;
+      case '--extra-derp': opts.extraDerps.push(next().trim().toLowerCase()); break;
+      case '--replicas': opts.replicas = Number(next()); break;
+      case '--image': opts.image = next().trim(); break;
+      case '--tls-secret': opts.tlsSecret = next().trim(); break;
+      case '--icp': opts.icp = next().trim(); break;
+      case '--psb': opts.psb = next().trim(); break;
+      case '--mail-from': opts.mailFrom = next().trim(); break;
+      case '--mail-webhook-url': opts.mailWebhookUrl = next().trim(); break;
+      case '--mail-webhook-token': opts.mailWebhookToken = next().trim(); break;
+      case '--s3-endpoint': opts.s3Endpoint = next().trim(); break;
+      case '--s3-uri': opts.s3Uri = next().trim(); break;
+      case '--s3-access-key': opts.s3AccessKey = next().trim(); break;
+      case '--s3-secret-key': opts.s3SecretKey = next().trim(); break;
+      case '--headscale-api-key': opts.headscaleApiKey = next().trim(); break;
+      case '--allow-self-signup': opts.allowSelfSignup = next().trim(); break;
+      case '--output': opts.output = next().trim(); break;
+      case '--help':
+      case '-h':
+        printHelp();
+        process.exit(0);
+        break;
+      default:
+        throw new Error(`未知参数：${flag}（使用 --help 查看说明）`);
+    }
+  }
+  return opts;
+}
+
+function printHelp() {
+  console.log(`用法: node scripts/render-k3s-config.mjs --region <cn|global> --domain <域名> [选项]
+
+必填参数:
+  --region <cn|global>          部署区域（cn 默认 3 副本 API；global 默认 2 副本 API）
+  --domain <host>               控制面与后台主域名（例如 cn.deskremote.cn）
+
+可选参数:
+  --mesh-domain <host>          Headscale 协调域名（默认 mesh.<domain>）
+  --derp-domain <host>          本区主 DERP 中继域名（默认 derp.<domain>）
+  --extra-derp <host>           追加同区域备用 DERP 域名（可多次传入，如国内多线云主机）
+  --base-domain <host>          组织专属子域根域名（例如 deskremote.cn -> <slug>.deskremote.cn）
+  --replicas <N>                desk-api Pod 副本数（默认 cn=3, global=2）
+  --image <repo:tag>            服务端镜像（默认 ghcr.io/dizzy12138/desk-remote-server:1.0.0）
+  --tls-secret <name>           Ingress TLS Secret 名称（默认 desk-<region>-tls）
+  --icp <备案号>                中国大陆区 ICP 备案号
+  --psb <公网安备号>            中国大陆区公安联网备案号
+  --mail-from <email>           发件人邮箱（默认 noreply@<domain>）
+  --mail-webhook-url <url>      发信 HTTP Webhook 地址
+  --mail-webhook-token <tok>    发信 HTTP Webhook Bearer 令牌
+  --s3-endpoint <url>           异地备份对象存储 Endpoint（cn 区请填境内 COS/OSS 地址，确保数据不出境）
+  --s3-uri <s3://bucket/prefix> 异地备份目标路径（默认 s3://desk-remote-backups-<region>/postgres）
+  --s3-access-key <id>          对象存储 AccessKeyId
+  --s3-secret-key <secret>      对象存储 SecretAccessKey
+  --output <dir>                输出目录（默认 local/k3s-<region>）`);
+}
+
+function loadExistingEnv(envPath) {
+  const map = new Map();
+  if (!existsSync(envPath)) return map;
+  for (const rawLine of readFileSync(envPath, 'utf8').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+      val = val.slice(1, -1);
+    }
+    if (val) map.set(key, val);
+  }
+  return map;
+}
+
+function yamlQuote(value) {
+  return JSON.stringify(String(value ?? ''));
+}
+
+function validHostname(host) {
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host);
+}
+
+function writePrivateFile(path, content) {
+  writeFileSync(path, content, { encoding: 'utf8', mode: 0o600 });
+  chmodSync(path, 0o600);
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (!['cn', 'global'].includes(opts.region)) {
+    throw new Error('--region 仅支持 cn 或 global');
+  }
+  if (!opts.domain || !validHostname(opts.domain)) {
+    throw new Error('请通过 --domain 提供有效的生产域名（例如 cn.deskremote.cn）');
+  }
+  const meshDomain = opts.meshDomain || `mesh.${opts.domain}`;
+  const derpDomain = opts.derpDomain || `derp.${opts.domain}`;
+  for (const h of [meshDomain, derpDomain, ...opts.extraDerps]) {
+    if (!validHostname(h)) throw new Error(`域名格式无效：${h}`);
+  }
+
+  const replicas = Number.isInteger(opts.replicas) && opts.replicas >= 1
+    ? opts.replicas
+    : (opts.region === 'cn' ? 3 : 2);
+  const tlsSecret = opts.tlsSecret || `desk-${opts.region}-tls`;
+  const mailFrom = opts.mailFrom || `noreply@${opts.baseDomain || opts.domain}`;
+  const s3Uri = opts.s3Uri || `s3://desk-remote-backups-${opts.region}/postgres`;
+  const outDir = resolve(process.cwd(), opts.output || `local/k3s-${opts.region}`);
+  mkdirSync(outDir, { recursive: true, mode: 0o700 });
+  chmodSync(outDir, 0o700);
+
+  const credentialsPath = resolve(outDir, 'credentials.env');
+  const existing = loadExistingEnv(credentialsPath);
+
+  const pgPassword = existing.get('POSTGRES_PASSWORD') || urlSafeSecret(24);
+  const adminKey = existing.get('DESK_ADMIN_KEY') || urlSafeSecret(36);
+  const dataKey = existing.get('DESK_DATA_KEY') || urlSafeSecret(36);
+  const metricsToken = existing.get('DESK_METRICS_TOKEN') || urlSafeSecret(28);
+  const billingWebhookSecret = existing.get('DESK_BILLING_WEBHOOK_SECRET') || urlSafeSecret(32);
+  const backupPassphrase = existing.get('DESK_BACKUP_PASSPHRASE') || urlSafeSecret(36);
+  const headscaleApiKey = opts.headscaleApiKey !== 'PENDING_HEADSCALE_BOOTSTRAP'
+    ? opts.headscaleApiKey
+    : (existing.get('HEADSCALE_API_KEY') || 'PENDING_HEADSCALE_BOOTSTRAP');
+
+  const databaseUrl = `postgres://desk:${encodeURIComponent(pgPassword)}@desk-postgres:5432/desk`;
+  const shardsJson = JSON.stringify({
+    default: {
+      url: `https://${meshDomain}`,
+      apiKey: headscaleApiKey,
+    },
+  });
+
+  // 1. Secret manifest (`desk-secrets.yaml`)
+  const secretEntries = [
+    ['POSTGRES_PASSWORD', pgPassword],
+    ['DATABASE_URL', databaseUrl],
+    ['REDIS_URL', 'redis://desk-redis:6379/0'],
+    ['DESK_ADMIN_KEY', adminKey],
+    ['DESK_DATA_KEY', dataKey],
+    ['DESK_METRICS_TOKEN', metricsToken],
+    ['DESK_BILLING_WEBHOOK_SECRET', billingWebhookSecret],
+    ['DESK_HEADSCALE_SHARDS', shardsJson],
+    ['DESK_ALLOW_SELF_SIGNUP', opts.allowSelfSignup],
+    ['DESK_MAIL_FROM', mailFrom],
+    ['DESK_BACKUP_PASSPHRASE', backupPassphrase],
+  ];
+  if (opts.baseDomain) secretEntries.push(['DESK_BASE_DOMAIN', opts.baseDomain]);
+  if (opts.icp) secretEntries.push(['DESK_ICP_NUMBER', opts.icp]);
+  if (opts.psb) secretEntries.push(['DESK_PSB_NUMBER', opts.psb]);
+  if (opts.mailWebhookUrl) secretEntries.push(['DESK_MAIL_WEBHOOK_URL', opts.mailWebhookUrl]);
+  if (opts.mailWebhookToken) secretEntries.push(['DESK_MAIL_WEBHOOK_TOKEN', opts.mailWebhookToken]);
+  if (opts.s3AccessKey) secretEntries.push(['AWS_ACCESS_KEY_ID', opts.s3AccessKey]);
+  if (opts.s3SecretKey) secretEntries.push(['AWS_SECRET_ACCESS_KEY', opts.s3SecretKey]);
+
+  const secretYaml = [
+    '# Generated by scripts/render-k3s-config.mjs — DO NOT COMMIT TO GIT',
+    'apiVersion: v1',
+    'kind: Secret',
+    'metadata:',
+    '  name: desk-secrets',
+    '  namespace: desk-remote',
+    'type: Opaque',
+    'stringData:',
+    ...secretEntries.map(([k, v]) => `  ${k}: ${yamlQuote(v)}`),
+    '',
+  ].join('\n');
+  writePrivateFile(resolve(outDir, 'desk-secrets.yaml'), secretYaml);
+
+  // 2. Headscale + Regional Authenticated DERP ConfigMap (`headscale-config.yaml`)
+  const regionId = opts.region === 'cn' ? 901 : 902;
+  const regionCode = opts.region === 'cn' ? 'desk-cn' : 'desk-global';
+  const regionName = opts.region === 'cn' ? 'Desk Remote Mainland China' : 'Desk Remote Global';
+  const allDerpHosts = [derpDomain, ...opts.extraDerps];
+  const derpNodesYaml = allDerpHosts.map((host, idx) => [
+    `      - name: ${yamlQuote(`${regionCode}-${idx + 1}`)}`,
+    `        regionid: ${regionId}`,
+    `        hostname: ${yamlQuote(host)}`,
+    '        stunport: 3478',
+    '        derpport: 443',
+    '        ipv4: ""',
+    '        ipv6: ""',
+  ].join('\n')).join('\n');
+
+  const headscaleConfigMapYaml = `# Generated by scripts/render-k3s-config.mjs
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: desk-headscale-config
+  namespace: desk-remote
+data:
+  config.yaml: |
+    server_url: https://${meshDomain}
+    listen_addr: 0.0.0.0:8080
+    metrics_listen_addr: 0.0.0.0:9090
+    grpc_listen_addr: 127.0.0.1:50443
+    grpc_allow_insecure: false
+    noise:
+      private_key_path: /var/lib/headscale/noise_private.key
+    prefixes:
+      v4: 100.64.0.0/10
+      v6: fd7a:115c:a1e0::/48
+      allocation: sequential
+    derp:
+      server:
+        enabled: false
+      urls: []
+      paths:
+        - /etc/headscale/derp.yaml
+      auto_update_enabled: false
+    disable_check_updates: true
+    ephemeral_node_inactivity_timeout: 30m
+    database:
+      type: sqlite
+      sqlite:
+        path: /var/lib/headscale/db.sqlite
+        write_ahead_log: true
+    policy:
+      mode: database
+    dns:
+      magic_dns: false
+      override_local_dns: false
+  derp.yaml: |
+    regions:
+      ${regionId}:
+        regionid: ${regionId}
+        regioncode: ${yamlQuote(regionCode)}
+        regionname: ${yamlQuote(regionName)}
+        nodes:
+${derpNodesYaml}
+`;
+  writePrivateFile(resolve(outDir, 'headscale-config.yaml'), headscaleConfigMapYaml);
+
+  // 3. Live regional patch (`patch-live.yaml`)
+  const backupEnv = [
+    '                - name: DESK_REGION',
+    `                  value: ${yamlQuote(opts.region)}`,
+    '                - name: DESK_BACKUP_S3_URI',
+    `                  value: ${yamlQuote(s3Uri)}`,
+  ];
+  if (opts.s3Endpoint) {
+    backupEnv.push(
+      '                - name: DESK_BACKUP_S3_ENDPOINT',
+      `                  value: ${yamlQuote(opts.s3Endpoint)}`,
+    );
+  }
+
+  const patchLiveYaml = `# Generated by scripts/render-k3s-config.mjs
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: desk-api
+  namespace: desk-remote
+spec:
+  replicas: ${replicas}
+  template:
+    spec:
+      initContainers:
+        - name: migrate
+          image: ${yamlQuote(opts.image)}
+      containers:
+        - name: api
+          image: ${yamlQuote(opts.image)}
+          env:
+            - name: DESK_REGION
+              value: ${yamlQuote(opts.region)}
+            - name: DESK_PUBLIC_URL
+              value: ${yamlQuote(`https://${opts.domain}`)}
+            - name: DESK_REDIS_PREFIX
+              value: ${yamlQuote(`desk-${opts.region}`)}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: desk-postgres-backup
+  namespace: desk-remote
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+            - name: pg-backup
+              image: ${yamlQuote(opts.image)}
+              env:
+${backupEnv.join('\n')}
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: desk-ingress
+  namespace: desk-remote
+spec:
+  tls:
+    - hosts:
+        - ${yamlQuote(opts.domain)}
+        - ${yamlQuote(meshDomain)}
+        - ${yamlQuote(derpDomain)}
+      secretName: ${yamlQuote(tlsSecret)}
+  rules:
+    - host: ${yamlQuote(opts.domain)}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-api
+                port:
+                  name: http
+    - host: ${yamlQuote(meshDomain)}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+    - host: ${yamlQuote(derpDomain)}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-derp
+                port:
+                  name: derp-https
+`;
+  writePrivateFile(resolve(outDir, 'patch-live.yaml'), patchLiveYaml);
+
+  // 4. Kustomization (`kustomization.yaml`)
+  const relBase = relative(outDir, resolve(repoRoot, 'deploy/k8s/base')).replaceAll('\\', '/');
+  const kustomizationYaml = `# Generated by scripts/render-k3s-config.mjs
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: desk-remote
+resources:
+  - ${relBase}
+  - desk-secrets.yaml
+  - headscale-config.yaml
+patches:
+  - path: patch-live.yaml
+`;
+  writePrivateFile(resolve(outDir, 'kustomization.yaml'), kustomizationYaml);
+
+  // 5. Operator Summary (`credentials.env`, mode 0600)
+  const credentialsEnv = [
+    `# Desk Remote (${opts.region}) 生产环境核心凭据 — 请立即备份至企业密码库，切勿提交到 Git`,
+    `DESK_REGION=${opts.region}`,
+    `DESK_PUBLIC_URL=https://${opts.domain}`,
+    `DESK_ADMIN_CONSOLE_URL=https://${opts.domain}/admin`,
+    `DESK_PLATFORM_CONSOLE_URL=https://${opts.domain}/admin#platform`,
+    `DESK_MOBILE_URL=https://${opts.domain}/mobile`,
+    `DESK_STATUS_URL=https://${opts.domain}/status`,
+    `DESK_MESH_URL=https://${meshDomain}`,
+    `DESK_DERP_URL=https://${derpDomain}`,
+    `DESK_TLS_SECRET=${tlsSecret}`,
+    `POSTGRES_PASSWORD=${pgPassword}`,
+    `DESK_ADMIN_KEY=${adminKey}`,
+    `DESK_DATA_KEY=${dataKey}`,
+    `DESK_METRICS_TOKEN=${metricsToken}`,
+    `DESK_BILLING_WEBHOOK_SECRET=${billingWebhookSecret}`,
+    `DESK_BACKUP_PASSPHRASE=${backupPassphrase}`,
+    `HEADSCALE_API_KEY=${headscaleApiKey}`,
+    '',
+  ].join('\n');
+  writePrivateFile(credentialsPath, credentialsEnv);
+
+  console.log(JSON.stringify({
+    ok: true,
+    region: opts.region,
+    outputDir: outDir,
+    endpoints: {
+      adminConsole: `https://${opts.domain}/admin`,
+      platformOps: `https://${opts.domain}/admin#platform`,
+      mobileWorkspace: `https://${opts.domain}/mobile`,
+      statusPage: `https://${opts.domain}/status`,
+      meshServer: `https://${meshDomain}`,
+      derpRelay: `https://${derpDomain}`,
+    },
+    files: [
+      'kustomization.yaml',
+      'desk-secrets.yaml',
+      'headscale-config.yaml',
+      'patch-live.yaml',
+      'credentials.env',
+    ],
+  }, null, 2));
+}
+
+try {
+  main();
+} catch (error) {
+  console.error(`错误: ${error.message}`);
+  process.exit(1);
+}
