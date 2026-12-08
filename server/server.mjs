@@ -44,6 +44,17 @@ async function main(environment) {
     dataKey: environment.DESK_DATA_KEY || null,
     publicUrl: environment.DESK_PUBLIC_URL || null,
     oidcAllowPrivate: environment.DESK_OIDC_ALLOW_PRIVATE === 'true',
+    clientReleases: {
+      enabled: environment.DESK_UPDATE_ENABLED !== 'false',
+      latestVersion: environment.DESK_CLIENT_LATEST_VERSION || '0.7.0',
+      minVersion: environment.DESK_CLIENT_MIN_VERSION || '0.6.0',
+      macosDownloadUrl: environment.DESK_MACOS_DOWNLOAD_URL || null,
+      windowsDownloadUrl: environment.DESK_WINDOWS_DOWNLOAD_URL || null,
+      macosSparkleFeedUrl: environment.DESK_MACOS_SPARKLE_FEED_URL || null,
+      sparkleEdSignature: environment.DESK_SPARKLE_EDDSA_SIGNATURE || null,
+      macosDownloadLength: environment.DESK_MACOS_DOWNLOAD_LENGTH || null,
+      releaseNotes: environment.DESK_CLIENT_RELEASE_NOTES || null,
+    },
   });
   if (!environment.DESK_DATA_KEY) app.log.warn('DESK_DATA_KEY 未设置：两步验证密钥和 SSO 密钥将用 DESK_ADMIN_KEY 派生的密钥加密，更换管理员密钥会使其失效');
   const port = Number(environment.DESK_PORT ?? '8787');

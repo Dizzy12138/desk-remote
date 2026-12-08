@@ -93,23 +93,24 @@ try {
     method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: JSON.stringify({ limit: 2 }),
   });
   assert.equal(deployment.status, 200);
+  const deployBody = await deployment.json();
+  assert.equal(deployBody.hostOnly, true);
   const packageProfile = join(directory, 'package.json');
   await writeFile(packageProfile, JSON.stringify({
-    server: address, ...await deployment.json(), deployment: true,
+    server: address, ...deployBody, deployment: true,
   }), { mode: 0o600 });
   const fresh = { ...environment, DESK_AGENT_STATE: join(directory, 'fresh.json'), DESK_DEVICE_NAME: 'New Mac' };
-  for (const env of [environment, fresh]) {
-    await run(executable, ['setup', packageProfile], { env, timeout: 15_000 });
-    const identity = JSON.parse((await run(executable, ['local-identity'], { env })).stdout);
-    if (env === environment) assert.equal(identity.id, stableID);
-    else assert.notEqual(identity.id, stableID);
-    assert.equal(identity.server, address);
-    const result = await fetch(`${address}/v1/devices`, { headers: { authorization: `Bearer ${identity.key}` } });
-    assert.equal(result.status, 200);
-    assert.deepEqual(await result.json(), []);
-    assert.equal((await stat(env.DESK_AGENT_STATE)).mode & 0o777, 0o600);
-  }
-  console.log('通过：原有注册和心跳、同包登记两台 Mac、升级保留原设备 ID。');
+  await run(executable, ['setup', packageProfile], { env: environment, timeout: 15_000 });
+  const upgraded = JSON.parse((await run(executable, ['local-identity'], { env: environment })).stdout);
+  assert.equal(upgraded.id, stableID);
+  assert.equal(upgraded.key, undefined);
+  await run(executable, ['setup-url', deployBody.link], { env: fresh, timeout: 15_000 });
+  const enrolledViaLink = JSON.parse((await run(executable, ['local-identity'], { env: fresh })).stdout);
+  assert.notEqual(enrolledViaLink.id, stableID);
+  assert.equal(enrolledViaLink.server, address);
+  assert.equal(enrolledViaLink.key, undefined);
+  assert.equal((await stat(fresh.DESK_AGENT_STATE)).mode & 0o777, 0o600);
+  console.log('通过：原有注册和心跳、仅被控部署票据与登记链接、升级保留原设备 ID。');
 } finally {
   if (sunshine.listening) await close(sunshine);
   await app.close();

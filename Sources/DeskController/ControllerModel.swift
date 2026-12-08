@@ -28,11 +28,17 @@ struct ControllerSettings: Equatable {
         if status == errSecItemNotFound {
             var item: [String: Any] = query
             item[kSecValueData as String] = data
+            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
             guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw Self.keychainError }
         } else if status != errSecSuccess {
             throw Self.keychainError
         }
         UserDefaults.standard.set(server, forKey: "server")
+    }
+
+    static func clear() {
+        SecItemDelete(keychainQuery as CFDictionary)
+        UserDefaults.standard.removeObject(forKey: "server")
     }
 
     private static let keychainQuery: [String: String] = [
@@ -54,7 +60,9 @@ final class ControllerModel {
     private(set) var loaded = false
     private(set) var activeDevice: String?
     private(set) var busy = false
+    private(set) var waitingConsentLease: String?
     private(set) var connectionStage: String?
+    private(set) var updateStatus: DeskUpdateStatus?
     var sessionError: String?
 
     @ObservationIgnored private var player: Process?
@@ -64,22 +72,68 @@ final class ControllerModel {
         self.settings = settings
     }
 
+    var forceUpdateRequired: Bool {
+        updateStatus?.forceUpdate == true
+    }
+
+    var updateDownloadURL: URL? {
+        let policy = DeskManagedPolicy.current()
+        if let custom = policy.updateURL, let url = URL(string: custom) { return url }
+        if let urlString = updateStatus?.downloadUrl, let url = URL(string: urlString) { return url }
+        return nil
+    }
+
+    func checkUpdate(serverHint: String? = nil) async {
+        let policy = DeskManagedPolicy.current()
+        guard let target = settings?.server ?? serverHint ?? policy.server,
+              let api = try? DeskAPI(server: target) else { return }
+        guard let status = try? await api.clientVersion() else { return }
+        if policy.disableAutoUpdate && !status.forceUpdate {
+            updateStatus = nil
+        } else {
+            updateStatus = status
+        }
+    }
+
+    func signOutController() {
+        disconnect()
+        ControllerSettings.clear()
+        settings = nil
+        devices = []
+        loaded = false
+        monitorError = nil
+        sessionError = nil
+    }
+
     func installControllerProfile(_ url: URL) async {
-        let marker = "provisioningController"
         do {
             let profile = try JSONDecoder().decode(DeskEnrollmentProfile.self, from: Data(contentsOf: url))
-            let settings: ControllerSettings
-            if let saved = self.settings ?? ControllerSettings.load() {
-                guard saved.server == profile.server, UserDefaults.standard.bool(forKey: marker) else { return }
-                settings = saved
+            await redeemControllerInvitation(server: profile.server, invitation: profile.invitation)
+        } catch {
+            guard !Task.isCancelled else { return }
+            sessionError = error.localizedDescription
+        }
+    }
+
+    func redeemControllerLink(_ link: DeskEnrollmentLink) async {
+        await redeemControllerInvitation(server: link.server, invitation: link.ticket)
+    }
+
+    private func redeemControllerInvitation(server: String, invitation: String) async {
+        let marker = "provisioningController"
+        do {
+            let nextSettings: ControllerSettings
+            if let saved = self.settings ?? ControllerSettings.load(),
+               saved.server == server, UserDefaults.standard.bool(forKey: marker) {
+                nextSettings = saved
             } else {
-                settings = ControllerSettings(server: profile.server, key: [UUID(), UUID()].map(\.uuidString).joined())
-                try settings.save()
+                nextSettings = ControllerSettings(server: server, key: [UUID(), UUID()].map(\.uuidString).joined())
+                try nextSettings.save()
                 UserDefaults.standard.set(true, forKey: marker)
             }
-            let api = try DeskAPI(server: settings.server, key: settings.key)
-            try await api.redeemControllerInvitation(profile.invitation)
-            try await configure(settings)
+            let api = try DeskAPI(server: nextSettings.server, key: nextSettings.key)
+            try await api.redeemControllerInvitation(invitation)
+            try await configure(nextSettings)
             UserDefaults.standard.removeObject(forKey: marker)
             if try await api.usesManagedNetwork() { _ = try await ManagedNetwork.connect(api: api, role: .controller) }
         } catch {
@@ -108,6 +162,7 @@ final class ControllerModel {
         devices = initialDevices
         loaded = true
         monitorError = nil
+        await checkUpdate(serverHint: settings.server)
     }
 
     func refresh() async {
@@ -141,11 +196,12 @@ final class ControllerModel {
 
     private func startConnection(quality: StreamQuality, deviceID: String? = nil,
                                  acquire: (DeskAPI) async throws -> DeskLease) async {
-        guard !busy, activeDevice == nil, monitorError == nil, let settings else { return }
+        guard !busy, activeDevice == nil, monitorError == nil, !forceUpdateRequired, let settings else { return }
         busy = true
         sessionError = nil
         connectionStage = "准备连接"
         defer {
+            waitingConsentLease = nil
             connectionStage = nil
             busy = false
         }
@@ -154,20 +210,30 @@ final class ControllerModel {
             let api = try DeskAPI(server: settings.server, key: settings.key)
             if try await api.usesManagedNetwork() {
                 connectionStage = "建立组网通道"
+                _ = try? await HostSetupView.hostCommand(["bind-controller-host", settings.server, settings.key])
                 _ = try await ManagedNetwork.connect(api: api, role: .controller)
             }
             connectionStage = "验证设备访问权限"
-            let session = try await acquire(api)
+            var session = try await acquire(api)
             do {
+                if session.isPending {
+                    waitingConsentLease = session.lease
+                    connectionStage = "等待对方在电脑上确认连接…"
+                    session = try await waitForHostConsent(api: api, lease: session.lease)
+                    waitingConsentLease = nil
+                }
+                guard let address = session.address, !address.isEmpty else {
+                    throw DeskError.response("未获取到被控设备的组网地址。")
+                }
                 if let pin = session.pin {
                     connectionStage = "正在配对"
-                    try await pair(executable: executable, address: session.address, pin: pin)
+                    try await pair(executable: executable, address: address, pin: pin)
                     try await api.completePairing(lease: session.lease)
                 }
                 connectionStage = "正在打开远程画面"
                 let process = Process()
                 process.executableURL = executable
-                process.arguments = try quality.arguments(address: session.address)
+                process.arguments = try quality.arguments(address: address)
                 process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DESK_") }
                 process.terminationHandler = { [weak self] finished in
                     let failed = finished.terminationReason == .exit && finished.terminationStatus != 0
@@ -183,10 +249,27 @@ final class ControllerModel {
                 try? await api.release(session.lease)
                 throw error
             }
+        } catch let error as DeskError {
+            if case .upgradeRequired = error { await checkUpdate() }
+            if !(error.localizedDescription.isEmpty) { sessionError = error.localizedDescription }
+            await refresh()
+        } catch is CancellationError {
+            await refresh()
         } catch {
             sessionError = error.localizedDescription
             await refresh()
         }
+    }
+
+    private func waitForHostConsent(api: DeskAPI, lease: String) async throws -> DeskLease {
+        while !Task.isCancelled {
+            guard waitingConsentLease == lease else { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(1500))
+            guard waitingConsentLease == lease else { throw CancellationError() }
+            let status = try await api.sessionStatus(lease: lease)
+            if !status.isPending { return status }
+        }
+        throw CancellationError()
     }
 
     private func pair(executable: URL, address: String, pin: String) async throws {
@@ -197,11 +280,14 @@ final class ControllerModel {
         let result = try await MacTools.run(executable, ["pair", address, "--pin", pin], timeout: 25)
         if result.status == 0 { return }
         guard (try? await MacTools.run(executable, ["list", address], timeout: 6))?.status == 0 else {
-            throw DeskError.response("自动配对失败。请确认被控 Mac 的串流权限和组网状态。")
+            throw DeskError.response("自动配对失败。请确认被控设备的串流权限和组网状态。")
         }
     }
 
     func disconnect() {
+        if waitingConsentLease != nil {
+            waitingConsentLease = nil
+        }
         if let player, player.isRunning { player.terminate() }
     }
 
@@ -213,7 +299,7 @@ final class ControllerModel {
                     try await api.renew(lease)
                 } catch {
                     guard !Task.isCancelled else { return }
-                    self?.sessionError = "无法续订远控会话，已断开。\(error.localizedDescription)"
+                    self?.sessionError = "远控会话已结束：\(error.localizedDescription)"
                     self?.disconnect()
                     return
                 }
@@ -224,7 +310,7 @@ final class ControllerModel {
     private func finished(api: DeskAPI, lease: String, failed: Bool) async {
         renewal?.cancel()
         renewal = nil
-        if failed {
+        if failed && sessionError == nil {
             sessionError = "远控画面已退出。请检查被控设备状态后重试。"
         }
         try? await api.release(lease)

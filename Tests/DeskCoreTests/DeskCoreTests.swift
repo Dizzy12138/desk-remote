@@ -1,4 +1,5 @@
 import DeskCore
+import Foundation
 import Testing
 
 @Test func restrictsStreamingToPrivateIPv4() throws {
@@ -31,4 +32,26 @@ import Testing
 @Test func opensApprovalAtConfiguredWebHost() throws {
     let api = try DeskAPI(server: "https://desk.example.org/")
     #expect(api.approvalURL(code: "12AB34CD").absoluteString == "https://desk.example.org/admin#approve=12AB34CD")
+}
+
+@Test func parsesAndBuildsRuntimeEnrollmentLinks() throws {
+    let ticket = String(repeating: "t", count: 43)
+    let raw = "deskremote://enroll?server=https%3A%2F%2Fdesk.example.cn&ticket=\(ticket)&mode=deploy"
+    let parsed = try DeskEnrollmentLink(string: raw)
+    #expect(parsed.server == "https://desk.example.cn")
+    #expect(parsed.ticket == ticket)
+    #expect(parsed.mode == .deploy)
+    #expect(parsed.profile.deployment == true)
+    #expect(parsed.profile.hostOnly == true)
+
+    let rebuilt = try DeskEnrollmentLink(url: parsed.url)
+    #expect(rebuilt == parsed)
+
+    for invalid in [
+        "https://desk.example.cn/enroll?ticket=\(ticket)",
+        "deskremote://enroll?server=http%3A%2F%2Fdesk.example.cn&ticket=\(ticket)",
+        "deskremote://enroll?server=https%3A%2F%2Fdesk.example.cn&ticket=short",
+    ] {
+        #expect(throws: DeskError.self) { try DeskEnrollmentLink(string: invalid) }
+    }
 }

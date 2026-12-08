@@ -1,19 +1,131 @@
+import AppKit
 import DeskCore
 import SwiftUI
+
+@MainActor
+@Observable
+final class HostSessionMonitor {
+    var localDevice: DeskLocalDevice?
+    var hostServer: String?
+    var actionBusy = false
+    private var lastAlertedLease: String?
+
+    func reload() async {
+        if hostServer == nil {
+            hostServer = try? await HostSetupView.existingServer()
+        }
+        guard let value = try? await HostSetupView.localValue("device-health"),
+              let device = try? JSONDecoder().decode(DeskLocalDevice.self, from: Data(value.utf8)) else {
+            return
+        }
+        localDevice = device
+        if let pending = device.pendingSession, pending.lease != lastAlertedLease {
+            lastAlertedLease = pending.lease
+            NSApplication.shared.activate(ignoringOtherApps: true)
+        } else if device.pendingSession == nil {
+            lastAlertedLease = nil
+        }
+    }
+
+    func decide(lease: String, approve: Bool, onError: (String) -> Void) async {
+        guard !actionBusy else { return }
+        actionBusy = true
+        defer { actionBusy = false }
+        do {
+            _ = try await HostSetupView.hostCommand([approve ? "approve-session" : "reject-session", lease])
+            await reload()
+        } catch {
+            onError(error.localizedDescription)
+        }
+    }
+
+    func disconnectHost(lease: String, onError: (String) -> Void) async {
+        guard !actionBusy else { return }
+        actionBusy = true
+        defer { actionBusy = false }
+        do {
+            _ = try await HostSetupView.hostCommand(["disconnect-session", lease])
+            await reload()
+        } catch {
+            onError(error.localizedDescription)
+        }
+    }
+}
 
 @main
 struct DeskControllerApp: App {
     @State private var model = ControllerModel()
+    @State private var hostMonitor = HostSessionMonitor()
+
+    private var menuBarIcon: String {
+        if hostMonitor.localDevice?.activeSession != nil { return "bolt.horizontal.circle.fill" }
+        if hostMonitor.localDevice?.pendingSession != nil { return "bell.badge.fill" }
+        return "rectangle.on.rectangle"
+    }
 
     var body: some Scene {
         WindowGroup("Desk Remote") {
-            ControllerView(model: model)
-                .frame(minWidth: 760, minHeight: 535)
+            ControllerView(model: model, hostMonitor: hostMonitor)
+                .frame(minWidth: 760, minHeight: 545)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     model.disconnect()
                 }
         }
-        .defaultSize(width: 940, height: 630)
+        .defaultSize(width: 960, height: 650)
+        .handlesExternalEvents(matching: ["*"])
+
+        MenuBarExtra("Desk Remote", systemImage: menuBarIcon) {
+            HostMenuBarView(model: model, hostMonitor: hostMonitor)
+        }
+    }
+}
+
+private struct HostMenuBarView: View {
+    let model: ControllerModel
+    let hostMonitor: HostSessionMonitor
+
+    var body: some View {
+        if let pending = hostMonitor.localDevice?.pendingSession {
+            Text("收到远控请求：\(pending.displayCaller)")
+            Button("允许连接") {
+                Task { await hostMonitor.decide(lease: pending.lease, approve: true) { model.sessionError = $0 } }
+            }
+            Button("拒绝连接") {
+                Task { await hostMonitor.decide(lease: pending.lease, approve: false) { model.sessionError = $0 } }
+            }
+            Divider()
+        }
+        if let active = hostMonitor.localDevice?.activeSession {
+            Text("正在被远控：\(active.displayCaller)")
+            Button("立即断开被控连接") {
+                Task { await hostMonitor.disconnectHost(lease: active.lease) { model.sessionError = $0 } }
+            }
+            Divider()
+        }
+        if let code = hostMonitor.localDevice?.code {
+            Text("本机设备码：\(code)")
+            Button("复制设备码") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(code, forType: .string)
+            }
+            Divider()
+        } else {
+            Text("本机尚未登记")
+            Divider()
+        }
+        if model.activeDevice != nil {
+            Button("断开我发起的远控") { model.disconnect() }
+            Divider()
+        }
+        Button("打开主窗口") {
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            for window in NSApplication.shared.windows {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        Button("退出 Desk Remote") {
+            NSApplication.shared.terminate(nil)
+        }
     }
 }
 
@@ -24,12 +136,14 @@ private struct ControllerView: View {
     }
 
     let model: ControllerModel
+    let hostMonitor: HostSessionMonitor
+    @Environment(\.openURL) private var openURL
     @State private var panel: Panel?
     @State private var checkedAutomaticRegistration = false
     @State private var search = ""
     @State private var localDeviceID: String?
     @State private var registering = false
-    @State private var localDevice: DeskLocalDevice?
+    @State private var statusBanner: String?
     @State private var directCode = ""
     @State private var directPassword = ""
     @State private var generatedPassword: String?
@@ -49,18 +163,40 @@ private struct ControllerView: View {
         model.sessionError = nil
         do {
             let identity = try await HostSetupView.loadLocalIdentity(profile)
-            let settings = ControllerSettings(server: identity.server, key: identity.key)
-            try await model.activateLocalIdentity(settings)
+            hostMonitor.hostServer = identity.server
+            if let key = identity.key, !key.isEmpty {
+                let settings = ControllerSettings(server: identity.server, key: key)
+                try await model.activateLocalIdentity(settings)
+            }
             localDeviceID = identity.id
-            await loadLocalDevice()
+            await hostMonitor.reload()
+            await model.checkUpdate(serverHint: identity.server)
         } catch {
             if !Task.isCancelled { model.sessionError = error.localizedDescription }
         }
     }
-    private func loadLocalDevice() async {
-        guard let value = try? await HostSetupView.localValue("device-health"),
-              let device = try? JSONDecoder().decode(DeskLocalDevice.self, from: Data(value.utf8)) else { return }
-        localDevice = device
+
+    private func handleIncomingURL(_ url: URL) async {
+        guard !registering else { return }
+        model.sessionError = nil
+        statusBanner = nil
+        do {
+            let link = try DeskEnrollmentLink(url: url)
+            if link.mode == .controller {
+                await model.redeemControllerLink(link)
+                statusBanner = "控制端登记已完成。"
+                return
+            }
+            registering = true
+            defer { registering = false }
+            let message = try await HostSetupView.enrollWithURL(url.absoluteString)
+            hostMonitor.hostServer = link.server
+            await hostMonitor.reload()
+            await model.checkUpdate(serverHint: link.server)
+            statusBanner = message
+        } catch {
+            model.sessionError = error.localizedDescription
+        }
     }
 
     @AppStorage("streamQuality") private var quality = StreamQuality.ultra
@@ -71,7 +207,19 @@ private struct ControllerView: View {
         VStack(spacing: 0) {
             header
             Divider()
-            VStack(spacing: 14) {
+            VStack(spacing: 12) {
+                if let update = model.updateStatus, (update.updateAvailable || update.forceUpdate) {
+                    updateBanner(update)
+                }
+                if let pending = hostMonitor.localDevice?.pendingSession {
+                    pendingConsentBanner(pending)
+                }
+                if let active = hostMonitor.localDevice?.activeSession {
+                    activeHostBanner(active)
+                }
+                if let info = statusBanner {
+                    infoBanner(info)
+                }
                 if let error = model.monitorError {
                     feedback("监控不可用 · \(error)", symbol: "wifi.exclamationmark")
                 }
@@ -83,6 +231,11 @@ private struct ControllerView: View {
                         ProgressView().controlSize(.small)
                         Text(stage).font(.callout.weight(.medium))
                         Spacer()
+                        if model.waitingConsentLease != nil {
+                            Button("取消请求") { model.disconnect() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        }
                     }
                     .padding(12)
                     .background(Self.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
@@ -97,21 +250,33 @@ private struct ControllerView: View {
                         }
                         .padding(1)
                     }
-                    .frame(width: 322)
+                    .frame(width: 326)
                 }
             }
             .padding(18)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .tint(Self.accent)
+        .onOpenURL { url in
+            Task { await handleIncomingURL(url) }
+        }
         .sheet(item: $panel, onDismiss: {
             generatedPassword = nil
             assistance = nil
             passwordError = nil
+            Task { await hostMonitor.reload() }
         }) { panel in
             switch panel {
-            case .settings: SettingsView(model: model)
-            case .setup: HostSetupView(suggestedServer: model.settings?.server)
+            case .settings:
+                SettingsView(model: model, suggestedServer: hostMonitor.hostServer)
+            case .setup:
+                HostSetupView(suggestedServer: model.settings?.server ?? hostMonitor.hostServer) { srv in
+                    hostMonitor.hostServer = srv
+                    Task {
+                        await hostMonitor.reload()
+                        await model.checkUpdate(serverHint: srv)
+                    }
+                }
             case .password: passwordSheet
             case .assistance: assistanceSheet
             }
@@ -123,12 +288,24 @@ private struct ControllerView: View {
                 await registerLocalDevice(deploymentProfile)
                 return
             }
-            await loadLocalDevice()
+            await hostMonitor.reload()
+            if hostMonitor.localDevice == nil,
+               let managedLink = DeskManagedPolicy.current().enrollmentLink,
+               managedLink.mode != .controller {
+                registering = true
+                if let _ = try? await HostSetupView.enrollManaged() {
+                    hostMonitor.hostServer = managedLink.server
+                    await hostMonitor.reload()
+                }
+                registering = false
+            }
+            await model.checkUpdate(serverHint: hostMonitor.hostServer)
             if let profile = Bundle.main.url(forResource: "controller-enrollment", withExtension: "json") {
                 await model.installControllerProfile(profile)
                 return
             }
             if HostDeployment.presetServer != nil, HostDeployment.enrollOnLaunch,
+               hostMonitor.localDevice == nil,
                UserDefaults.standard.string(forKey: HostDeployment.completedServerKey) != HostDeployment.initialServer(suggested: model.settings?.server),
                panel == nil {
                 panel = .setup
@@ -141,11 +318,11 @@ private struct ControllerView: View {
                 do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }
-        .task(id: model.settings?.server) {
-            guard model.settings != nil else { return }
+        .task {
             while !Task.isCancelled {
-                await loadLocalDevice()
-                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                await hostMonitor.reload()
+                let interval = hostMonitor.localDevice != nil ? 2 : 10
+                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
             }
         }
     }
@@ -163,6 +340,7 @@ private struct ControllerView: View {
             .frame(width: 34, height: 34)
             .accessibilityHidden(true)
             Text("Desk Remote").font(.system(size: 19, weight: .semibold))
+            Text("v\(DeskClientInfo.version)").font(.caption).foregroundStyle(.secondary)
             Spacer()
             if model.settings != nil {
                 Picker("画质", selection: $quality) {
@@ -173,19 +351,108 @@ private struct ControllerView: View {
                 if model.activeDevice != nil { Button("断开远控", action: model.disconnect) }
             }
             Button { panel = .settings } label: {
-                Label("连接设置", systemImage: "gearshape").labelStyle(.iconOnly)
+                Label("控制端账号", systemImage: model.settings == nil ? "person.crop.circle.badge.plus" : "gearshape")
             }
-            .disabled(model.activeDevice != nil || model.busy)
+            .disabled(model.activeDevice != nil || (model.busy && model.waitingConsentLease == nil))
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
         .background(.background)
     }
 
+    private func updateBanner(_ update: DeskUpdateStatus) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: update.forceUpdate ? "exclamationmark.triangle.fill" : "arrow.down.circle.fill")
+                .foregroundStyle(update.forceUpdate ? Color.red : Self.accent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(update.forceUpdate
+                     ? "需要升级客户端：最低兼容版本 \(update.minVersion)，最新版本 \(update.latestVersion)"
+                     : "发现新版本 Desk Remote \(update.latestVersion)")
+                    .font(.callout.weight(.semibold))
+                if let notes = update.notes, !notes.isEmpty {
+                    Text(notes).font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            Spacer()
+            if let url = model.updateDownloadURL {
+                Button(update.forceUpdate ? "立即下载升级" : "下载更新") { openURL(url) }
+                    .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(12)
+        .background((update.forceUpdate ? Color.red : Self.accent).opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func pendingConsentBanner(_ pending: DeskHostSession) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "bell.badge.fill").foregroundStyle(Self.accent).font(.title3)
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text("远程连接请求：\(pending.displayCaller)").font(.callout.weight(.semibold))
+                    if pending.external {
+                        Text("跨组织协助")
+                            .font(.caption2.weight(.semibold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.2), in: Capsule())
+                    }
+                }
+                Text("允许后对方才能查看画面并控制这台 Mac，你可以随时断开连接。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("拒绝") {
+                Task { await hostMonitor.decide(lease: pending.lease, approve: false) { model.sessionError = $0 } }
+            }
+            .disabled(hostMonitor.actionBusy)
+            Button("允许连接") {
+                Task { await hostMonitor.decide(lease: pending.lease, approve: true) { model.sessionError = $0 } }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(hostMonitor.actionBusy)
+        }
+        .padding(12)
+        .background(Self.accent.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func activeHostBanner(_ active: DeskHostSession) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "bolt.horizontal.circle.fill").foregroundStyle(.green).font(.title3)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("这台 Mac 正在被远程控制：\(active.displayCaller)")
+                    .font(.callout.weight(.semibold))
+                Text(active.external ? "跨组织临时协助进行中" : "远程会话进行中")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("立即断开") {
+                Task { await hostMonitor.disconnectHost(lease: active.lease) { model.sessionError = $0 } }
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .disabled(hostMonitor.actionBusy)
+        }
+        .padding(12)
+        .background(Color.green.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func infoBanner(_ text: String) -> some View {
+        HStack(spacing: 10) {
+            Label(text, systemImage: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+            Spacer()
+            Button { statusBanner = nil } label: { Label("关闭", systemImage: "xmark").labelStyle(.iconOnly) }
+                .buttonStyle(.borderless)
+        }
+        .font(.callout)
+        .padding(12)
+        .background(Color.green.opacity(0.09), in: RoundedRectangle(cornerRadius: 10))
+    }
+
     private var devicePanel: some View {
         VStack(spacing: 0) {
             HStack {
-                Text("我的设备").font(.title3.weight(.semibold))
+                Text("我可控制的设备").font(.title3.weight(.semibold))
                 Spacer()
                 if model.settings != nil {
                     Button { Task { await model.refresh() } } label: {
@@ -197,24 +464,22 @@ private struct ControllerView: View {
             Divider()
             if registering {
                 ProgressView("正在登记本机").frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let deploymentProfile, localDeviceID == nil {
-                ContentUnavailableView {
-                    Label("本机尚未登记", systemImage: "macwindow")
-                } actions: {
-                    Button("重新登记") { Task { await registerLocalDevice(deploymentProfile) } }
-                        .buttonStyle(.borderedProminent)
-                }
             } else if model.settings == nil {
                 ContentUnavailableView {
-                    Label("连接管理服务", systemImage: "macwindow")
+                    Label("登录控制端以远控其他设备", systemImage: "person.badge.key")
+                } description: {
+                    Text(hostMonitor.localDevice != nil
+                         ? "本机已完成被控登记。如需从这台电脑远控其他设备，请登录你的企业账号绑定控制端。"
+                         : "使用企业账号或单点登录绑定这台控制端，访问授权给你的设备。")
                 } actions: {
-                    Button("设置管理地址") { panel = .settings }
+                    Button("登录控制端账号") { panel = .settings }
                         .buttonStyle(.borderedProminent)
                 }
             } else {
                 DeviceList(
                     devices: model.devices, search: $search, monitorUnavailable: model.monitorError != nil,
-                    loading: !model.loaded && model.loading, activeDevice: model.activeDevice, busy: model.busy,
+                    loading: !model.loaded && model.loading, activeDevice: model.activeDevice,
+                    busy: model.busy || model.forceUpdateRequired,
                     connect: { device in Task { await model.connect(device, quality: quality) } },
                     disconnect: model.disconnect
                 )
@@ -226,8 +491,8 @@ private struct ControllerView: View {
 
     private var localPanel: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("本机").font(.title3.weight(.semibold))
-            if let localDevice {
+            Text("本机被控").font(.title3.weight(.semibold))
+            if let localDevice = hostMonitor.localDevice {
                 Text("设备码").font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Text(localDevice.code).font(.system(size: 25, weight: .semibold, design: .monospaced))
@@ -250,24 +515,39 @@ private struct ControllerView: View {
                     Button("临时协助") { panel = .assistance }
                     Button("连接密码") { panel = .password }
                 }
-                if let reason = localDevice.healthReason, ["capture-permission", "capture", "stream"].contains(reason) {
-                    HStack {
-                        if reason == "capture-permission",
-                           let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-                            Button("打开录屏设置") { NSWorkspace.shared.open(settings) }
-                        }
-                        Button("重试采集") {
-                            Task {
-                                do { _ = try await HostSetupView.localValue("retry-capture") }
-                                catch { model.sessionError = error.localizedDescription }
+                if let reason = localDevice.healthReason,
+                   ["capture-permission", "accessibility-permission", "capture", "stream"].contains(reason) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            if reason == "capture-permission",
+                               let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                                Button("打开录屏设置") { NSWorkspace.shared.open(settings) }
+                            }
+                            if reason == "accessibility-permission",
+                               let settings = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                Button("打开辅助功能设置") { NSWorkspace.shared.open(settings) }
+                            }
+                            Button("重试检测") {
+                                Task {
+                                    do {
+                                        _ = try await HostSetupView.localValue("retry-capture")
+                                        await hostMonitor.reload()
+                                    } catch { model.sessionError = error.localizedDescription }
+                                }
                             }
                         }
                     }
                 }
             } else {
-                Text(registering ? "正在获取设备码" : "设备码暂不可用").foregroundStyle(.secondary)
-                if !registering && deploymentProfile == nil {
-                    Button("注册本机") { panel = .setup }
+                Text(registering ? "正在登记并获取设备码…" : "本机尚未登记为被控设备").foregroundStyle(.secondary)
+                if !registering {
+                    if let deploymentProfile, localDeviceID == nil {
+                        Button("重新登记") { Task { await registerLocalDevice(deploymentProfile) } }
+                            .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("登记这台 Mac") { panel = .setup }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
             }
         }
@@ -278,13 +558,13 @@ private struct ControllerView: View {
 
     private var directConnect: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text("连接远程").font(.title3.weight(.semibold))
+            Text("按设备码连接").font(.title3.weight(.semibold))
             TextField("9 位设备码", text: $directCode)
                 .monospacedDigit()
                 .onChange(of: directCode) { _, value in
                     directCode = String(value.filter { "0123456789".contains($0) }.prefix(9))
                 }
-            SecureField("连接密码", text: $directPassword)
+            SecureField("连接密码 / 临时协助密码", text: $directPassword)
             Button {
                 let code = directCode
                 let password = directPassword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -301,7 +581,7 @@ private struct ControllerView: View {
         .controlSize(.large)
         .padding(16)
         .deskCard()
-        .disabled(model.busy || model.activeDevice != nil || model.monitorError != nil)
+        .disabled(model.busy || model.activeDevice != nil || model.monitorError != nil || model.forceUpdateRequired)
     }
 
     private func feedback(_ text: String, symbol: String, dismiss: (() -> Void)? = nil) -> some View {
@@ -323,7 +603,7 @@ private struct ControllerView: View {
     private var passwordSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("本机连接密码").font(.title2.bold())
-            Text("生成新密码会替换旧密码，并结束由旧密码开启的连接。")
+            Text("长期连接密码仅对同一组织内的控制端有效。生成新密码会替换旧密码，并结束由旧密码开启的连接。")
                 .foregroundStyle(.secondary)
             if let generatedPassword {
                 Text(generatedPassword).font(.title3.monospaced()).textSelection(.enabled)
@@ -348,14 +628,14 @@ private struct ControllerView: View {
             }
         }
         .padding(24)
-        .frame(width: 385)
+        .frame(width: 400)
         .interactiveDismissDisabled(generating)
     }
 
     private var assistanceSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text("临时协助").font(.title2.bold())
-            Text("临时密码 10 分钟内只能用于建立一次连接。").foregroundStyle(.secondary)
+            Text("临时密码 10 分钟内只能用于建立一次连接。若协助方来自外部组织，连接时还需你在本机点击允许。").foregroundStyle(.secondary)
             if let assistance {
                 let expires = Date(timeIntervalSince1970: assistance.expires / 1000)
                 Text(assistance.password).monospaced().textSelection(.enabled)
@@ -383,10 +663,9 @@ private struct ControllerView: View {
             }
         }
         .padding(24)
-        .frame(width: 385)
+        .frame(width: 410)
         .interactiveDismissDisabled(generating)
     }
-
 }
 
 private extension View {
@@ -434,13 +713,13 @@ private struct DeviceList: View {
                     ContentUnavailableView(
                         monitorUnavailable ? "无法获取设备" : (search.isEmpty ? "暂无设备" : "没有匹配的设备"),
                         systemImage: "macmini",
-                        description: Text(search.isEmpty && !monitorUnavailable ? "管理员分配可访问的设备后，它们会出现在这里。" : "")
+                        description: Text(search.isEmpty && !monitorUnavailable ? "管理员在后台为你或你所在的用户组授权设备后，它们会出现在这里。" : "")
                     )
                 }
             } else {
                 List(filtered) { device in
                     HStack(spacing: 12) {
-                        Image(systemName: "macmini.fill").foregroundStyle(.secondary)
+                        Image(systemName: "desktopcomputer").foregroundStyle(.secondary)
                         VStack(alignment: .leading, spacing: 4) {
                             Text(device.name).font(.headline)
                             HStack(spacing: 8) {
@@ -485,23 +764,3 @@ private struct DeviceList: View {
         }
     }
 }
-
-#if DEBUG
-private struct ControllerPreviews: PreviewProvider {
-    static var previews: some View {
-        Group {
-            DeviceList(
-                devices: [
-                    .init(id: "1", name: "Studio Mac", lastSeen: nil, status: .ready, occupied: false),
-                    .init(id: "2", name: "Render Mac", lastSeen: nil, status: .unavailable, occupied: false),
-                ],
-                search: .constant(""), monitorUnavailable: false, loading: false, activeDevice: nil, busy: false,
-                connect: { _ in }, disconnect: {}
-            )
-            .previewDisplayName("设备状态")
-            ControllerView(model: ControllerModel(settings: nil)).previewDisplayName("未登录")
-        }
-        .frame(width: 640, height: 440)
-    }
-}
-#endif

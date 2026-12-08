@@ -6,6 +6,7 @@ import { accessCode, durations } from '../util.mjs';
 export const hostHealthReasons = new Map([
   ['network', '等待组网'],
   ['capture-permission', '被控端缺少录屏权限'],
+  ['accessibility-permission', '被控端缺少辅助功能权限'],
   ['capture', '被控设备无法采集画面或初始化编码器'],
   ['starting', '正在启动串流服务'],
   ['stream', '被控端串流服务未就绪'],
@@ -65,12 +66,26 @@ export async function insertDevice(client, { id, orgId, name, address, credentia
   }
 }
 
-/** Network tag for a role. A deployed machine uses one node for both its host and controller identities. */
+/** Network tag for a role. A controller running on an enrolled host shares that host's tailscaled node. */
 export async function networkTag(db, role, id) {
-  if (role === 'controller' && await one(db, 'SELECT 1 FROM deployment_devices WHERE device_id = $1', [id])) {
-    return nodeTag('host', id);
+  if (role === 'controller') {
+    const bound = await one(db, `
+      SELECT COALESCE(c.host_device_id, dd.device_id) AS host_id
+      FROM controllers c LEFT JOIN deployment_devices dd ON dd.device_id = c.id
+      WHERE c.id = $1
+    `, [id]);
+    if (bound?.host_id) return nodeTag('host', bound.host_id);
   }
   return nodeTag(role, id);
+}
+
+export async function controllerHostMap(db) {
+  const rows = await all(db, `
+    SELECT c.id, COALESCE(c.host_device_id, dd.device_id) AS host_id
+    FROM controllers c LEFT JOIN deployment_devices dd ON dd.device_id = c.id
+    WHERE c.host_device_id IS NOT NULL OR dd.device_id IS NOT NULL
+  `);
+  return new Map(rows.map(row => [row.id, row.host_id]));
 }
 
 export async function deploymentDeviceIDs(db) {

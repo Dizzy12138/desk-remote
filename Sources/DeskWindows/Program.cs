@@ -1,24 +1,52 @@
 using System.Diagnostics;
+using System.IO.Pipes;
+using System.Text;
 using System.Text.Json;
 
 namespace DeskWindows;
 
 internal static class Program
 {
+    internal static string PipeName => "DeskRemote.IPC." + Environment.UserName;
+
     [STAThread]
-    private static void Main()
+    private static void Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
+        string? launchUri = args.FirstOrDefault(arg => arg.StartsWith("deskremote://", StringComparison.OrdinalIgnoreCase));
         using var mutex = new Mutex(true, "Local\\DeskRemote.User." + Environment.UserName, out bool first);
-        if (!first) return;
-        try { Application.Run(new DeskWindow()); }
+        if (!first)
+        {
+            ForwardToRunningInstance(launchUri ?? "ACTIVATE");
+            return;
+        }
+        try { Application.Run(new DeskWindow(launchUri)); }
         catch (Exception exception) { MessageBox.Show(exception.Message, "Desk Remote", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+    }
+
+    private static void ForwardToRunningInstance(string payload)
+    {
+        try
+        {
+            using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
+            pipe.Connect(1500);
+            byte[] bytes = Encoding.UTF8.GetBytes(payload);
+            pipe.Write(bytes, 0, bytes.Length);
+        }
+        catch
+        {
+            // Ignore if existing instance is shutting down.
+        }
     }
 }
 
 internal sealed class DeskWindow : Form
 {
     private static readonly Color Accent = Color.FromArgb(35, 87, 222);
+    private static readonly Color Danger = Color.FromArgb(196, 43, 28);
+    private static readonly Color ActiveBg = Color.FromArgb(228, 244, 236);
+    private static readonly Color PendingBg = Color.FromArgb(232, 239, 254);
+    private static readonly Color UpdateBg = Color.FromArgb(255, 240, 216);
     private static readonly Color Canvas = Color.FromArgb(243, 245, 250);
     private static readonly Color Line = Color.FromArgb(219, 227, 242);
     private static readonly Color Ink = Color.FromArgb(21, 33, 61);
@@ -27,16 +55,35 @@ internal sealed class DeskWindow : Form
     private readonly DeskClient client = new();
     private readonly Streaming streaming;
     private readonly System.Windows.Forms.Timer timer = new() { Interval = 2000 };
+    private readonly string? initialLaunchUri;
+    private readonly CancellationTokenSource ipcCts = new();
+
+    private readonly Panel updateBar = new() { Dock = DockStyle.Top, AutoSize = true, BackColor = UpdateBg, Padding = new Padding(12, 8, 12, 8), Visible = false };
+    private readonly Label updateLabel = new() { AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly Button updateButton;
+
+    private readonly Panel consentBar = new() { Dock = DockStyle.Top, AutoSize = true, BackColor = PendingBg, Padding = new Padding(12, 8, 12, 8), Visible = false };
+    private readonly Label consentLabel = new() { AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly Button approveSessionButton;
+    private readonly Button rejectSessionButton;
+
+    private readonly Panel activeHostBar = new() { Dock = DockStyle.Top, AutoSize = true, BackColor = ActiveBg, Padding = new Padding(12, 8, 12, 8), Visible = false };
+    private readonly Label activeHostLabel = new() { AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly Button disconnectHostButton;
+
     private readonly Label ownCode = new() { AutoSize = true, Text = "未登记", Anchor = AnchorStyles.Left };
     private readonly Label localHealth = new() { AutoSize = true, Text = "等待完成设置", Anchor = AnchorStyles.Left };
-    private readonly Label status = new() { AutoSize = true, Text = "请选择登记配置。", Margin = new Padding(3, 8, 3, 8) };
+    private readonly Label status = new() { AutoSize = true, Text = "准备就绪。", Margin = new Padding(3, 8, 3, 8) };
     private readonly TextBox code = new() { PlaceholderText = "9 位设备码", Width = 135, AccessibleName = "远程设备码" };
-    private readonly TextBox password = new() { PlaceholderText = "连接密码", UseSystemPasswordChar = true, Width = 160 };
+    private readonly TextBox password = new() { PlaceholderText = "连接密码 / 临时密码", UseSystemPasswordChar = true, Width = 160 };
     private readonly TextBox search = new() { PlaceholderText = "按名称或设备码搜索", Width = 215, AccessibleName = "搜索我的设备" };
     private readonly ComboBox quality = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 115 };
     private readonly ListBox devices = new() { Dock = DockStyle.Fill, IntegralHeight = false, AccessibleName = "已分配远程设备" };
     private readonly CheckBox receive = new() { Text = "允许连接此电脑", AutoSize = true, Checked = true, Anchor = AnchorStyles.Left };
+
+    private readonly Button enrollLinkButton;
     private readonly Button enroll;
+    private readonly Button controllerAccountButton;
     private readonly Button connect;
     private readonly Button connectAssigned;
     private readonly Button disconnect;
@@ -46,26 +93,35 @@ internal sealed class DeskWindow : Form
     private readonly Button copyDiagnostics;
     private readonly Button copyCode;
     private readonly NotifyIcon tray = new() { Text = "Desk Remote" };
+    private readonly ToolStripMenuItem trayDisconnectHostItem;
+
     private Device[] current = [];
+    private UpdateInfo? latestUpdate;
+    private HostSessionInfo? pendingHostSession;
+    private HostSessionInfo? activeHostSession;
+    private string? lastAlertedLease;
     private bool polling;
     private bool enrollmentRetry;
     private bool repairNeeded;
     private bool busy;
+    private bool waitingForRemoteConsent;
     private bool closing;
     private bool closeAfterRelease;
     private bool exitRequested;
     private DateTimeOffset nextHostTick;
+    private DateTimeOffset nextSessionWatchTick;
     private string? localAddress;
     private Process? player;
     private CancellationTokenSource? stopStream;
 
-    internal DeskWindow()
+    internal DeskWindow(string? launchUri = null)
     {
+        initialLaunchUri = launchUri;
         streaming = new(client);
-        Text = "Desk Remote";
+        Text = $"Desk Remote v{Installation.Revision}";
         StartPosition = FormStartPosition.CenterScreen;
-        ClientSize = new Size(950, 640);
-        MinimumSize = new Size(805, 570);
+        ClientSize = new Size(970, 665);
+        MinimumSize = new Size(820, 585);
         AutoScaleMode = AutoScaleMode.Dpi;
         Font = new Font("Segoe UI", 10);
         BackColor = Canvas;
@@ -78,20 +134,38 @@ internal sealed class DeskWindow : Form
         quality.Items.AddRange(["1080p 60 FPS", "4K 60 FPS"]);
         quality.SelectedIndex = 0;
 
-        enroll = MakeButton("导入登记配置", ImportEnrollment);
+        enrollLinkButton = MakeButton("粘贴登记链接", PromptEnrollmentLink);
+        enroll = MakeButton("导入登记文件", ImportEnrollment);
+        controllerAccountButton = MakeButton("登录控制端账号", ManageControllerAccount);
         setup = MakeButton("完成 Desk Remote 设置", Initialize);
         copyDiagnostics = MakeButton("复制组网诊断", CopyDiagnostics);
-        generate = MakeButton("生成连接密码", ShowPassword);
+        generate = MakeButton("连接密码", ShowPassword);
         assistance = MakeButton("临时协助", ShowAssistance);
         copyCode = MakeButton("复制设备码", () => { Clipboard.SetText(ownCode.Text); return Task.CompletedTask; });
         connect = MakeButton("连接", () => Connect(null));
         connectAssigned = MakeButton("连接所选设备", () => Connect((devices.SelectedItem as Entry)?.Device.Id));
         disconnect = MakeButton("断开", () => { stopStream?.Cancel(); return Task.CompletedTask; });
 
+        updateButton = MakeButton("立即更新", ApplyUpdate);
+        StylePrimary(updateButton);
+        updateBar.Controls.Add(Row(updateLabel, updateButton));
+
+        approveSessionButton = MakeButton("允许连接", () => DecideIncomingSession(true));
+        StylePrimary(approveSessionButton);
+        rejectSessionButton = MakeButton("拒绝", () => DecideIncomingSession(false));
+        consentBar.Controls.Add(Row(consentLabel, approveSessionButton, rejectSessionButton));
+
+        disconnectHostButton = MakeButton("立即断开连接", DisconnectIncomingSession);
+        disconnectHostButton.BackColor = Danger;
+        disconnectHostButton.ForeColor = Color.White;
+        disconnectHostButton.FlatAppearance.BorderColor = Danger;
+        activeHostBar.Controls.Add(Row(activeHostLabel, disconnectHostButton));
+
         var content = new TableLayoutPanel
         {
-            Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 1, RowCount = 4,
+            Dock = DockStyle.Fill, Padding = new Padding(18), ColumnCount = 1, RowCount = 5,
         };
+        content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         content.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         content.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
@@ -104,13 +178,20 @@ internal sealed class DeskWindow : Form
         {
             Image = mark, SizeMode = PictureBoxSizeMode.Zoom, Size = new Size(34, 34), Margin = new Padding(0, 0, 8, 0),
         }, Heading("Desk Remote", 16));
-        brand.Margin = new Padding(0, 0, 0, 12);
+        brand.Margin = new Padding(0, 0, 0, 10);
         content.Controls.Add(brand);
-        content.Controls.Add(Row(setup, enroll, copyDiagnostics));
+        content.Controls.Add(Row(setup, enrollLinkButton, enroll, controllerAccountButton, copyDiagnostics));
+
+        var banners = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, FlowDirection = FlowDirection.TopDown, WrapContents = false, Margin = Padding.Empty
+        };
+        banners.Controls.AddRange([updateBar, consentBar, activeHostBar]);
+        content.Controls.Add(banners);
 
         var workspace = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1, Margin = Padding.Empty };
         workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 336));
+        workspace.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 340));
         content.Controls.Add(workspace);
 
         var devicePanel = new TableLayoutPanel
@@ -121,7 +202,7 @@ internal sealed class DeskWindow : Form
         devicePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         devicePanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         devicePanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        devicePanel.Controls.Add(Row(Heading("我的设备"), search));
+        devicePanel.Controls.Add(Row(Heading("我可控制的设备"), search));
         devices.BorderStyle = BorderStyle.None;
         devicePanel.Controls.Add(devices);
         devicePanel.Controls.Add(Row(connectAssigned, disconnect));
@@ -136,16 +217,23 @@ internal sealed class DeskWindow : Form
         code.Font = new Font("Consolas", 12);
         ownCode.Font = new Font("Consolas", 20, FontStyle.Bold);
         localHealth.ForeColor = Muted;
-        localHealth.MaximumSize = new Size(275, 0);
+        localHealth.MaximumSize = new Size(280, 0);
         StylePrimary(connect);
-        sidebar.Controls.Add(Card("连接远程", Row(code), Row(password), Row(quality, connect)));
-        sidebar.Controls.Add(Card("本机", Row(ownCode, copyCode), Row(localHealth), Row(receive), Row(assistance, generate)));
+        sidebar.Controls.Add(Card("按设备码连接", Row(code), Row(password), Row(quality, connect)));
+        sidebar.Controls.Add(Card("本机被控", Row(ownCode, copyCode), Row(localHealth), Row(receive), Row(assistance, generate)));
 
         status.ForeColor = Muted;
         content.Controls.Add(status);
         Controls.Add(content);
+
         var trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("打开 Desk Remote", null, (_, _) => ShowDeskWindow());
+        trayDisconnectHostItem = new ToolStripMenuItem("立即断开被控连接", null, async (_, _) => await Execute(DisconnectIncomingSession))
+        {
+            Visible = false
+        };
+        trayMenu.Items.Add(trayDisconnectHostItem);
+        trayMenu.Items.Add(new ToolStripSeparator());
         trayMenu.Items.Add("退出", null, (_, _) =>
         {
             exitRequested = true;
@@ -177,8 +265,14 @@ internal sealed class DeskWindow : Form
         timer.Tick += async (_, _) => await Poll();
         Shown += async (_, _) =>
         {
+            Installation.EnsureProtocolRegistered();
             tray.Visible = true;
+            _ = ListenForForwardedLinks(ipcCts.Token);
             await Execute(Initialize);
+            if (!string.IsNullOrWhiteSpace(initialLaunchUri))
+            {
+                await Execute(() => EnrollFromLink(initialLaunchUri));
+            }
             if (!closing)
             {
                 timer.Start();
@@ -195,9 +289,10 @@ internal sealed class DeskWindow : Form
                 return;
             }
             closing = true;
+            ipcCts.Cancel();
             timer.Stop();
             streaming.StopHost();
-            if (player is { HasExited: false } && !closeAfterRelease)
+            if ((player is { HasExited: false } || waitingForRemoteConsent) && !closeAfterRelease)
             {
                 args.Cancel = true;
                 closeAfterRelease = true;
@@ -206,6 +301,7 @@ internal sealed class DeskWindow : Form
         };
         FormClosed += (_, _) =>
         {
+            ipcCts.Dispose();
             tray.Visible = false;
             trayMenu.Dispose();
             tray.Dispose();
@@ -214,6 +310,40 @@ internal sealed class DeskWindow : Form
             timer.Dispose();
         };
         RefreshControls();
+    }
+
+    private async Task ListenForForwardedLinks(CancellationToken token)
+    {
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                await using var server = new NamedPipeServerStream(Program.PipeName, PipeDirection.In, 1,
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                await server.WaitForConnectionAsync(token);
+                using var reader = new StreamReader(server, Encoding.UTF8);
+                string message = (await reader.ReadToEndAsync(token)).Trim();
+                if (!IsDisposed)
+                {
+                    BeginInvoke(async () =>
+                    {
+                        ShowDeskWindow();
+                        if (message.StartsWith("deskremote://", StringComparison.OrdinalIgnoreCase))
+                        {
+                            await Execute(() => EnrollFromLink(message));
+                        }
+                    });
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch
+            {
+                await Task.Delay(500, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            }
+        }
     }
 
     private void ShowDeskWindow()
@@ -225,7 +355,7 @@ internal sealed class DeskWindow : Form
 
     private static FlowLayoutPanel Row(params Control[] controls)
     {
-        var row = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = false, Margin = new Padding(0, 0, 0, 8) };
+        var row = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true, Margin = new Padding(0, 0, 0, 8) };
         row.Controls.AddRange(controls);
         return row;
     }
@@ -282,6 +412,11 @@ internal sealed class DeskWindow : Form
             repairNeeded = true;
             if (!closing) status.Text = exception.Message;
         }
+        catch (DeskApiException exception)
+        {
+            if (exception.StatusCode == 426) _ = RefreshVersionInfo();
+            if (!closing) status.Text = exception.Message;
+        }
         catch (Exception exception) { if (!closing) status.Text = exception.Message; }
         finally
         {
@@ -293,19 +428,270 @@ internal sealed class DeskWindow : Form
     private void RefreshControls()
     {
         bool ready = Installation.Ready;
+        bool forceUpgrade = latestUpdate?.ForceUpdate == true;
         setup.Visible = !ready || repairNeeded || (!client.Registered && enrollmentRetry);
         setup.Text = repairNeeded ? "修复组网" : "完成 Desk Remote 设置";
         setup.Enabled = !busy;
         copyDiagnostics.Visible = repairNeeded;
         copyDiagnostics.Enabled = !busy;
+        enrollLinkButton.Visible = !client.Registered;
+        enrollLinkButton.Enabled = !busy && ready && !client.Registered;
+        enroll.Visible = !client.Registered;
         enroll.Enabled = !busy && ready && !client.Registered;
+        controllerAccountButton.Text = client.HasController ? "控制端账号（已登录）" : "登录控制端账号";
+        controllerAccountButton.Enabled = !busy && ready;
         generate.Enabled = !busy && ready && client.Registered;
         assistance.Enabled = generate.Enabled;
         copyCode.Enabled = ownCode.Text.Length == 9;
-        bool canConnect = !busy && ready && client.Registered && player is null;
+        bool canConnect = !busy && !forceUpgrade && ready && client.HasController && player is null && !waitingForRemoteConsent;
         connect.Enabled = canConnect && code.Text.Length == 9 && !string.IsNullOrWhiteSpace(password.Text);
         connectAssigned.Enabled = canConnect && devices.SelectedItem is Entry { Device: { Status: "ready", Occupied: false } };
-        disconnect.Enabled = player is not null && !busy;
+        disconnect.Enabled = (player is not null && !busy) || waitingForRemoteConsent;
+        disconnect.Text = waitingForRemoteConsent ? "取消请求" : "断开";
+    }
+
+    private async Task RefreshVersionInfo()
+    {
+        try
+        {
+            latestUpdate = await client.CheckVersion();
+            if (closing) return;
+            if (latestUpdate is { } info && (info.UpdateAvailable || info.ForceUpdate))
+            {
+                updateLabel.Text = info.ForceUpdate
+                    ? $"需要升级客户端（最低要求 v{info.MinVersion}，最新 v{info.LatestVersion}）"
+                    : $"发现新版本 Desk Remote v{info.LatestVersion}";
+                updateButton.Visible = !string.IsNullOrWhiteSpace(info.DownloadUrl);
+                updateBar.Visible = true;
+            }
+            else
+            {
+                updateBar.Visible = false;
+            }
+            RefreshControls();
+        }
+        catch
+        {
+            // Ignore transient version check errors.
+        }
+    }
+
+    private async Task ApplyUpdate()
+    {
+        if (latestUpdate?.DownloadUrl is not { } url || string.IsNullOrWhiteSpace(url)) return;
+        status.Text = "正在下载更新包…";
+        await DeskClient.DownloadAndLaunchUpdate(url);
+        status.Text = "已启动安装程序，请按提示完成更新。";
+    }
+
+    private async Task PromptEnrollmentLink()
+    {
+        using var dialog = new Form
+        {
+            Text = "粘贴设备登记链接", ClientSize = new Size(540, 140),
+            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false, MinimizeBox = false
+        };
+        var input = new TextBox { PlaceholderText = "deskremote://enroll?server=https://...", Width = 500 };
+        if (Clipboard.ContainsText())
+        {
+            string clip = Clipboard.GetText().Trim();
+            if (clip.StartsWith("deskremote://", StringComparison.OrdinalIgnoreCase)) input.Text = clip;
+        }
+        var ok = new Button { Text = "立即登记", DialogResult = DialogResult.OK, AutoSize = true };
+        StylePrimary(ok);
+        var cancel = new Button { Text = "取消", DialogResult = DialogResult.Cancel, AutoSize = true };
+        var panel = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), FlowDirection = FlowDirection.TopDown };
+        panel.Controls.Add(new Label { Text = "从管理后台复制一键登记链接并粘贴到下方：", AutoSize = true });
+        panel.Controls.Add(input);
+        panel.Controls.Add(Row(ok, cancel));
+        dialog.Controls.Add(panel);
+        dialog.AcceptButton = ok;
+        dialog.CancelButton = cancel;
+        if (dialog.ShowDialog(this) == DialogResult.OK && !string.IsNullOrWhiteSpace(input.Text))
+        {
+            await EnrollFromLink(input.Text);
+        }
+    }
+
+    private async Task EnrollFromLink(string rawLink)
+    {
+        var profile = EnrollmentLink.Parse(rawLink);
+        if (!Installation.Ready) await Initialize();
+        if (!Installation.Ready) return;
+        await client.Enroll(profile);
+        if (client.Registered)
+        {
+            await RefreshLocalDeviceState();
+            status.Text = "已完成本机被控登记。";
+        }
+        else if (client.HasController)
+        {
+            UpdateDevices(await client.Devices());
+            status.Text = "已完成控制端登记。";
+        }
+        await RefreshVersionInfo();
+        nextHostTick = default;
+    }
+
+    private async Task ManageControllerAccount()
+    {
+        if (client.HasController)
+        {
+            var choice = MessageBox.Show(this,
+                $"当前已登录控制端（{client.ControllerOrigin}）。\n\n是否退出当前控制端账号？",
+                "控制端账号", MessageBoxButtons.YesNo, MessageBoxIcon.Question);
+            if (choice == DialogResult.Yes)
+            {
+                client.SignOutController();
+                UpdateDevices([]);
+                status.Text = "已退出控制端账号。";
+            }
+            return;
+        }
+
+        using var dialog = new Form
+        {
+            Text = "登录控制端账号", ClientSize = new Size(520, 175),
+            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false, MinimizeBox = false
+        };
+        var serverBox = new TextBox
+        {
+            PlaceholderText = "https://desk.example.com", Width = 480,
+            Text = client.AnyOrigin ?? ""
+        };
+        var infoLabel = new Label
+        {
+            Text = "点击「打开浏览器登录」后，用你的企业账号或单点登录（SSO）批准绑定此电脑。",
+            AutoSize = true, MaximumSize = new Size(485, 0)
+        };
+        var startBtn = new Button { Text = "打开浏览器登录", DialogResult = DialogResult.OK, AutoSize = true };
+        StylePrimary(startBtn);
+        var cancelBtn = new Button { Text = "取消", DialogResult = DialogResult.Cancel, AutoSize = true };
+        var panel = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), FlowDirection = FlowDirection.TopDown };
+        panel.Controls.Add(new Label { Text = "管理服务地址：", AutoSize = true });
+        panel.Controls.Add(serverBox);
+        panel.Controls.Add(infoLabel);
+        panel.Controls.Add(Row(startBtn, cancelBtn));
+        dialog.Controls.Add(panel);
+        dialog.AcceptButton = startBtn;
+        dialog.CancelButton = cancelBtn;
+
+        if (dialog.ShowDialog(this) != DialogResult.OK || string.IsNullOrWhiteSpace(serverBox.Text)) return;
+
+        var draft = await client.BeginControllerSignIn(serverBox.Text);
+        Process.Start(new ProcessStartInfo(draft.ApprovalUrl.AbsoluteUri) { UseShellExecute = true });
+
+        using var waitCts = new CancellationTokenSource();
+        using var waitDialog = new Form
+        {
+            Text = "等待浏览器确认绑定", ClientSize = new Size(440, 165),
+            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false, MinimizeBox = false
+        };
+        var codeLabel = new Label { Text = $"审批码：{draft.Code}", Font = new Font("Consolas", 16, FontStyle.Bold), AutoSize = true };
+        var hintLabel = new Label { Text = "请在打开的网页中登录并点击「添加为我的个人控制端」…", AutoSize = true, MaximumSize = new Size(405, 0) };
+        var reopenBtn = new Button { Text = "重新打开网页", AutoSize = true };
+        reopenBtn.Click += (_, _) => Process.Start(new ProcessStartInfo(draft.ApprovalUrl.AbsoluteUri) { UseShellExecute = true });
+        var abortBtn = new Button { Text = "取消", DialogResult = DialogResult.Cancel, AutoSize = true };
+        waitDialog.FormClosed += (_, _) => waitCts.Cancel();
+        var waitPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), FlowDirection = FlowDirection.TopDown };
+        waitPanel.Controls.AddRange([codeLabel, hintLabel, Row(reopenBtn, abortBtn)]);
+        waitDialog.Controls.Add(waitPanel);
+
+        _ = Task.Run(async () =>
+        {
+            while (!waitCts.IsCancellationRequested)
+            {
+                try
+                {
+                    await Task.Delay(2000, waitCts.Token);
+                    if (await client.CompleteControllerSignInIfApproved(draft))
+                    {
+                        if (!waitDialog.IsDisposed)
+                            waitDialog.BeginInvoke(() => { waitDialog.DialogResult = DialogResult.OK; waitDialog.Close(); });
+                        return;
+                    }
+                }
+                catch (OperationCanceledException) { return; }
+                catch (DeskApiException ex) when (ex.StatusCode is 403 or 410)
+                {
+                    if (!waitDialog.IsDisposed)
+                        waitDialog.BeginInvoke(() => { waitDialog.Close(); });
+                    return;
+                }
+                catch { }
+            }
+        }, waitCts.Token);
+
+        if (waitDialog.ShowDialog(this) == DialogResult.OK)
+        {
+            UpdateDevices(await client.Devices());
+            await RefreshVersionInfo();
+            status.Text = "控制端账号已绑定，可访问授权给你的设备。";
+        }
+    }
+
+    private async Task DecideIncomingSession(bool approve)
+    {
+        if (pendingHostSession is not { } pending) return;
+        await client.DecideHostSession(pending.Lease, approve);
+        await RefreshLocalDeviceState();
+        status.Text = approve ? $"已允许 {pending.DisplayCaller} 的远程连接。" : $"已拒绝 {pending.DisplayCaller} 的连接请求。";
+    }
+
+    private async Task DisconnectIncomingSession()
+    {
+        string? lease = activeHostSession?.Lease ?? pendingHostSession?.Lease;
+        if (lease is null) return;
+        await client.DisconnectHostSession(lease);
+        await streaming.RestartHostIfRunning();
+        await RefreshLocalDeviceState();
+        status.Text = "已断开远端对本机的控制。";
+    }
+
+    private async Task RefreshLocalDeviceState()
+    {
+        if (!client.Registered) return;
+        var info = await client.LocalDeviceStatus();
+        if (closing) return;
+        ownCode.Text = info.Code;
+        pendingHostSession = info.PendingSession;
+        activeHostSession = info.ActiveSession;
+
+        if (pendingHostSession is { } pending)
+        {
+            string tag = pending.External ? "【跨组织临时协助】" : "";
+            consentLabel.Text = $"{tag}收到远程连接请求：{pending.DisplayCaller}";
+            consentBar.Visible = true;
+            if (lastAlertedLease != pending.Lease)
+            {
+                lastAlertedLease = pending.Lease;
+                ShowDeskWindow();
+                tray.ShowBalloonTip(5000, "Desk Remote 连接请求", $"{pending.DisplayCaller} 请求远程连接此电脑。", ToolTipIcon.Info);
+            }
+        }
+        else
+        {
+            consentBar.Visible = false;
+            lastAlertedLease = null;
+        }
+
+        if (activeHostSession is { } active)
+        {
+            activeHostLabel.Text = $"此电脑正在被远程控制：{active.DisplayCaller}";
+            activeHostBar.Visible = true;
+            trayDisconnectHostItem.Visible = true;
+            string tip = $"Desk Remote · 正在被 {active.DisplayCaller} 远控";
+            tray.Text = tip.Length > 63 ? tip[..63] : tip;
+        }
+        else
+        {
+            activeHostBar.Visible = false;
+            trayDisconnectHostItem.Visible = false;
+            tray.Text = "Desk Remote";
+        }
     }
 
     private async Task CopyDiagnostics()
@@ -344,7 +730,8 @@ internal sealed class DeskWindow : Form
         var profile = JsonSerializer.Deserialize<Enrollment>(await File.ReadAllBytesAsync(file), DeskClient.Json)
             ?? throw new InvalidDataException("无法读取登记配置。");
         await client.Enroll(profile);
-        ownCode.Text = await client.Code();
+        await RefreshLocalDeviceState();
+        await RefreshVersionInfo();
         status.Text = "已登记。";
         nextHostTick = default;
     }
@@ -355,8 +742,8 @@ internal sealed class DeskWindow : Form
         await Installation.PrepareComponents();
         if (!Installation.Ready || repairNeeded)
         {
-            const string message = "Desk Remote 需要 Windows 管理员授权来启动自己的后台组网服务，并配置仅组网地址可访问的串流端口。";
-            if (MessageBox.Show(this, message, Text, MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
+            const string message = "Desk Remote 需要 Windows 管理员授权来启动后台组网服务，并配置仅组网地址可访问的串流端口。";
+            if (MessageBox.Show(this, message, "Desk Remote", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
             {
                 status.Text = "等待完成 Desk Remote 设置。";
                 return;
@@ -370,14 +757,18 @@ internal sealed class DeskWindow : Form
             await client.Enroll(profile);
             enrollmentRetry = false;
         }
-        if (client.Registered) ownCode.Text = await client.Code();
-        status.Text = client.Registered ? "已登记。" : "请选择登记配置。";
+        if (client.Registered) await RefreshLocalDeviceState();
+        if (client.HasController) UpdateDevices(await client.Devices());
+        await RefreshVersionInfo();
+        status.Text = client.Registered
+            ? "本机已登记。"
+            : (client.HasController ? "已登录控制端。" : "点击登记链接或导入配置登记本机，或登录控制端账号。");
         nextHostTick = default;
     }
 
     private async Task ShowPassword()
     {
-        if (MessageBox.Show(this, "生成新密码会替换旧密码。继续？", Text, MessageBoxButtons.OKCancel) != DialogResult.OK) return;
+        if (MessageBox.Show(this, "长期连接密码仅对同一组织内的控制端有效。生成新密码会替换旧密码，继续？", "Desk Remote", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
         string value = await client.Password();
         using var dialog = new Form { Text = "本机连接密码", ClientSize = new Size(420, 95), StartPosition = FormStartPosition.CenterParent };
         var field = new TextBox { ReadOnly = true, Width = 220, Text = value };
@@ -406,18 +797,23 @@ internal sealed class DeskWindow : Form
 
     private async Task Poll()
     {
-        if (polling || busy || closing || !Installation.Ready || !client.Registered) return;
+        if (polling || busy || closing || !Installation.Ready || (!client.Registered && !client.HasController)) return;
         polling = true;
         try
         {
-            if (DateTimeOffset.UtcNow >= nextHostTick)
+            var now = DateTimeOffset.UtcNow;
+            if (client.Registered && now >= nextSessionWatchTick)
             {
-                nextHostTick = DateTimeOffset.UtcNow.AddSeconds(14);
-                if (ownCode.Text == "未登记") ownCode.Text = await client.Code();
-                UpdateDevices(await client.Devices());
-                await UpdateHostHealth();
+                nextSessionWatchTick = now.AddSeconds(2);
+                await RefreshLocalDeviceState();
             }
-            if (receive.Checked && localAddress is not null) await streaming.AcceptPairing();
+            if (now >= nextHostTick)
+            {
+                nextHostTick = now.AddSeconds(14);
+                if (client.HasController) UpdateDevices(await client.Devices());
+                if (client.Registered) await UpdateHostHealth();
+            }
+            if (client.Registered && receive.Checked && localAddress is not null) await streaming.AcceptPairing();
         }
         catch (Exception exception) { if (!busy && !closing) status.Text = exception.Message; }
         finally { polling = false; }
@@ -432,7 +828,7 @@ internal sealed class DeskWindow : Form
         {
             try
             {
-                address = await streaming.Join();
+                address = await streaming.Join(forController: false);
                 if (!closing && receive.Checked)
                 {
                     repairNeeded = false;
@@ -512,25 +908,60 @@ internal sealed class DeskWindow : Form
 
     private async Task Connect(string? deviceID)
     {
+        if (!client.HasController)
+            throw new InvalidOperationException("请先点「登录控制端账号」绑定你的企业账号。");
         string remoteCode = code.Text.Trim();
         string remotePassword = password.Text.Trim();
         if (deviceID is null && (remoteCode.Length != 9 || !remoteCode.All(char.IsAsciiDigit) || remotePassword.Length == 0))
             throw new InvalidOperationException("请输入 9 位设备码和连接密码。");
         password.Clear();
         status.Text = "建立组网通道";
-        await streaming.Join();
+        await streaming.Join(forController: true);
         status.Text = "验证设备访问权限";
         var session = await client.Acquire(deviceID, remoteCode, remotePassword);
+        stopStream = new CancellationTokenSource();
         try
         {
+            if (session.State == "pending")
+            {
+                waitingForRemoteConsent = true;
+                busy = false;
+                status.Text = "等待对方在电脑上确认连接…";
+                RefreshControls();
+                try
+                {
+                    while (!stopStream.IsCancellationRequested)
+                    {
+                        await Task.Delay(1500, stopStream.Token);
+                        session = await client.PollSession(session.Lease);
+                        if (session.State != "pending") break;
+                    }
+                    stopStream.Token.ThrowIfCancellationRequested();
+                }
+                finally
+                {
+                    waitingForRemoteConsent = false;
+                    busy = true;
+                    RefreshControls();
+                }
+            }
             player = await streaming.OpenStream(session, quality.SelectedIndex == 1, stage => status.Text = stage);
-            stopStream = new CancellationTokenSource();
             _ = MonitorStream(player, session.Lease, stopStream);
             status.Text = "远控会话已启动";
         }
+        catch (OperationCanceledException)
+        {
+            stopStream?.Dispose();
+            stopStream = null;
+            try { await client.Release(session.Lease); } catch { }
+            status.Text = "已取消远程连接请求。";
+            if (closeAfterRelease) Close();
+        }
         catch
         {
-            try { await client.Release(session.Lease); } catch (Exception) { }
+            stopStream?.Dispose();
+            stopStream = null;
+            try { await client.Release(session.Lease); } catch { }
             throw;
         }
     }
@@ -549,7 +980,7 @@ internal sealed class DeskWindow : Form
             if (!closing && process.ExitCode != 0) status.Text = "串流播放器退出。请检查远端串流状态。";
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
-        catch (Exception exception) { if (!closing) status.Text = $"会话已断开。{exception.Message}"; }
+        catch (Exception exception) { if (!closing) status.Text = $"会话已断开：{exception.Message}"; }
         finally
         {
             if (!process.HasExited) process.Kill();
@@ -557,7 +988,7 @@ internal sealed class DeskWindow : Form
             player = null;
             stop.Dispose();
             stopStream = null;
-            try { await client.Release(lease); } catch (Exception) { }
+            try { await client.Release(lease); } catch { }
             if (closeAfterRelease) Close();
             else if (!closing) RefreshControls();
         }

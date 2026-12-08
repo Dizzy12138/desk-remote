@@ -5,21 +5,119 @@ using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32;
 
 namespace DeskWindows;
+
+internal record ManagedPolicy(string? Server, string? Ticket, string Mode, string? UpdateUrl, bool DisableAutoUpdate)
+{
+    internal Enrollment? ToEnrollment()
+    {
+        if (string.IsNullOrWhiteSpace(Server) || string.IsNullOrWhiteSpace(Ticket) || !EnrollmentLink.ValidTicket(Ticket))
+            return null;
+        return new Enrollment(Server, Ticket, Deployment: Mode == "deploy", HostOnly: true, Mode: Mode);
+    }
+}
 
 internal static class Installation
 {
     internal static readonly string Revision = typeof(Installation).Assembly.GetName().Version!.ToString(3);
-    internal static readonly string Components = Path.Combine(DeskClient.Data, "components-" + Revision);
+    private static readonly string ExtractedComponents = Path.Combine(DeskClient.Data, "components-" + Revision);
+    private static readonly string InstalledBase = AppContext.BaseDirectory;
     private const string CertificateName = "certificate.pem";
     private const string SetupMarker = "setup-complete";
     private static readonly Assembly Bundle = typeof(Installation).Assembly;
 
-    internal static readonly string NetworkDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Desk Remote", "Network");
+    internal static bool IsMsiInstalled =>
+        File.Exists(Path.Combine(InstalledBase, "Sunshine", "sunshine.exe")) &&
+        File.Exists(Path.Combine(InstalledBase, "Moonlight", "Moonlight.exe"));
+
+    internal static string Components => IsMsiInstalled ? InstalledBase : ExtractedComponents;
+
+    internal static readonly string NetworkDirectory = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Desk Remote", "Network");
     internal static readonly string NetworkCLI = Path.Combine(NetworkDirectory, "tailscale.exe");
     private static readonly string[] NetworkFiles = ["tailscale.exe", "tailscaled.exe", "wintun.dll", "LICENSE", "WINTUN-LICENSE.txt"];
-    internal static bool Ready => File.Exists(NetworkCLI) && File.Exists(Path.Combine(Components, SetupMarker));
+    internal static bool Ready => File.Exists(NetworkCLI) && (IsMsiInstalled || File.Exists(Path.Combine(ExtractedComponents, SetupMarker)));
+
+    internal static ManagedPolicy ReadManagedPolicy()
+    {
+        string? server = null, ticket = null, mode = null, updateUrl = null;
+        bool disableUpdate = false;
+
+        foreach ((RegistryKey hive, string subKey) in new (RegistryKey, string)[]
+        {
+            (Registry.CurrentUser, @"SOFTWARE\DeskRemote"),
+            (Registry.LocalMachine, @"SOFTWARE\DeskRemote"),
+            (Registry.LocalMachine, @"SOFTWARE\Policies\DeskRemote"),
+        })
+        {
+            try
+            {
+                using var key = hive.OpenSubKey(subKey);
+                if (key is null) continue;
+                if (key.GetValue("Server") is string s && !string.IsNullOrWhiteSpace(s)) server = s.Trim();
+                if (key.GetValue("Ticket") is string t && !string.IsNullOrWhiteSpace(t)) ticket = t.Trim();
+                if (key.GetValue("Mode") is string m && !string.IsNullOrWhiteSpace(m)) mode = m.Trim().ToLowerInvariant();
+                if (key.GetValue("UpdateUrl") is string u && !string.IsNullOrWhiteSpace(u)) updateUrl = u.Trim();
+                if (key.GetValue("DisableAutoUpdate") is int d) disableUpdate = d != 0;
+                else if (key.GetValue("DisableAutoUpdate") is string ds && bool.TryParse(ds, out bool db)) disableUpdate = db;
+            }
+            catch
+            {
+                // Ignore inaccessible registry hives.
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(ticket))
+        {
+            string programDataProfile = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "DeskRemote", "enrollment.json");
+            if (File.Exists(programDataProfile))
+            {
+                try
+                {
+                    var profile = JsonSerializer.Deserialize<Enrollment>(File.ReadAllBytes(programDataProfile), DeskClient.Json);
+                    if (profile is not null && !string.IsNullOrWhiteSpace(profile.Invitation))
+                    {
+                        server ??= profile.Server;
+                        ticket = profile.Invitation;
+                        mode ??= profile.Deployment ? "deploy" : "invite";
+                    }
+                }
+                catch
+                {
+                    // Ignore malformed file.
+                }
+            }
+        }
+
+        string resolvedMode = mode is "invite" or "deploy" or "controller" ? mode : "deploy";
+        return new ManagedPolicy(server, ticket, resolvedMode, updateUrl, disableUpdate);
+    }
+
+    internal static void EnsureProtocolRegistered()
+    {
+        try
+        {
+            using var systemKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Classes\deskremote");
+            if (systemKey is not null) return; // Already registered machine-wide by MSI.
+
+            string? exe = Environment.ProcessPath;
+            if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe)) return;
+            using var key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\deskremote");
+            key.SetValue("", "URL:Desk Remote Enrollment");
+            key.SetValue("URL Protocol", "");
+            using var icon = key.CreateSubKey("DefaultIcon");
+            icon.SetValue("", $"\"{exe}\",0");
+            using var command = key.CreateSubKey(@"shell\open\command");
+            command.SetValue("", $"\"{exe}\" \"%1\"");
+        }
+        catch
+        {
+            // Non-fatal if user profile restricts HKCU\Software\Classes.
+        }
+    }
 
     internal static async Task<string[]> ReadStartupLog()
     {
@@ -38,20 +136,19 @@ internal static class Installation
 
     internal static Task PrepareComponents() => Task.Run(async () =>
     {
-        string ready = Path.Combine(Components, "files-ready");
+        if (IsMsiInstalled) return;
+        string ready = Path.Combine(ExtractedComponents, "files-ready");
         if (File.Exists(ready)) return;
-        Directory.CreateDirectory(Components);
+        Directory.CreateDirectory(ExtractedComponents);
 
-        // Keep the directory in place. On Windows a scanner can hold extracted files
-        // open, which prevents moving their parent directory even after extraction ends.
-        await Prepare("Sunshine", () => Extract("Sunshine.zip", Components));
-        await Prepare("Moonlight", () => Extract("Moonlight.zip", Path.Combine(Components, "Moonlight")));
-        var network = Directory.CreateDirectory(Path.Combine(Components, "network")).FullName;
+        await Prepare("Sunshine", () => Extract("Sunshine.zip", ExtractedComponents));
+        await Prepare("Moonlight", () => Extract("Moonlight.zip", Path.Combine(ExtractedComponents, "Moonlight")));
+        var network = Directory.CreateDirectory(Path.Combine(ExtractedComponents, "network")).FullName;
         foreach (string file in NetworkFiles)
             await Prepare("后台组网组件", () => Copy(file, Path.Combine(network, file)));
-        await Prepare("许可信息", () => Copy("THIRD-PARTY.txt", Path.Combine(Components, "THIRD-PARTY.txt")));
-        if (!File.Exists(Path.Combine(Components, "Sunshine", "sunshine.exe")) ||
-            !File.Exists(Path.Combine(Components, "Moonlight", "Moonlight.exe")))
+        await Prepare("许可信息", () => Copy("THIRD-PARTY.txt", Path.Combine(ExtractedComponents, "THIRD-PARTY.txt")));
+        if (!File.Exists(Path.Combine(ExtractedComponents, "Sunshine", "sunshine.exe")) ||
+            !File.Exists(Path.Combine(ExtractedComponents, "Moonlight", "Moonlight.exe")))
             throw new InvalidDataException("安装程序中的串流组件不完整。");
         await Prepare("安装记录", () => File.WriteAllTextAsync(ready, Revision));
     });
@@ -84,10 +181,11 @@ internal static class Installation
 
     internal static async Task<Enrollment?> Profile()
     {
+        if (ReadManagedPolicy().ToEnrollment() is { } managed) return managed;
         using var stream = Bundle.GetManifestResourceStream("Desk.Install.enrollment.json");
         if (stream is null) return null;
         var profile = await JsonSerializer.DeserializeAsync<Enrollment>(stream, DeskClient.Json);
-        return profile is { Deployment: true } && !string.IsNullOrWhiteSpace(profile.Invitation) ? profile : null;
+        return profile is not null && !string.IsNullOrWhiteSpace(profile.Invitation) ? profile : null;
     }
 
     internal static X509Certificate2? PilotCertificate()
@@ -100,6 +198,8 @@ internal static class Installation
 
     internal static Uri? PilotOrigin()
     {
+        if (ReadManagedPolicy().Server is { } managedServer && Uri.TryCreate(managedServer, UriKind.Absolute, out _))
+            return DeskClient.SecureServer(managedServer);
         using var stream = Bundle.GetManifestResourceStream("Desk.Install.enrollment.json");
         if (stream is null) return null;
         var profile = JsonSerializer.Deserialize<Enrollment>(stream, DeskClient.Json);
@@ -111,30 +211,39 @@ internal static class Installation
         static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
         string sunshine = Quote(Path.Combine(Components, "Sunshine", "sunshine.exe"));
         string target = Quote(NetworkDirectory);
-        string source = Quote(Path.Combine(Components, "network"));
+        string source = Quote(IsMsiInstalled ? NetworkDirectory : Path.Combine(ExtractedComponents, "network"));
         string setupLog = Quote(Path.Combine(DeskClient.Data, "network-setup.log"));
-        using var checks = Required("network-hashes.json");
-        var hashes = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(checks)
-            ?? throw new InvalidDataException("缺少后台组网组件校验值。");
-        var fileEntries = string.Join(";", NetworkFiles.Select(file => $"{Quote(file)}={Quote(hashes[file])}"));
+
+        string copyBlock = "";
+        if (!IsMsiInstalled)
+        {
+            using var checks = Required("network-hashes.json");
+            var hashes = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(checks)
+                ?? throw new InvalidDataException("缺少后台组网组件校验值。");
+            var fileEntries = string.Join(";", NetworkFiles.Select(file => $"{Quote(file)}={Quote(hashes[file])}"));
+            copyBlock = $$"""
+                $hashes = @{ {{fileEntries}} }
+                New-Item -Path $target -ItemType Directory -Force | Out-Null
+                foreach ($file in $hashes.Keys) {
+                    $original = Join-Path $source $file
+                    $installed = Join-Path $target $file
+                    Copy-Item -LiteralPath $original -Destination $installed -Force
+                    if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $hashes[$file]) {
+                        Remove-Item -LiteralPath $installed -Force
+                        throw "后台组网文件校验失败：$file"
+                    }
+                }
+                """;
+        }
+
         string script = $$"""
             $ErrorActionPreference = 'Stop'
             trap { $_.Exception.Message | Set-Content -LiteralPath {{setupLog}}; exit 1 }
             $source = {{source}}
             $target = {{target}}
-            $hashes = @{ {{fileEntries}} }
             $service = Get-Service -Name 'DeskRemoteNetwork' -ErrorAction SilentlyContinue
             if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name 'DeskRemoteNetwork' -Force }
-            New-Item -Path $target -ItemType Directory -Force | Out-Null
-            foreach ($file in $hashes.Keys) {
-                $original = Join-Path $source $file
-                $installed = Join-Path $target $file
-                Copy-Item -LiteralPath $original -Destination $installed -Force
-                if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $hashes[$file]) {
-                    Remove-Item -LiteralPath $installed -Force
-                    throw "后台组网文件校验失败：$file"
-                }
-            }
+            {{copyBlock}}
             if (-not $service) {
                 $daemon = Join-Path $target 'tailscaled.exe'
                 & $daemon install-system-daemon
@@ -171,7 +280,8 @@ internal static class Installation
                 string detail = File.Exists(log) ? (await File.ReadAllTextAsync(log)).Trim() : $"退出码 {process.ExitCode}";
                 throw new InvalidOperationException($"Desk Remote 后台服务配置失败。{detail}");
             }
-            await File.WriteAllTextAsync(Path.Combine(Components, SetupMarker), Revision);
+            if (!IsMsiInstalled)
+                await File.WriteAllTextAsync(Path.Combine(ExtractedComponents, SetupMarker), Revision);
         }
         catch (Win32Exception error) when (error.NativeErrorCode == 1223)
         {

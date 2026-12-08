@@ -1,13 +1,13 @@
-import { hostContext, controllerContext } from '../auth.mjs';
+import { bearer, controllerContext, hostContext } from '../auth.mjs';
 import { audit } from '../audit.mjs';
 import { one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { deviceStatus, deviceStatusDetail, hostHealthReasons, networkTag } from '../services/devices.mjs';
-import { endSessions } from '../services/sessions.mjs';
-import { durations, generatedPassword, hash, privateIPv4 } from '../util.mjs';
-import { bearer } from '../auth.mjs';
+import { decideHostSession, disconnectHostSession, endSessions } from '../services/sessions.mjs';
+import { durations, generatedPassword, hash, privateIPv4, uuidPattern, validSemver } from '../util.mjs';
 
 const admissionLock = 'desk-admission:';
+const sessionParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
 
 /** Routes called by the controlled machine (host agent), plus the shared network endpoints. */
 export default async function hostRoutes(app) {
@@ -55,17 +55,82 @@ export default async function hostRoutes(app) {
       });
   }
 
-  app.get('/v1/local-device', { schema: { tags: ['host'], summary: 'Own device code and health' } }, async request => {
-    const { id } = await hostContext(app, request);
+  app.post('/v1/network/controller/bind-host', {
+    config: { invalidMessage: '需要提供本机被控设备凭据' },
+    schema: {
+      tags: ['network'],
+      summary: 'Share an enrolled host tailscaled node with a personal controller on the same machine',
+      body: {
+        type: 'object', required: ['deviceCredential'], additionalProperties: false,
+        properties: { deviceCredential: { type: 'string', pattern: '^[A-Za-z0-9_-]{32,128}$' } },
+      },
+    },
+  }, async request => {
+    const controller = await controllerContext(app, request);
     const device = await one(db, `
-      SELECT access_code AS code, last_seen AS "lastSeen", address, ready, health_reason AS "healthReason"
-      FROM devices WHERE id = $1
-    `, [id]);
-    const status = deviceStatus(device, now());
+      SELECT d.id FROM devices d JOIN organizations o ON o.id = d.org_id
+      WHERE d.credential = $1 AND NOT d.disabled AND NOT o.disabled
+    `, [hash(request.body.deviceCredential)]);
+    if (!device) throw issue(403, 'DEVICE_UNAUTHORIZED', '本机设备凭据无效或已暂停');
+    await db.query('UPDATE controllers SET host_device_id = $1 WHERE id = $2', [device.id, controller.id]);
+    await app.desk.publishPolicy();
     return {
-      code: device.code, statusDetail: deviceStatusDetail(device, status),
-      healthReason: status === 'unavailable' ? device.healthReason : null,
+      hostDeviceID: device.id,
+      server: app.desk.network?.server ?? null,
+      tag: await networkTag(db, 'controller', controller.id),
     };
+  });
+
+  app.get('/v1/local-device', { schema: { tags: ['host'], summary: 'Own device code, health and incoming session status' } },
+    async request => {
+      const host = await hostContext(app, request);
+      const timestamp = now();
+      const device = await one(db, `
+        SELECT access_code AS code, last_seen AS "lastSeen", address, ready, health_reason AS "healthReason"
+        FROM devices WHERE id = $1
+      `, [host.id]);
+      const lease = await one(db, `
+        SELECT id, state, method, controller_name AS "controllerName", controller_org_id AS "controllerOrgId",
+               controller_org_name AS "controllerOrgName", expires, started_at AS "startedAt"
+        FROM leases WHERE device_id = $1 AND expires > $2
+      `, [host.id, timestamp]);
+      const status = deviceStatus(device, timestamp);
+      const summary = lease && {
+        lease: lease.id,
+        controllerName: lease.controllerName,
+        controllerOrgName: lease.controllerOrgName,
+        external: Boolean(lease.controllerOrgId && lease.controllerOrgId !== host.orgId),
+        method: lease.method,
+      };
+      return {
+        code: device.code,
+        statusDetail: deviceStatusDetail(device, status),
+        healthReason: status === 'unavailable' ? device.healthReason : null,
+        pendingSession: lease?.state === 'pending' ? { ...summary, expires: lease.expires } : null,
+        activeSession: lease?.state === 'active' ? { ...summary, startedAt: lease.startedAt } : null,
+      };
+    });
+
+  app.post('/v1/host/sessions/:id/decision', {
+    config: { invalidMessage: '请指定是否允许此次连接' },
+    schema: {
+      tags: ['host'], summary: 'Approve or reject a pending incoming remote-control session', params: sessionParams,
+      body: { type: 'object', required: ['approve'], additionalProperties: false, properties: { approve: { type: 'boolean' } } },
+    },
+  }, async request => {
+    const host = await hostContext(app, request);
+    return decideHostSession(app, {
+      deviceId: host.id, orgId: host.orgId, leaseId: request.params.id, approve: request.body.approve, ip: request.ip,
+    });
+  });
+
+  app.delete('/v1/host/sessions/:id', {
+    schema: { tags: ['host'], summary: 'Immediately disconnect an active or pending session on this host', params: sessionParams },
+  }, async request => {
+    const host = await hostContext(app, request);
+    return disconnectHostSession(app, {
+      deviceId: host.id, orgId: host.orgId, leaseId: request.params.id, ip: request.ip,
+    });
   });
 
   app.post('/v1/assistance-password', { schema: { tags: ['host'], summary: 'Create a one-time assistance password' } },
@@ -94,7 +159,7 @@ export default async function hostRoutes(app) {
     const { id } = await hostContext(app, request);
     const job = await one(db, `
       SELECT p.lease, p.pin, p.source, p.expires FROM pairing_jobs p JOIN leases l ON l.id = p.lease
-      WHERE p.device_id = $1 AND p.expires > $2 AND l.expires > $2
+      WHERE p.device_id = $1 AND p.expires > $2 AND l.state = 'active' AND l.expires > $2
     `, [id, now()]);
     return { job: job ?? null };
   });
@@ -102,28 +167,36 @@ export default async function hostRoutes(app) {
   app.post('/v1/heartbeat', {
     config: { invalidMessage: '需要有效的串流探测结果和私网地址' },
     schema: {
-      tags: ['host'], summary: 'Report readiness and tailnet address',
+      tags: ['host'], summary: 'Report readiness, client version and tailnet address',
       body: {
         type: 'object', required: ['ready'],
         properties: {
           ready: { type: 'boolean' },
           address: { type: ['string', 'null'] },
           healthReason: { type: ['string', 'null'], enum: [...hostHealthReasons.keys(), null] },
+          platform: { type: ['string', 'null'], enum: ['macos', 'windows', null] },
+          clientVersion: { type: ['string', 'null'], maxLength: 40 },
         },
       },
     },
   }, async request => {
     const credential = bearer(request);
     if (!credential) throw issue(401, 'DEVICE_UNAUTHORIZED', '设备密钥无效');
-    const { ready, address, healthReason } = request.body;
-    if ((address != null && !privateIPv4(address)) || (healthReason != null && ready)) {
+    const { ready, address, healthReason, platform } = request.body;
+    const rawVersion = request.body.clientVersion ?? request.headers['x-desk-client-version'] ?? null;
+    const clientVersion = typeof rawVersion === 'string' && validSemver(rawVersion.trim()) ? rawVersion.trim() : null;
+    if ((request.body.clientVersion != null && !validSemver(request.body.clientVersion)) ||
+        (address != null && !privateIPv4(address)) || (healthReason != null && ready)) {
       throw issue(400, 'INVALID_REQUEST', '需要有效的串流探测结果和私网地址');
     }
+    const headerPlatform = request.headers['x-desk-client-platform'];
+    const resolvedPlatform = platform ?? (['macos', 'windows'].includes(headerPlatform) ? headerPlatform : null);
     const credentialHash = hash(credential);
     const result = await db.query(`
-      UPDATE devices d SET last_seen = $1, ready = $2, address = COALESCE($3, d.address), health_reason = $4
-      FROM organizations o WHERE o.id = d.org_id AND d.credential = $5 AND NOT d.disabled AND NOT o.disabled
-    `, [now(), ready, address === undefined ? null : address ?? '', healthReason ?? null, credentialHash]);
+      UPDATE devices d SET last_seen = $1, ready = $2, address = COALESCE($3, d.address), health_reason = $4,
+        platform = COALESCE($5, d.platform), client_version = COALESCE($6, d.client_version)
+      FROM organizations o WHERE o.id = d.org_id AND d.credential = $7 AND NOT d.disabled AND NOT o.disabled
+    `, [now(), ready, address === undefined ? null : address ?? '', healthReason ?? null, resolvedPlatform, clientVersion, credentialHash]);
     if (!result.rowCount) {
       if (await one(db, 'SELECT 1 FROM devices WHERE credential = $1', [credentialHash])) {
         throw issue(403, 'DEVICE_DISABLED', '设备已暂停');

@@ -16,12 +16,33 @@ export const durations = Object.freeze({
   deployment: 24 * 60 * 60_000,
   admission: 280_000,
   attemptWindow: 60_000,
+  consent: 60_000,
   sessionIdle: 30 * 60_000,
   sessionAbsolute: 12 * 60 * 60_000,
   userSetup: 72 * 60 * 60_000,
   oidcState: 10 * 60_000,
   loginLock: 15 * 60_000,
 });
+
+export const semverPattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+export const validSemver = value => typeof value === 'string' && value.length <= 40 && semverPattern.test(value);
+
+/** Compares two semantic versions (major.minor.patch). Returns -1, 0 or 1, or null if either is invalid. */
+export function compareSemver(left, right) {
+  const a = semverPattern.exec(left);
+  const b = semverPattern.exec(right);
+  if (!a || !b) return null;
+  for (let index = 1; index <= 3; index++) {
+    const diff = Number(a[index]) - Number(b[index]);
+    if (diff !== 0) return diff > 0 ? 1 : -1;
+  }
+  return 0;
+}
+
+export function enrollmentLink({ server, ticket, mode }) {
+  const params = new URLSearchParams({ server, ticket, mode });
+  return `deskremote://enroll?${params.toString()}`;
+}
 
 export function validToken(value) {
   return typeof value === 'string' && tokenPattern.test(value);

@@ -197,7 +197,7 @@ test('one deployment registers two bidirectional Macs with one network identity 
 
   const deploy = '/v1/admin/deployments';
   assert.equal((await request('POST', deploy, credential, { limit: 2 })).status, 401);
-  const { data: { invitation } } = await request('POST', deploy, admin, { limit: 2 });
+  const { data: { invitation } } = await request('POST', deploy, admin, { limit: 2, hostOnly: false });
   const first = {
     invitation, credential, controllerKey: 'd'.repeat(32),
     id: 'a'.repeat(8) + '-aaaa-4aaa-aaaa-aaaaaaaaaaaa', name: 'Mac 1',

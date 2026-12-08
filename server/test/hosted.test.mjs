@@ -107,6 +107,17 @@ test('cross-organization assistance needs a one-time password and is audited on 
   const session = await request('POST', '/v1/direct-session', outsider.key, { code: offer.code, password: offer.password });
   assert.equal(session.status, 200);
   assert.equal(session.data.deviceID, device.id);
+  assert.equal(session.data.state, 'pending');
+  assert.equal(session.data.address, undefined);
+  const hostView = (await request('GET', '/v1/local-device', device.credential)).data;
+  assert.equal(hostView.pendingSession.lease, session.data.lease);
+  assert.equal(hostView.pendingSession.controllerOrgName, 'HELPDESK');
+  assert.equal(hostView.pendingSession.external, true);
+  assert.equal((await request('POST', `/v1/host/sessions/${session.data.lease}/decision`, device.credential, { approve: true })).status, 200);
+  const activated = await request('GET', `/v1/sessions/${session.data.lease}`, outsider.key);
+  assert.equal(activated.status, 200);
+  assert.equal(activated.data.state, 'active');
+  assert.equal(activated.data.address, '100.64.0.20');
   await request('DELETE', `/v1/sessions/${session.data.lease}`, outsider.key);
 
   for (const token of [acme.token, helper.token]) {

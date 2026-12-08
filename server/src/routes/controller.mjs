@@ -4,8 +4,9 @@ import { audit } from '../audit.mjs';
 import { all, one } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { deviceStatus, deviceStatusDetail, deviceStatusReason } from '../services/devices.mjs';
-import { endSessions, startSession } from '../services/sessions.mjs';
+import { endSessions, inspectControllerSession, startSession } from '../services/sessions.mjs';
 import { durations, hash, uuidPattern } from '../util.mjs';
+import { enforceMinClientVersion } from './client.mjs';
 
 /** Failed direct-connection attempts allowed per window. */
 const controllerFailures = 5;
@@ -63,9 +64,11 @@ export default async function controllerRoutes(app) {
   app.post('/v1/devices/:id/session', {
     schema: { tags: ['controller'], summary: 'Start a session with an assigned device', params: idParams },
   }, async request => {
+    enforceMinClientVersion(app, request);
     const controller = await controllerContext(app, request);
     const device = await one(db, `
-      SELECT ${deviceColumns} FROM effective_assignments a JOIN devices d ON d.id = a.device_id
+      SELECT ${deviceColumns}, o.require_host_consent AS "requireHostConsent"
+      FROM effective_assignments a JOIN devices d ON d.id = a.device_id JOIN organizations o ON o.id = d.org_id
       WHERE d.id = $1 AND a.controller_id = $2 AND d.org_id = $3 AND NOT d.disabled AND d.id <> a.controller_id
     `, [request.params.id, controller.id, controller.orgId]);
     if (!device) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
@@ -82,6 +85,7 @@ export default async function controllerRoutes(app) {
       },
     },
   }, async request => {
+    enforceMinClientVersion(app, request);
     const controller = await controllerContext(app, request);
     if (!app.desk.network) throw issue(409, 'NETWORK_NOT_CONFIGURED', '设备码连接需要管理服务启用自动组网');
     const { code, password } = request.body;
@@ -89,7 +93,8 @@ export default async function controllerRoutes(app) {
     if (await blocked(db, timestamp, controller.id, code)) throw issue(429, 'RATE_LIMITED', '连接尝试过多，请稍后重试');
     const device = await one(db, `
       SELECT ${deviceColumns}, d.connection_password AS password, d.assistance_password AS "assistancePassword",
-             d.assistance_expires AS "assistanceExpires", o.allow_external_assistance AS "allowExternal"
+             d.assistance_expires AS "assistanceExpires", o.allow_external_assistance AS "allowExternal",
+             o.require_host_consent AS "requireHostConsent"
       FROM devices d JOIN organizations o ON o.id = d.org_id
       WHERE d.access_code = $1 AND NOT d.disabled AND NOT o.disabled AND d.id <> $2
     `, [code, controller.id]);
@@ -117,19 +122,27 @@ export default async function controllerRoutes(app) {
       for (const orgId of [device.org_id, controller.orgId]) {
         await audit(db, now(), { orgId, actorType: 'controller', actorId: controller.id, action: 'session.external-assistance',
           targetType: 'device', targetId: device.id, ip: request.ip,
-          detail: { lease: result.lease, deviceOrgId: device.org_id, controllerOrgId: controller.orgId,
-            controllerName: controller.name, deviceName: device.name } });
+          detail: { lease: result.lease, state: result.state, deviceOrgId: device.org_id, controllerOrgId: controller.orgId,
+            controllerName: controller.displayName ?? controller.name, controllerOrgName: controller.orgName, deviceName: device.name } });
       }
     }
     return result;
+  });
+
+  app.get('/v1/sessions/:id', {
+    schema: { tags: ['controller'], summary: 'Poll session state while waiting for host confirmation', params: idParams },
+  }, async request => {
+    const controller = await controllerContext(app, request);
+    return inspectControllerSession(app, { controllerId: controller.id, leaseId: request.params.id });
   });
 
   app.post('/v1/sessions/:id/pairing-complete', {
     schema: { tags: ['controller'], summary: 'Confirm that streaming pairing finished', params: idParams },
   }, async request => {
     const controller = await controllerContext(app, request);
-    const active = await one(db, 'SELECT device_id FROM leases WHERE id = $1 AND controller_id = $2 AND expires > $3',
-      [request.params.id, controller.id, now()]);
+    const active = await one(db, `
+      SELECT device_id FROM leases WHERE id = $1 AND controller_id = $2 AND state = 'active' AND expires > $3
+    `, [request.params.id, controller.id, now()]);
     if (!active) throw issue(409, 'SESSION_EXPIRED', '会话已过期');
     await db.query('DELETE FROM pairing_jobs WHERE device_id = $1 AND lease = $2', [active.device_id, request.params.id]);
     return { ok: true };
@@ -140,8 +153,9 @@ export default async function controllerRoutes(app) {
   }, async request => {
     const controller = await controllerContext(app, request);
     const timestamp = now();
-    const result = await db.query('UPDATE leases SET expires = $1 WHERE id = $2 AND controller_id = $3 AND expires > $4',
-      [timestamp + durations.lease, request.params.id, controller.id, timestamp]);
+    const result = await db.query(`
+      UPDATE leases SET expires = $1 WHERE id = $2 AND controller_id = $3 AND state = 'active' AND expires > $4
+    `, [timestamp + durations.lease, request.params.id, controller.id, timestamp]);
     if (!result.rowCount) throw issue(409, 'SESSION_EXPIRED', '会话已过期');
     return { ok: true };
   });
@@ -150,10 +164,13 @@ export default async function controllerRoutes(app) {
     schema: { tags: ['controller'], summary: 'End a session', params: idParams },
   }, async request => {
     const controller = await controllerContext(app, request);
-    const removed = await one(db, 'DELETE FROM leases WHERE id = $1 AND controller_id = $2 RETURNING temporary',
+    const removed = await one(db, 'DELETE FROM leases WHERE id = $1 AND controller_id = $2 RETURNING state',
       [request.params.id, controller.id]);
-    if (removed) await endSessions(db, now(), 'released');
-    if (removed?.temporary) await app.desk.publishPolicy();
+    if (removed) {
+      await db.query('DELETE FROM pairing_jobs WHERE lease = $1', [request.params.id]);
+      await endSessions(db, now(), 'released');
+    }
+    if (removed?.state === 'active') await app.desk.publishPolicy();
     return { ok: true };
   });
 }

@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleIdentifier</key>
-    <string>local.deskremote.controller</string>
+    <string>com.deskremote.app</string>
     <key>CFBundleExecutable</key>
     <string>DeskController</string>
     <key>CFBundleName</key>
@@ -13,10 +13,25 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.6.0</string>
+    <string>0.7.0</string>
+    <key>CFBundleVersion</key>
+    <string>700</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Desk Remote 使用本地或组网地址连接已获授权的设备。</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleURLName</key>
+            <string>com.deskremote.enroll</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>deskremote</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>

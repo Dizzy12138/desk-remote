@@ -72,7 +72,21 @@ fi
 if [[ "$enroll_on_launch" == 1 ]]; then
     /usr/bin/plutil -insert DeskEnrollOnLaunch -bool YES "$info"
 fi
+if [[ -n "${DESK_SPARKLE_FEED_URL:-}" ]]; then
+    /usr/bin/plutil -insert SUFeedURL -string "$DESK_SPARKLE_FEED_URL" "$info"
+fi
+if [[ -n "${DESK_SPARKLE_PUBLIC_KEY:-}" ]]; then
+    /usr/bin/plutil -insert SUPublicEDKey -string "$DESK_SPARKLE_PUBLIC_KEY" "$info"
+fi
 /usr/bin/plutil -lint "$info"
-/usr/bin/codesign --force --sign - "$bundle"
+sign_identity="${DESK_CODESIGN_IDENTITY:--}"
+if [[ "$sign_identity" == "-" ]]; then
+    /usr/bin/codesign --force --sign - "$bundle/Contents/Resources/desk-agent"
+    /usr/bin/codesign --force --sign - "$bundle"
+else
+    /usr/bin/codesign --force --options runtime --timestamp --sign "$sign_identity" "$bundle/Contents/Resources/desk-agent"
+    /usr/bin/codesign --force --options runtime --timestamp --sign "$sign_identity" "$bundle"
+    /usr/bin/codesign --verify --deep --strict "$bundle"
+fi
 install -m 755 "$bin_path/desk-agent" "$PWD/local/desk-agent"
 printf '%s\n' "$bundle" "$PWD/local/desk-agent"

@@ -40,6 +40,57 @@
         }
       }
     },
+    "/v1/client/version": {
+      "get": {
+        "summary": "Check client update availability and minimum supported version",
+        "tags": [
+          "client"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "macos",
+                "windows"
+              ]
+            },
+            "in": "query",
+            "name": "platform",
+            "required": false
+          },
+          {
+            "schema": {
+              "type": "string",
+              "maxLength": 40
+            },
+            "in": "query",
+            "name": "version",
+            "required": false
+          }
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/v1/client/appcast.xml": {
+      "get": {
+        "summary": "Sparkle 2.x appcast feed for macOS auto-updates",
+        "tags": [
+          "client"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
     "/v1/auth/organizations/{slug}": {
       "get": {
         "summary": "Public sign-in options for an organization",
@@ -1156,11 +1207,111 @@
         }
       }
     },
+    "/v1/network/controller/bind-host": {
+      "post": {
+        "summary": "Share an enrolled host tailscaled node with a personal controller on the same machine",
+        "tags": [
+          "network"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "deviceCredential"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "deviceCredential": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9_-]{32,128}$"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
     "/v1/local-device": {
       "get": {
-        "summary": "Own device code and health",
+        "summary": "Own device code, health and incoming session status",
         "tags": [
           "host"
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/v1/host/sessions/{id}/decision": {
+      "post": {
+        "summary": "Approve or reject a pending incoming remote-control session",
+        "tags": [
+          "host"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "approve"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "approve": {
+                    "type": "boolean"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/v1/host/sessions/{id}": {
+      "delete": {
+        "summary": "Immediately disconnect an active or pending session on this host",
+        "tags": [
+          "host"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
         ],
         "responses": {
           "200": {
@@ -1210,7 +1361,7 @@
     },
     "/v1/heartbeat": {
       "post": {
-        "summary": "Report readiness and tailnet address",
+        "summary": "Report readiness, client version and tailnet address",
         "tags": [
           "host"
         ],
@@ -1236,12 +1387,27 @@
                     "enum": [
                       "network",
                       "capture-permission",
+                      "accessibility-permission",
                       "capture",
                       "starting",
                       "stream",
                       "receive-disabled",
                       null
                     ],
+                    "nullable": true
+                  },
+                  "platform": {
+                    "type": "string",
+                    "enum": [
+                      "macos",
+                      "windows",
+                      null
+                    ],
+                    "nullable": true
+                  },
+                  "clientVersion": {
+                    "type": "string",
+                    "maxLength": 40,
                     "nullable": true
                   }
                 }
@@ -1403,7 +1569,7 @@
     },
     "/v1/deploy": {
       "post": {
-        "summary": "Register a machine (host + controller) with a deployment ticket",
+        "summary": "Register a machine with a deployment ticket (host-only by default)",
         "tags": [
           "registration"
         ],
@@ -1416,7 +1582,6 @@
                 "required": [
                   "invitation",
                   "credential",
-                  "controllerKey",
                   "id",
                   "name"
                 ],
@@ -1561,9 +1726,9 @@
         }
       }
     },
-    "/v1/sessions/{id}/pairing-complete": {
-      "post": {
-        "summary": "Confirm that streaming pairing finished",
+    "/v1/sessions/{id}": {
+      "get": {
+        "summary": "Poll session state while waiting for host confirmation",
         "tags": [
           "controller"
         ],
@@ -1583,9 +1748,7 @@
             "description": "Default Response"
           }
         }
-      }
-    },
-    "/v1/sessions/{id}": {
+      },
       "patch": {
         "summary": "Renew a session lease",
         "tags": [
@@ -1610,6 +1773,30 @@
       },
       "delete": {
         "summary": "End a session",
+        "tags": [
+          "controller"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/pairing-complete": {
+      "post": {
+        "summary": "Confirm that streaming pairing finished",
         "tags": [
           "controller"
         ],
@@ -1667,6 +1854,9 @@
                   },
                   "requireTotp": {
                     "type": "boolean"
+                  },
+                  "requireHostConsent": {
+                    "type": "boolean"
                   }
                 }
               }
@@ -1682,7 +1872,7 @@
     },
     "/v1/invitations": {
       "post": {
-        "summary": "One-time device invitation (1 hour)",
+        "summary": "One-time device invitation (1 hour) with deep link & QR",
         "tags": [
           "admin"
         ],
@@ -1695,7 +1885,7 @@
     },
     "/v1/admin/deployments": {
       "post": {
-        "summary": "Deployment ticket for N machines (24 hours)",
+        "summary": "Deployment ticket for N machines (24 hours, host-only by default)",
         "tags": [
           "admin"
         ],
@@ -1708,11 +1898,15 @@
                 "required": [
                   "limit"
                 ],
+                "additionalProperties": false,
                 "properties": {
                   "limit": {
                     "type": "integer",
                     "minimum": 1,
                     "maximum": 1000
+                  },
+                  "hostOnly": {
+                    "type": "boolean"
                   }
                 }
               }

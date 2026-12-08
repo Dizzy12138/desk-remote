@@ -1,0 +1,8 @@
+<Project Sdk="WixToolset.Sdk/5.0.2">
+  <PropertyGroup>
+    <OutputName>DeskRemote-$(ProductVersion)-x64</OutputName>
+    <InstallerPlatform>x64</InstallerPlatform>
+    <ProductVersion Condition="'$(ProductVersion)' == ''">0.7.0</ProductVersion>
+    <DefineConstants>ProductVersion=$(ProductVersion);RepoRoot=$(RepoRoot);StageDir=$(StageDir);NetworkDir=$(NetworkDir)</DefineConstants>
+  </PropertyGroup>
+</Project>

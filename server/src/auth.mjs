@@ -129,12 +129,19 @@ export async function hostContext(app, request) {
 export async function controllerContext(app, request) {
   const key = bearer(request);
   const controller = key && await one(app.desk.db, `
-    SELECT c.id, c.org_id, c.name, c.user_id FROM controllers c JOIN organizations o ON o.id = c.org_id
+    SELECT c.id, c.org_id, c.name, c.user_id, o.name AS org_name, u.name AS user_name
+    FROM controllers c JOIN organizations o ON o.id = c.org_id
     LEFT JOIN users u ON u.id = c.user_id
     WHERE c.credential = $1 AND NOT c.disabled AND NOT o.disabled AND (c.user_id IS NULL OR NOT u.disabled)
   `, [hash(key)]);
   if (!controller) throw Errors.controllerUnauthorized();
-  return { id: controller.id, orgId: controller.org_id, name: controller.name, userId: controller.user_id };
+  const displayName = controller.user_name
+    ? (controller.user_name === controller.name ? controller.user_name : `${controller.user_name}（${controller.name}）`)
+    : controller.name;
+  return {
+    id: controller.id, orgId: controller.org_id, orgName: controller.org_name,
+    name: controller.name, userId: controller.user_id, userName: controller.user_name ?? null, displayName,
+  };
 }
 
 export function requireBearer(request, message) {
