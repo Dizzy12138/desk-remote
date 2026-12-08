@@ -20,48 +20,57 @@ export async function endSessions(db, timestamp, reason) {
 }
 
 /** Expires lapsed leases and pending consent requests. Returns true when the network policy may have changed. */
-export async function sweepSessions(db, timestamp) {
-  return transaction(db, async client => {
+export async function sweepSessions(db, timestamp, bus = null) {
+  const expiredRows = await transaction(db, async client => {
     await client.query(`
       UPDATE sessions_history h SET ended_at = l.expires,
         end_reason = CASE WHEN l.state = 'pending' THEN 'consent-timeout' ELSE 'expired' END
       FROM leases l WHERE l.id = h.id AND h.ended_at IS NULL AND l.expires <= $1
     `, [timestamp]);
-    const removedActive = (await client.query(`
-      DELETE FROM leases WHERE expires <= $1 RETURNING state
-    `, [timestamp])).rows.some(row => row.state === 'active');
+    const rows = (await client.query(`
+      DELETE FROM leases WHERE expires <= $1 RETURNING id, device_id, state
+    `, [timestamp])).rows;
     await endSessions(client, timestamp, 'expired');
     await client.query('DELETE FROM pairing_jobs WHERE expires <= $1', [timestamp]);
     await client.query('DELETE FROM network_admissions WHERE expires <= $1', [timestamp]);
     await client.query('DELETE FROM connection_attempts WHERE window_ends <= $1', [timestamp]);
-    return removedActive;
+    return rows;
   });
+  for (const row of expiredRows) {
+    await bus?.emit(`host:${row.device_id}`, { type: 'session-expired', lease: row.id });
+    await bus?.emit(`lease:${row.id}`, { type: 'session-expired' });
+  }
+  return expiredRows.some(row => row.state === 'active');
 }
 
 /**
  * Starts a remote-control session (or queues a pending consent request on the host when policy requires it).
  * Cross-organization external assistance ALWAYS requires local confirmation on the controlled host.
- * @param controller  { id, orgId, orgName, name, displayName }
+ * @param controller  { id, orgId, orgName, name, displayName, networkShard }
  * @param device      row with id, org_id, name, address, lastSeen, ready, healthReason and, for password methods, password
  * @param method      'assigned' | 'password' | 'assistance' | 'external-assistance'
  */
 export async function startSession(app, { controller, device, method, ip }) {
-  const { db, network, now, publishPolicy } = app.desk;
+  const { db, network, now, publishPolicy, bus } = app.desk;
   const temporary = method !== 'assigned';
   const assistance = method === 'assistance' || method === 'external-assistance';
   const status = deviceStatus(device, now());
   if (status !== 'ready') throw unavailable(device, status);
 
-  const orgPolicy = device.requireHostConsent !== undefined
-    ? { require_host_consent: device.requireHostConsent }
-    : await one(db, 'SELECT require_host_consent FROM organizations WHERE id = $1', [device.org_id]);
+  const orgPolicy = (device.requireHostConsent !== undefined && device.networkShard !== undefined)
+    ? { require_host_consent: device.requireHostConsent, network_shard: device.networkShard }
+    : await one(db, 'SELECT require_host_consent, network_shard FROM organizations WHERE id = $1', [device.org_id]);
   const requireConsent = Boolean(orgPolicy?.require_host_consent) || method === 'external-assistance';
+  const deviceShard = orgPolicy?.network_shard ?? 'default';
 
   let source = null;
   if (network) {
-    const nodes = await network.nodes();
-    const address = network.address(nodes, nodeTag('host', device.id));
-    source = network.address(nodes, await networkTag(db, 'controller', controller.id));
+    if (controller.networkShard && controller.networkShard !== deviceShard) {
+      throw issue(409, 'CROSS_SHARD_ASSISTANCE_UNSUPPORTED', '对方组织使用独立组网分片，不支持跨分片直连');
+    }
+    const shard = network.forShard(deviceShard);
+    const address = await shard.addressForTag(nodeTag('host', device.id));
+    source = await shard.addressForTag(await networkTag(db, 'controller', controller.id));
     if (!address || address !== device.address || !source) {
       throw issue(409, 'NETWORK_NOT_READY', '控制端或被控设备尚未接入私网');
     }
@@ -123,12 +132,12 @@ export async function startSession(app, { controller, device, method, ip }) {
       if (!consumed) throw issue(403, 'ASSISTANCE_EXPIRED', '临时协助密码已失效');
     }
     if (!requireConsent && source) {
-      await publishPolicy();
+      await publishPolicy(deviceShard);
       if (!await one(db, 'SELECT 1 FROM leases WHERE id = $1 AND expires > $2', [lease, now()])) throw revoked();
     }
   } catch (error) {
     await db.query('DELETE FROM leases WHERE id = $1', [lease]);
-    if (!requireConsent && source) await publishPolicy().catch(() => {});
+    if (!requireConsent && source) await publishPolicy(deviceShard).catch(() => {});
     throw error;
   }
 
@@ -139,22 +148,28 @@ export async function startSession(app, { controller, device, method, ip }) {
   `, [lease, device.org_id, controller.orgId, device.id, device.name, controller.id, controllerLabel, method, ip, issuedAt]);
 
   if (requireConsent) {
+    await bus?.emit(`host:${device.id}`, { type: 'consent-requested', lease });
     return { lease, state: 'pending', expires, deviceID: device.id };
   }
-  if (!source) return { lease, state: 'active', address: device.address };
+  if (!source) {
+    await bus?.emit(`host:${device.id}`, { type: 'session-started', lease });
+    return { lease, state: 'active', address: device.address };
+  }
   const pin = pairingPin();
   await db.query(`
     INSERT INTO pairing_jobs (device_id, lease, pin, source, expires) VALUES ($1, $2, $3, $4, $5)
     ON CONFLICT (device_id) DO UPDATE SET lease = excluded.lease, pin = excluded.pin, source = excluded.source,
       expires = excluded.expires
   `, [device.id, lease, pin, source, expires]);
+  await bus?.emit(`host:${device.id}`, { type: 'session-started', lease });
   return { lease, state: 'active', address: device.address, pin, deviceID: device.id };
 }
 
 /** Host user approves or rejects a pending incoming connection on the controlled machine. */
-export async function decideHostSession(app, { deviceId, orgId, leaseId, approve, ip }) {
-  const { db, now, publishPolicy } = app.desk;
+export async function decideHostSession(app, { deviceId, orgId, networkShard = null, leaseId, approve, ip }) {
+  const { db, now, publishPolicy, bus } = app.desk;
   const timestamp = now();
+  const shard = networkShard ?? (await one(db, 'SELECT network_shard FROM organizations WHERE id = $1', [orgId]))?.network_shard ?? 'default';
   if (!approve) {
     const rejected = await transaction(db, async client => {
       const row = await one(client, `
@@ -173,6 +188,8 @@ export async function decideHostSession(app, { deviceId, orgId, leaseId, approve
       }
       return row;
     });
+    await bus?.emit(`host:${deviceId}`, { type: 'consent-rejected', lease: leaseId });
+    await bus?.emit(`lease:${leaseId}`, { type: 'consent-rejected' });
     return { ok: true, state: 'rejected', method: rejected.method };
   }
 
@@ -214,14 +231,17 @@ export async function decideHostSession(app, { deviceId, orgId, leaseId, approve
     }
     return row;
   });
-  await publishPolicy();
+  await publishPolicy(shard);
+  await bus?.emit(`host:${deviceId}`, { type: 'consent-approved', lease: leaseId });
+  await bus?.emit(`lease:${leaseId}`, { type: 'consent-approved' });
   return { ok: true, state: 'active', method: approved.method };
 }
 
 /** Host user immediately terminates an active (or pending) session from the controlled machine. */
-export async function disconnectHostSession(app, { deviceId, orgId, leaseId, ip }) {
-  const { db, now, publishPolicy } = app.desk;
+export async function disconnectHostSession(app, { deviceId, orgId, networkShard = null, leaseId, ip }) {
+  const { db, now, publishPolicy, bus } = app.desk;
   const timestamp = now();
+  const shard = networkShard ?? (await one(db, 'SELECT network_shard FROM organizations WHERE id = $1', [orgId]))?.network_shard ?? 'default';
   const removed = await transaction(db, async client => {
     const row = await one(client, `
       DELETE FROM leases WHERE id = $1 AND device_id = $2
@@ -241,7 +261,9 @@ export async function disconnectHostSession(app, { deviceId, orgId, leaseId, ip 
     }
     return row;
   });
-  if (removed.state === 'active') await publishPolicy();
+  if (removed.state === 'active') await publishPolicy(shard);
+  await bus?.emit(`host:${deviceId}`, { type: 'host-disconnected', lease: leaseId });
+  await bus?.emit(`lease:${leaseId}`, { type: 'host-disconnected' });
   return { ok: true };
 }
 

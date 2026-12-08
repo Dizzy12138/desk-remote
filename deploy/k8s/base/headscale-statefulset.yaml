@@ -1,0 +1,81 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: desk-headscale
+  namespace: desk-remote
+  labels:
+    app.kubernetes.io/name: desk-headscale
+    desk.remote/shard: default
+spec:
+  serviceName: desk-headscale
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: desk-headscale
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: desk-headscale
+        desk.remote/shard: default
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "9090"
+    spec:
+      containers:
+        - name: headscale
+          image: headscale/headscale:v0.23.0
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: metrics
+              containerPort: 9090
+          volumeMounts:
+            - name: headscale-data
+              mountPath: /var/lib/headscale
+            - name: headscale-config
+              mountPath: /etc/headscale
+              readOnly: true
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+      volumes:
+        - name: headscale-config
+          configMap:
+            name: desk-headscale-config
+            optional: true
+  volumeClaimTemplates:
+    - metadata:
+        name: headscale-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 10Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: desk-headscale
+  namespace: desk-remote
+spec:
+  selector:
+    app.kubernetes.io/name: desk-headscale
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+    - name: metrics
+      port: 9090
+      targetPort: metrics

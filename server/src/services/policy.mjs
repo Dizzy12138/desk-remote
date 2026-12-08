@@ -1,59 +1,109 @@
 import { all } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
+import { hash } from '../util.mjs';
 import { controllerHostMap } from './devices.mjs';
 
-const policyLock = 7_315_202;
+const policyLockNamespace = 7_315_202;
 
 /**
- * Publishes the network access policy for every organization on the shard.
- * Calls are serialized in-process and across instances (PostgreSQL advisory lock); concurrent callers share one run
- * when one is already queued.
+ * Publishes network access policies per Headscale shard.
+ * - Serialized per shard across instances via two-key PostgreSQL advisory lock `(7315202, hashtext(shardId))`.
+ * - Coalesces concurrent requests (with optional `debounceMs` window) so bursts of session changes produce one write.
+ * - Skips redundant Headscale HTTP writes when the computed policy digest for a shard has not changed (`force` overrides).
  */
-export function createPolicyPublisher({ db, network, now, log }) {
-  let running = Promise.resolve();
-  let queued = null;
+export function createPolicyPublisher({ db, network, now, log, metrics = null, debounceMs = 0 }) {
+  const shardStates = new Map();
 
-  async function publishOnce() {
+  function stateFor(shardId) {
+    let state = shardStates.get(shardId);
+    if (!state) {
+      state = { running: Promise.resolve(), queued: null, lastDigest: null, lastPublishedAt: 0 };
+      shardStates.set(shardId, state);
+    }
+    return state;
+  }
+
+  async function publishShardOnce(shardId, { force = false } = {}) {
+    const shard = network.forShard(shardId);
+    const state = stateFor(shardId);
     const client = await db.connect();
     try {
-      await client.query('SELECT pg_advisory_lock($1)', [policyLock]);
+      await client.query('SELECT pg_advisory_lock($1, hashtext($2))', [policyLockNamespace, shardId]);
       const hostMap = await controllerHostMap(client);
       const controllerTag = id => (hostMap.has(id) ? nodeTag('host', hostMap.get(id)) : nodeTag('controller', id));
-      const controllers = (await all(client, 'SELECT id FROM controllers')).map(({ id }) => controllerTag(id));
-      const hosts = (await all(client, 'SELECT id FROM devices')).map(({ id }) => nodeTag('host', id));
+
+      const controllers = (await all(client, `
+        SELECT c.id FROM controllers c JOIN organizations o ON o.id = c.org_id WHERE o.network_shard = $1 ORDER BY c.id
+      `, [shardId])).map(({ id }) => controllerTag(id));
+
+      const hosts = (await all(client, `
+        SELECT d.id FROM devices d JOIN organizations o ON o.id = d.org_id WHERE o.network_shard = $1 ORDER BY d.id
+      `, [shardId])).map(({ id }) => nodeTag('host', id));
+
+      const tags = [...new Set([...controllers, ...hosts])].sort();
       const assignments = await all(client, `
         SELECT c.id AS controller, d.id AS device FROM effective_assignments a
         JOIN controllers c ON c.id = a.controller_id JOIN devices d ON d.id = a.device_id
         JOIN organizations co ON co.id = c.org_id JOIN organizations dor ON dor.id = d.org_id
         LEFT JOIN users u ON u.id = c.user_id
-        WHERE NOT c.disabled AND NOT d.disabled AND NOT co.disabled AND NOT dor.disabled AND c.id <> d.id
+        WHERE co.network_shard = $1 AND dor.network_shard = $1
+          AND NOT c.disabled AND NOT d.disabled AND NOT co.disabled AND NOT dor.disabled AND c.id <> d.id
           AND (c.user_id IS NULL OR NOT u.disabled) AND NOT dor.require_host_consent
         UNION
         SELECT l.controller_id, l.device_id FROM leases l
         JOIN controllers c ON c.id = l.controller_id JOIN devices d ON d.id = l.device_id
-        WHERE l.state = 'active' AND l.expires > $1 AND NOT c.disabled AND NOT d.disabled
+        JOIN organizations co ON co.id = c.org_id JOIN organizations dor ON dor.id = d.org_id
+        WHERE co.network_shard = $1 AND dor.network_shard = $1
+          AND l.state = 'active' AND l.expires > $2 AND NOT c.disabled AND NOT d.disabled
         ORDER BY 1, 2
-      `, [now()]);
-      await network.publish([...new Set([...controllers, ...hosts])], assignments, controllerTag);
+      `, [shardId, now()]);
+
+      const digest = hash(JSON.stringify({
+        tags,
+        grants: assignments.map(({ controller, device }) => [controllerTag(controller), device]),
+      }));
+      const timestamp = now();
+      if (!force && state.lastDigest === digest && timestamp - state.lastPublishedAt < 25_000) {
+        metrics?.recordPolicyPublish(shardId, 'unchanged');
+        return;
+      }
+
+      await shard.publish(tags, assignments, controllerTag);
+      state.lastDigest = digest;
+      state.lastPublishedAt = timestamp;
+      metrics?.recordPolicyPublish(shardId, 'published');
     } catch (error) {
-      log.error({ err: error }, 'network policy publish failed');
+      metrics?.recordPolicyPublish(shardId, 'failed');
+      log.error({ err: error, shard: shardId }, 'network policy publish failed');
       throw issue(503, 'NETWORK_SYNC_FAILED', '无法同步 Headscale 网络权限');
     } finally {
-      await client.query('SELECT pg_advisory_unlock($1)', [policyLock]).catch(() => {});
+      await client.query('SELECT pg_advisory_unlock($1, hashtext($2))', [policyLockNamespace, shardId]).catch(() => {});
       client.release();
     }
   }
 
-  return function publishPolicy() {
-    if (!network) return Promise.resolve();
-    if (queued) return queued;
-    const next = running.catch(() => {}).then(() => {
-      queued = null;
-      return publishOnce();
+  function scheduleShard(shardId, options = {}) {
+    const state = stateFor(shardId);
+    if (state.queued && !options.force) return state.queued;
+    const next = state.running.catch(() => {}).then(async () => {
+      if (debounceMs > 0 && !options.force) {
+        await new Promise(resolve => setTimeout(resolve, debounceMs));
+      }
+      state.queued = null;
+      return publishShardOnce(shardId, options);
     });
-    queued = next;
-    running = next;
+    state.queued = next;
+    state.running = next;
     return next;
+  }
+
+  /**
+   * Publishes policies for a specific shard, or all configured shards when `shardId` is omitted.
+   */
+  return async function publishPolicy(shardId = null, options = {}) {
+    if (!network) return;
+    const targets = shardId ? [shardId] : network.shardIds();
+    await Promise.all(targets.map(id => scheduleShard(id, options)));
   };
 }

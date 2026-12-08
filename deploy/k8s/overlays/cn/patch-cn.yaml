@@ -1,0 +1,83 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: desk-api
+  namespace: desk-remote
+spec:
+  replicas: 3
+  template:
+    spec:
+      containers:
+        - name: api
+          env:
+            - name: DESK_REGION
+              value: "cn"
+            - name: DESK_PUBLIC_URL
+              value: "https://cn.desk.example.com"
+            - name: DESK_REDIS_PREFIX
+              value: "desk-cn"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: desk-postgres-backup
+  namespace: desk-remote
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+            - name: pg-backup
+              env:
+                - name: DESK_REGION
+                  value: "cn"
+                # Domestic mainland China object storage endpoint (data does not leave mainland China):
+                - name: DESK_BACKUP_S3_ENDPOINT
+                  value: "https://cos.ap-guangzhou.myqcloud.com"
+                - name: DESK_BACKUP_S3_URI
+                  value: "s3://desk-remote-backups-cn/postgres"
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: desk-ingress
+  namespace: desk-remote
+spec:
+  tls:
+    - hosts:
+        - cn.desk.example.com
+        - mesh.cn.desk.example.com
+        - derp.cn.desk.example.com
+      secretName: desk-cn-tls
+  rules:
+    - host: cn.desk.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-api
+                port:
+                  name: http
+    - host: mesh.cn.desk.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+    - host: derp.cn.desk.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-derp
+                port:
+                  name: derp-https

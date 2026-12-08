@@ -1,0 +1,13 @@
+# Mainland China (cn) region overlay — deployed on the domestic cross-border IDC k3s physical machine.
+# Cross-border uplink is used ONLY for container image pulls & ops; user database and encrypted backups remain strictly
+# inside mainland China (e.g. domestic S3-compatible COS / OSS bucket).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: desk-remote
+resources:
+  - ../../base
+labels:
+  - pairs:
+      desk.remote/region: cn
+patches:
+  - path: patch-cn.yaml

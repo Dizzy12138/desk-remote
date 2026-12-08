@@ -1,7 +1,7 @@
 import Foundation
 
 public enum DeskClientInfo {
-    public static let version = "0.7.0"
+    public static let version = "0.8.0"
     public static let platform = "macos"
     public static let bundleIdentifier = "com.deskremote.app"
 }
@@ -293,11 +293,24 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
+public struct DeskHostEventPayload: Decodable, Sendable {
+    public let type: String?
+    public let localDevice: DeskLocalDevice
+    public let pairingJob: PairingJob?
+}
+
 public struct DeskAPI: Sendable {
     private static let session: URLSession = {
         let settings = URLSessionConfiguration.ephemeral
         settings.timeoutIntervalForRequest = 5
         settings.timeoutIntervalForResource = 8
+        return URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
+    }()
+
+    private static let streamSession: URLSession = {
+        let settings = URLSessionConfiguration.ephemeral
+        settings.timeoutIntervalForRequest = 60
+        settings.timeoutIntervalForResource = 86_400
         return URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
@@ -481,6 +494,85 @@ public struct DeskAPI: Sendable {
     public func release(_ lease: String) async throws {
         guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
         let _: OK = try await request("v1/sessions/\(uuid.uuidString.lowercased())", method: "DELETE")
+    }
+
+    public func streamHostEvents(
+        onConnected: (@Sendable () async -> Void)? = nil,
+        onEvent: @Sendable (DeskHostEventPayload) async -> Void
+    ) async throws {
+        let url = baseURL.appending(path: "v1/host/events")
+        try await readServerSentEvents(url: url, onConnected: onConnected) { event, payload in
+            guard event == "snapshot" || event == "update",
+                  let data = payload.data(using: .utf8),
+                  let decoded = try? JSONDecoder().decode(DeskHostEventPayload.self, from: data) else { return nil }
+            await onEvent(decoded)
+            return nil as Never?
+        }
+    }
+
+    public func awaitSessionConsent(lease: String) async throws -> DeskLease {
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        var components = URLComponents(url: baseURL.appending(path: "v1/controller/events"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "lease", value: uuid.uuidString.lowercased())]
+        guard let url = components?.url else { throw DeskError.invalidServer }
+        struct EndedPayload: Decodable { let status: Int?; let message: String }
+        let resolved: DeskLease? = try await readServerSentEvents(url: url, onConnected: nil) { event, payload in
+            guard let data = payload.data(using: .utf8) else { return nil }
+            if event == "session", let status = try? JSONDecoder().decode(DeskLease.self, from: data), !status.isPending {
+                return status
+            }
+            if event == "ended", let ended = try? JSONDecoder().decode(EndedPayload.self, from: data) {
+                throw DeskError.response(ended.message, status: ended.status ?? 409)
+            }
+            return nil
+        }
+        if let resolved { return resolved }
+        throw URLError(.networkConnectionLost)
+    }
+
+    private func readServerSentEvents<R>(
+        url: URL,
+        onConnected: (@Sendable () async -> Void)?,
+        handle: (String, String) async throws -> R?
+    ) async throws -> R? {
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        request.setValue(DeskClientInfo.platform, forHTTPHeaderField: "X-Desk-Client-Platform")
+        request.setValue(DeskClientInfo.version, forHTTPHeaderField: "X-Desk-Client-Version")
+        if !key.isEmpty { request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        let (bytes, response) = try await Self.streamSession.bytes(for: request)
+        guard let http = response as? HTTPURLResponse else { throw DeskError.response("无法读取事件流响应。") }
+        guard http.statusCode == 200 else {
+            if http.statusCode == 401 { throw DeskError.unauthorized("鉴权已失效。") }
+            throw DeskError.response("事件流请求失败（\(http.statusCode)）。", status: http.statusCode)
+        }
+        await onConnected?()
+        var currentEvent = "message"
+        var dataLines: [String] = []
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            if line.isEmpty {
+                if !dataLines.isEmpty {
+                    let payload = dataLines.joined(separator: "\n")
+                    dataLines.removeAll(keepingCapacity: true)
+                    if let done = try await handle(currentEvent, payload) {
+                        return done
+                    }
+                }
+                currentEvent = "message"
+                continue
+            }
+            if line.hasPrefix(":") { continue }
+            if line.hasPrefix("event:") {
+                currentEvent = line.dropFirst(6).trimmingCharacters(in: .whitespaces)
+            } else if line.hasPrefix("data:") {
+                var value = line.dropFirst(5)
+                if value.first == " " { value = value.dropFirst() }
+                dataLines.append(String(value))
+            }
+        }
+        return nil
     }
 
     public static func sunshineReady() async -> Bool {

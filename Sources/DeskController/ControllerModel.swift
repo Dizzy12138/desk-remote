@@ -264,10 +264,20 @@ final class ControllerModel {
     private func waitForHostConsent(api: DeskAPI, lease: String) async throws -> DeskLease {
         while !Task.isCancelled {
             guard waitingConsentLease == lease else { throw CancellationError() }
-            try await Task.sleep(for: .milliseconds(1500))
-            guard waitingConsentLease == lease else { throw CancellationError() }
-            let status = try await api.sessionStatus(lease: lease)
-            if !status.isPending { return status }
+            do {
+                return try await api.awaitSessionConsent(lease: lease)
+            } catch let error as DeskError {
+                throw error
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // Fallback to HTTP polling if an intermediate proxy drops or buffers SSE.
+                guard waitingConsentLease == lease else { throw CancellationError() }
+                try await Task.sleep(for: .seconds(2))
+                guard waitingConsentLease == lease else { throw CancellationError() }
+                let status = try await api.sessionStatus(lease: lease)
+                if !status.isPending { return status }
+            }
         }
         throw CancellationError()
     }

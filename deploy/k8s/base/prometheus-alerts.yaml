@@ -1,0 +1,59 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: desk-remote-alerts
+  namespace: desk-remote
+  labels:
+    app.kubernetes.io/part-of: desk-remote
+spec:
+  groups:
+    - name: desk-remote.availability
+      rules:
+        - alert: DeskApiHighErrorRate
+          expr: |
+            sum(rate(desk_http_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(desk_http_requests_total[5m])), 0.01) > 0.02
+          for: 3m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Desk Remote API 5xx 错误率高于 2%"
+            description: "过去 5 分钟 API 5xx 错误率超过阈值，请检查数据库连接、Redis 与 Headscale 可用性。"
+
+        - alert: DeskApiHighLatencyP95
+          expr: |
+            histogram_quantile(0.95, sum(rate(desk_http_request_duration_seconds_bucket[5m])) by (le)) > 0.5
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Desk Remote API P95 延迟超过 500ms"
+            description: "控制面请求 P95 响应延迟持续高于 500ms。"
+
+        - alert: DeskNetworkPolicySyncFailures
+          expr: sum(increase(desk_network_policy_publishes_total{outcome="failed"}[5m])) by (shard) > 0
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Headscale 分片 {{ $labels.shard }} 策略同步失败"
+            description: "新建立或撤销的远控会话可能无法同步 WireGuard ACL，请立即检查对应 Headscale 分片。"
+
+        - alert: DeskApiSinglePodRemaining
+          expr: count(up{job=~".*desk-api.*"} == 1) < 2
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Desk Remote API 可用 Pod 少于 2 个"
+            description: "当前区域处于单副本运行状态，失去零停机冗余保护。"
+
+        - alert: DeskDatabaseBackupStale
+          expr: time() - kube_cronjob_status_last_successful_time{namespace="desk-remote", cronjob="desk-postgres-backup"} > 108000
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "PostgreSQL 自动异地备份超过 30 小时未成功"
+            description: "请检查 desk-postgres-backup CronJob 日志与对象存储凭据。"

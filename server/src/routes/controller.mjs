@@ -67,7 +67,7 @@ export default async function controllerRoutes(app) {
     enforceMinClientVersion(app, request);
     const controller = await controllerContext(app, request);
     const device = await one(db, `
-      SELECT ${deviceColumns}, o.require_host_consent AS "requireHostConsent"
+      SELECT ${deviceColumns}, o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard"
       FROM effective_assignments a JOIN devices d ON d.id = a.device_id JOIN organizations o ON o.id = d.org_id
       WHERE d.id = $1 AND a.controller_id = $2 AND d.org_id = $3 AND NOT d.disabled AND d.id <> a.controller_id
     `, [request.params.id, controller.id, controller.orgId]);
@@ -94,7 +94,7 @@ export default async function controllerRoutes(app) {
     const device = await one(db, `
       SELECT ${deviceColumns}, d.connection_password AS password, d.assistance_password AS "assistancePassword",
              d.assistance_expires AS "assistanceExpires", o.allow_external_assistance AS "allowExternal",
-             o.require_host_consent AS "requireHostConsent"
+             o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard"
       FROM devices d JOIN organizations o ON o.id = d.org_id
       WHERE d.access_code = $1 AND NOT d.disabled AND NOT o.disabled AND d.id <> $2
     `, [code, controller.id]);
@@ -145,6 +145,7 @@ export default async function controllerRoutes(app) {
     `, [request.params.id, controller.id, now()]);
     if (!active) throw issue(409, 'SESSION_EXPIRED', '会话已过期');
     await db.query('DELETE FROM pairing_jobs WHERE device_id = $1 AND lease = $2', [active.device_id, request.params.id]);
+    await app.desk.bus?.emit(`host:${active.device_id}`, { type: 'pairing-complete', lease: request.params.id });
     return { ok: true };
   });
 
@@ -164,13 +165,17 @@ export default async function controllerRoutes(app) {
     schema: { tags: ['controller'], summary: 'End a session', params: idParams },
   }, async request => {
     const controller = await controllerContext(app, request);
-    const removed = await one(db, 'DELETE FROM leases WHERE id = $1 AND controller_id = $2 RETURNING state',
+    const removed = await one(db, 'DELETE FROM leases WHERE id = $1 AND controller_id = $2 RETURNING state, device_id',
       [request.params.id, controller.id]);
     if (removed) {
       await db.query('DELETE FROM pairing_jobs WHERE lease = $1', [request.params.id]);
       await endSessions(db, now(), 'released');
     }
-    if (removed?.state === 'active') await app.desk.publishPolicy();
+    if (removed?.state === 'active') await app.desk.publishPolicy(controller.networkShard);
+    if (removed) {
+      await app.desk.bus?.emit(`host:${removed.device_id}`, { type: 'session-released', lease: request.params.id });
+      await app.desk.bus?.emit(`lease:${request.params.id}`, { type: 'session-released' });
+    }
     return { ok: true };
   });
 }

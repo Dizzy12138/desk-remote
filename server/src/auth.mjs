@@ -118,18 +118,18 @@ export async function platformContext(app, request) {
 export async function hostContext(app, request) {
   const key = bearer(request);
   const device = key && await one(app.desk.db, `
-    SELECT d.id, d.org_id FROM devices d JOIN organizations o ON o.id = d.org_id
+    SELECT d.id, d.org_id, o.network_shard FROM devices d JOIN organizations o ON o.id = d.org_id
     WHERE d.credential = $1 AND NOT d.disabled AND NOT o.disabled
   `, [hash(key)]);
   if (!device) throw Errors.deviceUnauthorized();
-  return { id: device.id, orgId: device.org_id };
+  return { id: device.id, orgId: device.org_id, networkShard: device.network_shard };
 }
 
 /** A controller: a machine key, optionally owned by a person. A disabled person's controllers stop working. */
 export async function controllerContext(app, request) {
   const key = bearer(request);
   const controller = key && await one(app.desk.db, `
-    SELECT c.id, c.org_id, c.name, c.user_id, o.name AS org_name, u.name AS user_name
+    SELECT c.id, c.org_id, c.name, c.user_id, o.name AS org_name, o.network_shard, u.name AS user_name
     FROM controllers c JOIN organizations o ON o.id = c.org_id
     LEFT JOIN users u ON u.id = c.user_id
     WHERE c.credential = $1 AND NOT c.disabled AND NOT o.disabled AND (c.user_id IS NULL OR NOT u.disabled)
@@ -139,7 +139,7 @@ export async function controllerContext(app, request) {
     ? (controller.user_name === controller.name ? controller.user_name : `${controller.user_name}（${controller.name}）`)
     : controller.name;
   return {
-    id: controller.id, orgId: controller.org_id, orgName: controller.org_name,
+    id: controller.id, orgId: controller.org_id, orgName: controller.org_name, networkShard: controller.network_shard,
     name: controller.name, userId: controller.user_id, userName: controller.user_name ?? null, displayName,
   };
 }

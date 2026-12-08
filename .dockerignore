@@ -1,0 +1,11 @@
+.git
+.github
+**/node_modules
+**/bin
+**/obj
+.build
+dist
+*.msi
+*.pkg
+*.dmg
+server/test

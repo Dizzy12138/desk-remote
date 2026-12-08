@@ -39,7 +39,7 @@ export async function startServer(context, { network = null, now = Date.now, adm
     const text = await response.text();
     return { status: response.status, data: text ? JSON.parse(text) : null };
   }
-  return { app, base, request };
+  return { app, base, request, databaseUrl: url.toString() };
 }
 
 /** A cookie-keeping client that behaves like the web console in a browser. */

@@ -1,0 +1,12 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: desk-remote
+resources:
+  - namespace.yaml
+  - postgres-statefulset.yaml
+  - redis-statefulset.yaml
+  - headscale-statefulset.yaml
+  - derp-deployment.yaml
+  - api-deployment.yaml
+  - ingress.yaml
+  - backup-cronjob.yaml

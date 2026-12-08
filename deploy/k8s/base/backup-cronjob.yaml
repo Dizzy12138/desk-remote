@@ -1,0 +1,58 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: desk-postgres-backup
+  namespace: desk-remote
+  labels:
+    app.kubernetes.io/name: desk-postgres-backup
+spec:
+  schedule: "30 19 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+          containers:
+            - name: pg-backup
+              image: ghcr.io/dizzy12138/desk-remote-server:0.8.0
+              command: ["/app/scripts/backup-db.sh"]
+              env:
+                - name: DESK_BACKUP_DIR
+                  value: /backups
+                - name: DESK_BACKUP_RETENTION_DAYS
+                  value: "14"
+              envFrom:
+                - secretRef:
+                    name: desk-secrets
+              volumeMounts:
+                - name: backups
+                  mountPath: /backups
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: "1"
+                  memory: 512Mi
+          volumes:
+            - name: backups
+              persistentVolumeClaim:
+                claimName: desk-backups-pvc
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: desk-backups-pvc
+  namespace: desk-remote
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 20Gi

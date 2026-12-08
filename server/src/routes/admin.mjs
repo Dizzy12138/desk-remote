@@ -258,7 +258,9 @@ export default async function adminRoutes(app) {
   }, async request => {
     const context = await adminContext(app, request, 'manage');
     const { id } = request.params;
-    const removed = await transaction(db, async client => {
+    const { removed, leases, shard } = await transaction(db, async client => {
+      const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [context.orgId]);
+      const affected = (await all(client, 'SELECT id, device_id FROM leases WHERE controller_id = $1', [id]));
       const controller = await one(client, 'DELETE FROM controllers WHERE id = $1 AND org_id = $2 RETURNING name',
         [id, context.orgId]);
       if (!controller) throw issue(404, 'CONTROLLER_NOT_FOUND', '控制端不存在');
@@ -266,11 +268,16 @@ export default async function adminRoutes(app) {
       await endSessions(client, now(), 'controller-deleted');
       await audit(client, now(), { ...adminActor(context, request), action: 'controller.delete',
         targetType: 'controller', targetId: id, detail: { name: controller.name } });
-      return client.query('SELECT 1 FROM deployment_devices WHERE device_id = $1', [id]).then(result => !result.rowCount);
+      const standalone = await client.query('SELECT 1 FROM deployment_devices WHERE device_id = $1', [id]).then(result => !result.rowCount);
+      return { removed: standalone, leases: affected, shard: org?.network_shard ?? 'default' };
     });
-    await app.desk.publishPolicy();
+    await app.desk.publishPolicy(shard);
+    for (const lease of leases) {
+      await app.desk.bus?.emit(`host:${lease.device_id}`, { type: 'session-revoked', lease: lease.id });
+      await app.desk.bus?.emit(`lease:${lease.id}`, { type: 'revoked' });
+    }
     // A deployed machine shares its network node with its host identity, which remains.
-    if (removed && app.desk.network) await removeNetworkNodes(app, nodeTag('controller', id));
+    if (removed && app.desk.network) await removeNetworkNodes(app, shard, nodeTag('controller', id));
     return { ok: true };
   });
 
@@ -284,7 +291,8 @@ export default async function adminRoutes(app) {
     const context = await adminContext(app, request, 'manage');
     const { id } = request.params;
     const { disabled } = request.body;
-    await transaction(db, async client => {
+    const { leases, shard } = await transaction(db, async client => {
+      const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [context.orgId]);
       const result = await client.query(`
         UPDATE devices SET disabled = $1, last_seen = NULL, ready = FALSE,
           assistance_password = NULL, assistance_expires = NULL WHERE id = $2 AND org_id = $3 AND disabled <> $1
@@ -292,14 +300,20 @@ export default async function adminRoutes(app) {
       if (!result.rowCount && !await one(client, 'SELECT 1 FROM devices WHERE id = $1 AND org_id = $2', [id, context.orgId])) {
         throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
       }
+      let affected = [];
       if (disabled) {
-        await client.query('DELETE FROM leases WHERE device_id = $1', [id]);
+        affected = (await client.query('DELETE FROM leases WHERE device_id = $1 RETURNING id', [id])).rows;
         await endSessions(client, now(), 'device-disabled');
       }
       await audit(client, now(), { ...adminActor(context, request), action: 'device.update',
         targetType: 'device', targetId: id, detail: { disabled } });
+      return { leases: affected, shard: org?.network_shard ?? 'default' };
     });
-    await app.desk.publishPolicy();
+    await app.desk.publishPolicy(shard);
+    if (disabled) {
+      await app.desk.bus?.emit(`host:${id}`, { type: 'device-disabled' });
+      for (const lease of leases) await app.desk.bus?.emit(`lease:${lease.id}`, { type: 'revoked' });
+    }
     return { ok: true };
   });
 
@@ -308,7 +322,9 @@ export default async function adminRoutes(app) {
   }, async request => {
     const context = await adminContext(app, request, 'manage');
     const { id } = request.params;
-    await transaction(db, async client => {
+    const { leases, shard } = await transaction(db, async client => {
+      const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [context.orgId]);
+      const affected = (await all(client, 'SELECT id FROM leases WHERE device_id = $1', [id]));
       const deployed = await one(client, 'SELECT 1 FROM deployment_devices WHERE device_id = $1', [id]);
       const device = await one(client, 'DELETE FROM devices WHERE id = $1 AND org_id = $2 RETURNING name', [id, context.orgId]);
       if (!device) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
@@ -319,9 +335,12 @@ export default async function adminRoutes(app) {
       await endSessions(client, now(), 'device-deleted');
       await audit(client, now(), { ...adminActor(context, request), action: 'device.delete',
         targetType: 'device', targetId: id, detail: { name: device.name, deployedController: Boolean(deployed) } });
+      return { leases: affected, shard: org?.network_shard ?? 'default' };
     });
-    await app.desk.publishPolicy();
-    if (app.desk.network) await removeNetworkNodes(app, nodeTag('host', id));
+    await app.desk.publishPolicy(shard);
+    await app.desk.bus?.emit(`host:${id}`, { type: 'device-deleted' });
+    for (const lease of leases) await app.desk.bus?.emit(`lease:${lease.id}`, { type: 'revoked' });
+    if (app.desk.network) await removeNetworkNodes(app, shard, nodeTag('host', id));
     return { ok: true };
   });
 
@@ -362,12 +381,12 @@ export default async function adminRoutes(app) {
     });
 }
 
-async function removeNetworkNodes(app, tag) {
+async function removeNetworkNodes(app, shardId, tag) {
   try {
-    await app.desk.network.removeNodes?.(tag);
+    await app.desk.network.forShard(shardId).removeNodes?.(tag);
   } catch (error) {
     // The database change already succeeded; a stale node without grants cannot reach anything.
-    app.log.warn({ err: error, tag }, 'failed to remove network node');
+    app.log.warn({ err: error, shard: shardId, tag }, 'failed to remove network node');
   }
 }
 

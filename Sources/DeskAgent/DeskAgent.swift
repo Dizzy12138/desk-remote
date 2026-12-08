@@ -380,8 +380,79 @@ enum DeskAgent {
         }
     }
 
+    private actor HostPushInbox {
+        private var connected = false
+        private var latestJob: PairingJob?
+        private var waiter: CheckedContinuation<Void, Never>?
+
+        func setConnected(_ value: Bool) {
+            connected = value
+        }
+
+        func isConnected() -> Bool {
+            connected
+        }
+
+        func push(_ job: PairingJob?) {
+            latestJob = job
+            waiter?.resume()
+            waiter = nil
+        }
+
+        func takeJob() -> PairingJob? {
+            let job = latestJob
+            latestJob = nil
+            return job
+        }
+
+        func waitNext(maxDelay: Duration) async {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    try? await Task.sleep(for: maxDelay)
+                }
+                group.addTask {
+                    await self.awaitPush()
+                }
+                _ = await group.next()
+                group.cancelAll()
+            }
+            waiter?.resume()
+            waiter = nil
+        }
+
+        private func awaitPush() async {
+            waiter?.resume()
+            await withCheckedContinuation { continuation in
+                waiter = continuation
+            }
+        }
+    }
+
     private static func monitorManaged(api: DeskAPI) async throws {
         let sunshine = ManagedSunshine(directory: stateFile.deletingLastPathComponent().appending(path: "Sunshine"))
+        let inbox = HostPushInbox()
+        let eventWatcher = Task {
+            var backoff = 1
+            while !Task.isCancelled {
+                do {
+                    try await api.streamHostEvents(
+                        onConnected: {
+                            await inbox.setConnected(true)
+                        },
+                        onEvent: { payload in
+                            await inbox.push(payload.pairingJob)
+                        }
+                    )
+                    backoff = 1
+                } catch {
+                    backoff = min(backoff * 2, 15)
+                }
+                await inbox.setConnected(false)
+                try? await Task.sleep(for: .seconds(backoff))
+            }
+        }
+        defer { eventWatcher.cancel() }
+
         var address: String?
         var nextHeartbeat = ContinuousClock.now
         var lastError: String?
@@ -415,11 +486,14 @@ enum DeskAgent {
                 catch DeskError.unauthorized(let message) { throw DeskError.unauthorized(message) }
                 catch { /* Retry the heartbeat on the next interval. */ }
             }
-            if address != nil, sunshine.running,
-               let job = try? await api.pendingPairing() {
-                try? await sunshine.handle(job)
+            if address != nil, sunshine.running {
+                if let pushed = await inbox.takeJob() {
+                    try? await sunshine.handle(pushed)
+                } else if !(await inbox.isConnected()), let polled = try? await api.pendingPairing() {
+                    try? await sunshine.handle(polled)
+                }
             }
-            try await Task.sleep(for: .seconds(2))
+            await inbox.waitNext(maxDelay: .seconds(2))
         }
     }
 

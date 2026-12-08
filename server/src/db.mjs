@@ -9,7 +9,9 @@ const migrationsDirectory = new URL('../migrations/', import.meta.url);
 
 export function createPool(connectionString, options = {}) {
   if (!connectionString) throw new Error('设置 DATABASE_URL（PostgreSQL 连接串）。');
-  return new pg.Pool({ connectionString, max: options.max ?? 10, application_name: 'desk-remote' });
+  const pool = new pg.Pool({ connectionString, max: options.max ?? 10, application_name: 'desk-remote' });
+  pool.on('error', err => options.onError?.(err));
+  return pool;
 }
 
 /** Runs `work` inside a transaction and returns its result. */
