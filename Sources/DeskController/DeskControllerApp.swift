@@ -150,6 +150,7 @@ private struct ControllerView: View {
     @State private var assistance: DeskAssistance?
     @State private var generating = false
     @State private var passwordError: String?
+    @State private var selectedDisplay = 0
 
     private var deploymentProfile: URL? {
         guard Bundle.main.object(forInfoDictionaryKey: "DeskUnifiedEnrollment") as? Bool == true else { return nil }
@@ -444,15 +445,21 @@ private struct ControllerView: View {
             Label("远控工具栏", systemImage: "slider.horizontal.3")
                 .font(.callout.weight(.semibold))
             if model.activeDisplays.count > 1 {
-                Picker("显示器", selection: Binding(
-                    get: { model.selectedDisplayIndex },
-                    set: { idx in Task { await model.switchRemoteDisplay(idx) } }
-                )) {
+                Picker("显示器", selection: $selectedDisplay) {
                     ForEach(model.activeDisplays) { disp in
                         Text(disp.displayName).tag(disp.index)
                     }
                 }
                 .fixedSize()
+                .onAppear { selectedDisplay = model.selectedDisplayIndex }
+                .onChange(of: model.selectedDisplayIndex) { _, updated in
+                    if selectedDisplay != updated { selectedDisplay = updated }
+                }
+                .onChange(of: selectedDisplay) { _, chosen in
+                    if chosen != model.selectedDisplayIndex {
+                        Task { await model.switchRemoteDisplay(chosen) }
+                    }
+                }
             }
             Spacer()
             if model.activeCapabilities?.clipboard != false {
