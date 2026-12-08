@@ -13,7 +13,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 
 dotnet="${DESK_DOTNET:-dotnet}"
-version="${DESK_VERSION:-0.7.0}"
+version="${DESK_VERSION:-1.0.0}"
 vendor="${DESK_WINDOWS_VENDOR:-$PWD/local/windows-vendor}"
 output="${DESK_WINDOWS_OUTPUT:-$PWD/local/Desk Remote ${version} Windows x64.exe}"
 msi_output="${DESK_WINDOWS_MSI_OUTPUT:-$PWD/local/DeskRemote-${version}-x64.msi}"

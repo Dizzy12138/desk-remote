@@ -1,9 +1,55 @@
+import CryptoKit
 import Foundation
 
 public enum DeskClientInfo {
-    public static let version = "0.8.0"
+    public static let version = "1.0.0"
     public static let platform = "macos"
     public static let bundleIdentifier = "com.deskremote.app"
+}
+
+public struct DeskDisplayInfo: Codable, Equatable, Identifiable, Sendable {
+    public let index: Int
+    public let name: String?
+    public let width: Int
+    public let height: Int
+    public let primary: Bool?
+
+    public var id: Int { index }
+
+    public init(index: Int, name: String? = nil, width: Int, height: Int, primary: Bool? = nil) {
+        self.index = index
+        self.name = name
+        self.width = width
+        self.height = height
+        self.primary = primary
+    }
+
+    public var displayName: String {
+        let base = (name?.isEmpty == false) ? name! : "显示器 \(index + 1)"
+        return "\(base) (\(width)×\(height)\(primary == true ? " · 主屏" : ""))"
+    }
+}
+
+public struct DeskSessionCapabilities: Codable, Equatable, Sendable {
+    public let clipboard: Bool
+    public let fileTransfer: Bool
+    public let maxFileTransferMb: Int
+}
+
+public struct DeskClipboardState: Decodable, Sendable {
+    public let sequence: Int
+    public let direction: String?
+    public let text: String?
+    public let unchanged: Bool?
+}
+
+public struct DeskTransferredFile: Decodable, Identifiable, Sendable {
+    public let id: String
+    public let direction: String
+    public let name: String
+    public let size: Int
+    public let sha256: String
+    public let createdAt: Double
 }
 
 public struct DeskDevice: Decodable, Identifiable, Sendable {
@@ -19,6 +65,8 @@ public struct DeskDevice: Decodable, Identifiable, Sendable {
     public let occupied: Bool
     public let networkReady: Bool?
     public let statusDetail: String?
+    public let unattended: Bool?
+    public let displays: [DeskDisplayInfo]?
 
     public init(id: String, name: String, lastSeen: Double?, status: Status, occupied: Bool) {
         self.id = id
@@ -29,6 +77,8 @@ public struct DeskDevice: Decodable, Identifiable, Sendable {
         self.occupied = occupied
         self.networkReady = nil
         self.statusDetail = nil
+        self.unattended = nil
+        self.displays = nil
     }
 }
 
@@ -40,6 +90,7 @@ public struct DeskHostSession: Codable, Equatable, Sendable {
     public let method: String
     public let expires: Double?
     public let startedAt: Double?
+    public let displayIndex: Int?
 
     public var displayCaller: String {
         if controllerOrgName.isEmpty { return controllerName }
@@ -215,6 +266,9 @@ public struct DeskLease: Decodable, Sendable {
     public let pin: String?
     public let deviceID: String?
     public let expires: Double?
+    public let displayIndex: Int?
+    public let displays: [DeskDisplayInfo]?
+    public let capabilities: DeskSessionCapabilities?
 
     public var isPending: Bool { state == "pending" }
 }
@@ -295,6 +349,12 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
 
 public struct DeskHostEventPayload: Decodable, Sendable {
     public let type: String?
+    public let lease: String?
+    public let displayIndex: Int?
+    public let sequence: Int?
+    public let direction: String?
+    public let fileId: String?
+    public let name: String?
     public let localDevice: DeskLocalDevice
     public let pairingJob: PairingJob?
 }
@@ -432,7 +492,13 @@ public struct DeskAPI: Sendable {
         try await request("v1/device-request")
     }
 
-    public func heartbeat(ready: Bool, address: String?, issue: DeskHostIssue? = nil) async throws {
+    public func heartbeat(
+        ready: Bool,
+        address: String?,
+        issue: DeskHostIssue? = nil,
+        unattended: Bool? = nil,
+        displays: [DeskDisplayInfo]? = nil
+    ) async throws {
         let value: any Sendable = address.map { $0 as any Sendable } ?? NSNull()
         var body: [String: any Sendable] = [
             "ready": ready,
@@ -441,12 +507,102 @@ public struct DeskAPI: Sendable {
             "clientVersion": DeskClientInfo.version,
         ]
         if let issue { body["healthReason"] = issue.rawValue }
+        if let unattended { body["unattended"] = unattended }
+        if let displays {
+            body["displays"] = displays.map { item -> [String: any Sendable] in
+                var entry: [String: any Sendable] = [
+                    "index": item.index,
+                    "width": item.width,
+                    "height": item.height,
+                ]
+                if let name = item.name { entry["name"] = name }
+                if let primary = item.primary { entry["primary"] = primary }
+                return entry
+            }
+        }
         let _: OK = try await request("v1/heartbeat", method: "POST", body: body)
     }
 
-    public func acquire(deviceID: String) async throws -> DeskLease {
+    public func acquire(deviceID: String, displayIndex: Int = 0) async throws -> DeskLease {
         guard let uuid = UUID(uuidString: deviceID) else { throw DeskError.response("设备标识无效。") }
-        return try await request("v1/devices/\(uuid.uuidString.lowercased())/session", method: "POST")
+        return try await request("v1/devices/\(uuid.uuidString.lowercased())/session", method: "POST", body: ["displayIndex": displayIndex])
+    }
+
+    public func switchDisplay(lease: String, displayIndex: Int) async throws {
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        let _: OK = try await request("v1/sessions/\(uuid.uuidString.lowercased())/display", method: "PATCH", body: ["displayIndex": displayIndex])
+    }
+
+    public func pushClipboard(lease: String, text: String) async throws -> Int {
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        struct Saved: Decodable { let sequence: Int }
+        let saved: Saved = try await request("v1/sessions/\(uuid.uuidString.lowercased())/clipboard", method: "POST", body: ["text": text])
+        return saved.sequence
+    }
+
+    public func pullClipboard(lease: String, after: Int = 0) async throws -> DeskClipboardState {
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        var components = URLComponents(url: baseURL.appending(path: "v1/sessions/\(uuid.uuidString.lowercased())/clipboard"), resolvingAgainstBaseURL: false)
+        components?.queryItems = [URLQueryItem(name: "after", value: String(after))]
+        guard let url = components?.url else { throw DeskError.invalidServer }
+        return try await requestURL(url)
+    }
+
+    public func listSessionFiles(lease: String) async throws -> [DeskTransferredFile] {
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        struct Listing: Decodable { let files: [DeskTransferredFile] }
+        let result: Listing = try await request("v1/sessions/\(uuid.uuidString.lowercased())/files")
+        return result.files
+    }
+
+    public func uploadSessionFile(lease: String, fileURL: URL) async throws -> DeskTransferredFile {
+        guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
+        let data = try Data(contentsOf: fileURL)
+        guard !data.isEmpty else { throw DeskError.response("不能传输空文件。") }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let encodedName = fileURL.lastPathComponent.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "file.bin"
+        var req = URLRequest(url: baseURL.appending(path: "v1/sessions/\(uuid.uuidString.lowercased())/files"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 120
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        req.setValue(encodedName, forHTTPHeaderField: "X-Desk-File-Name")
+        req.setValue(digest, forHTTPHeaderField: "X-Desk-SHA256")
+        req.setValue(DeskClientInfo.platform, forHTTPHeaderField: "X-Desk-Client-Platform")
+        req.setValue(DeskClientInfo.version, forHTTPHeaderField: "X-Desk-Client-Version")
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        let (respData, response) = try await Self.streamSession.upload(for: req, from: data)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 500
+            let message = (try? JSONDecoder().decode(ServerMessage.self, from: respData))?.message ?? "文件上传失败（\(status)）。"
+            throw DeskError.response(message, status: status)
+        }
+        return try JSONDecoder().decode(DeskTransferredFile.self, from: respData)
+    }
+
+    public func downloadSessionFile(lease: String, fileId: String, destination: URL) async throws {
+        guard let leaseUUID = UUID(uuidString: lease), let fileUUID = UUID(uuidString: fileId) else {
+            throw DeskError.response("文件或会话标识无效。")
+        }
+        var req = URLRequest(url: baseURL.appending(path: "v1/sessions/\(leaseUUID.uuidString.lowercased())/files/\(fileUUID.uuidString.lowercased())"))
+        req.httpMethod = "GET"
+        req.timeoutInterval = 120
+        req.setValue(DeskClientInfo.platform, forHTTPHeaderField: "X-Desk-Client-Platform")
+        req.setValue(DeskClientInfo.version, forHTTPHeaderField: "X-Desk-Client-Version")
+        if !key.isEmpty { req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization") }
+        let (data, response) = try await Self.streamSession.data(for: req)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 500
+            let message = (try? JSONDecoder().decode(ServerMessage.self, from: data))?.message ?? "文件下载失败（\(status)）。"
+            throw DeskError.response(message, status: status)
+        }
+        if let expected = http.value(forHTTPHeaderField: "X-Desk-SHA256")?.lowercased(), !expected.isEmpty {
+            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard actual == expected else {
+                throw DeskError.response("下载文件 SHA-256 校验失败。")
+            }
+        }
+        try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: destination, options: .atomic)
     }
 
     public func sessionStatus(lease: String) async throws -> DeskLease {

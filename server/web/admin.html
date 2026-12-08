@@ -290,6 +290,10 @@
             <label class="check"><input id="org-external" type="checkbox">允许其他组织临时协助</label>
             <label class="check"><input id="org-require-consent" type="checkbox">要求被控端本机确认才允许连接（跨组织临时协助始终要求本机确认）</label>
             <label class="check"><input id="org-require-totp" type="checkbox">要求所有成员启用两步验证</label>
+            <label class="check"><input id="org-allow-clipboard" type="checkbox">允许远控会话双向同步剪贴板（DLP 策略）</label>
+            <label class="check"><input id="org-allow-file-transfer" type="checkbox">允许远控会话双向传输文件（DLP 策略，自动记录 SHA-256 审计）</label>
+            <label for="org-max-file-mb">单文件传输上限（MB，1–500）</label>
+            <input id="org-max-file-mb" type="number" min="1" max="500" value="50" required>
             <div class="actions"><button class="primary">保存设置</button></div>
           </fieldset>
         </form>
@@ -493,6 +497,7 @@
     </dialog>
   </main>
   <footer id="compliance-footer" class="shell compliance-footer">
+    <a href="/mobile">移动端控制工作台</a>
     <a href="/status" target="_blank" rel="noopener">服务运行状态</a>
     <span id="compliance-icp" hidden></span>
     <span id="compliance-psb" hidden></span>

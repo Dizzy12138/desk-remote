@@ -65,7 +65,7 @@ export async function sweepSessions(db, timestamp, bus = null) {
  * @param device      row with id, org_id, name, address, lastSeen, ready, healthReason and, for password methods, password
  * @param method      'assigned' | 'password' | 'assistance' | 'external-assistance'
  */
-export async function startSession(app, { controller, device, method, ip }) {
+export async function startSession(app, { controller, device, method, displayIndex = 0, ip }) {
   const { db, network, now, publishPolicy, bus } = app.desk;
   const temporary = method !== 'assigned';
   const assistance = method === 'assistance' || method === 'external-assistance';
@@ -73,11 +73,26 @@ export async function startSession(app, { controller, device, method, ip }) {
   const status = deviceStatus(device, now());
   if (status !== 'ready') throw unavailable(device, status);
 
-  const orgPolicy = (device.requireHostConsent !== undefined && device.networkShard !== undefined)
-    ? { require_host_consent: device.requireHostConsent, network_shard: device.networkShard }
-    : await one(db, 'SELECT require_host_consent, network_shard FROM organizations WHERE id = $1', [device.org_id]);
+  const orgPolicy = (device.requireHostConsent !== undefined && device.networkShard !== undefined && device.allowClipboard !== undefined)
+    ? {
+      require_host_consent: device.requireHostConsent,
+      network_shard: device.networkShard,
+      allow_clipboard: device.allowClipboard,
+      allow_file_transfer: device.allowFileTransfer,
+      max_file_transfer_mb: device.maxFileTransferMb,
+    }
+    : await one(db, `
+      SELECT require_host_consent, network_shard, allow_clipboard, allow_file_transfer, max_file_transfer_mb
+      FROM organizations WHERE id = $1
+    `, [device.org_id]);
   const requireConsent = Boolean(orgPolicy?.require_host_consent) || method === 'external-assistance';
   const deviceShard = orgPolicy?.network_shard ?? 'default';
+  const capabilities = {
+    clipboard: Boolean(orgPolicy?.allow_clipboard ?? true),
+    fileTransfer: Boolean(orgPolicy?.allow_file_transfer ?? true),
+    maxFileTransferMb: orgPolicy?.max_file_transfer_mb ?? 50,
+  };
+  const displays = Array.isArray(device.displays) ? device.displays : [];
 
   let source = null;
   if (network) {
@@ -123,18 +138,18 @@ export async function startSession(app, { controller, device, method, ip }) {
   const inserted = await db.query(`
     INSERT INTO leases (
       device_id, id, expires, controller_id, temporary, state, method,
-      controller_name, controller_org_id, controller_org_name, source_address, started_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+      controller_name, controller_org_id, controller_org_name, source_address, started_at, display_index
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
     ON CONFLICT (device_id) DO UPDATE SET
       id = excluded.id, expires = excluded.expires, controller_id = excluded.controller_id,
       temporary = excluded.temporary, state = excluded.state, method = excluded.method,
       controller_name = excluded.controller_name, controller_org_id = excluded.controller_org_id,
       controller_org_name = excluded.controller_org_name, source_address = excluded.source_address,
-      started_at = excluded.started_at
-    WHERE leases.expires <= $13
+      started_at = excluded.started_at, display_index = excluded.display_index
+    WHERE leases.expires <= $14
   `, [
     device.id, lease, expires, controller.id, temporary, state, method,
-    controllerLabel, controller.orgId, controllerOrgName, source, requireConsent ? null : issuedAt, issuedAt,
+    controllerLabel, controller.orgId, controllerOrgName, source, requireConsent ? null : issuedAt, displayIndex, issuedAt,
   ]);
   if (!inserted.rowCount) throw issue(409, 'DEVICE_OCCUPIED', '设备正在被控制或等待本机确认');
   await endSessions(db, issuedAt, 'expired');
@@ -165,11 +180,11 @@ export async function startSession(app, { controller, device, method, ip }) {
 
   if (requireConsent) {
     await bus?.emit(`host:${device.id}`, { type: 'consent-requested', lease });
-    return { lease, state: 'pending', expires, deviceID: device.id };
+    return { lease, state: 'pending', expires, deviceID: device.id, displayIndex, displays, capabilities };
   }
   if (!source) {
     await bus?.emit(`host:${device.id}`, { type: 'session-started', lease });
-    return { lease, state: 'active', address: device.address };
+    return { lease, state: 'active', address: device.address, displayIndex, displays, capabilities };
   }
   const pin = pairingPin();
   await db.query(`
@@ -178,7 +193,7 @@ export async function startSession(app, { controller, device, method, ip }) {
       expires = excluded.expires
   `, [device.id, lease, pin, source, expires]);
   await bus?.emit(`host:${device.id}`, { type: 'session-started', lease });
-  return { lease, state: 'active', address: device.address, pin, deviceID: device.id };
+  return { lease, state: 'active', address: device.address, pin, deviceID: device.id, displayIndex, displays, capabilities };
 }
 
 /** Host user approves or rejects a pending incoming connection on the controlled machine. */
@@ -278,6 +293,11 @@ export async function disconnectHostSession(app, { deviceId, orgId, networkShard
     return row;
   });
   if (removed.state === 'active') await publishPolicy(shard);
+  if (app.desk.fileSpoolDir) {
+    const { rm } = await import('node:fs/promises');
+    const { join } = await import('node:path');
+    await rm(join(app.desk.fileSpoolDir, leaseId), { recursive: true, force: true }).catch(() => {});
+  }
   await bus?.emit(`host:${deviceId}`, { type: 'host-disconnected', lease: leaseId });
   await bus?.emit(`lease:${leaseId}`, { type: 'host-disconnected' });
   return { ok: true };
@@ -288,18 +308,33 @@ export async function inspectControllerSession(app, { controllerId, leaseId }) {
   const { db, now } = app.desk;
   const timestamp = now();
   const row = await one(db, `
-    SELECT l.id, l.device_id, l.state, l.expires, d.address, p.pin
-    FROM leases l JOIN devices d ON d.id = l.device_id
+    SELECT l.id, l.device_id, l.state, l.expires, l.display_index AS "displayIndex",
+           d.address, d.displays, p.pin,
+           o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
+           o.max_file_transfer_mb AS "maxFileTransferMb"
+    FROM leases l
+    JOIN devices d ON d.id = l.device_id
+    JOIN organizations o ON o.id = d.org_id
     LEFT JOIN pairing_jobs p ON p.device_id = l.device_id AND p.lease = l.id AND p.expires > $3
     WHERE l.id = $1 AND l.controller_id = $2
   `, [leaseId, controllerId, timestamp]);
   if (row && row.expires > timestamp) {
+    const capabilities = {
+      clipboard: Boolean(row.allowClipboard),
+      fileTransfer: Boolean(row.allowFileTransfer),
+      maxFileTransferMb: row.maxFileTransferMb ?? 50,
+    };
+    const displays = Array.isArray(row.displays) ? row.displays : [];
     if (row.state === 'pending') {
-      return { lease: row.id, state: 'pending', expires: row.expires, deviceID: row.device_id };
+      return {
+        lease: row.id, state: 'pending', expires: row.expires, deviceID: row.device_id,
+        displayIndex: row.displayIndex ?? 0, displays, capabilities,
+      };
     }
     return {
       lease: row.id, state: 'active', address: row.address,
       ...(row.pin ? { pin: row.pin } : {}), deviceID: row.device_id,
+      displayIndex: row.displayIndex ?? 0, displays, capabilities,
     };
   }
   if (row && row.expires <= timestamp) {

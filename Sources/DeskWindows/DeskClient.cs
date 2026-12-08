@@ -21,8 +21,41 @@ internal record Identity(
     string? ControllerServer = null
 );
 
-internal record Device(string Id, string Name, string? Code, string Status, bool Occupied, string? StatusDetail);
-internal record StreamLease(string Lease, string? State, string? Address, string? Pin, long? Expires = null);
+internal record DisplayInfo(int Index, string? Name, int Width, int Height, bool Primary = false)
+{
+    public override string ToString()
+    {
+        string label = string.IsNullOrWhiteSpace(Name) ? $"显示器 {Index + 1}" : Name;
+        return $"{label} ({Width}×{Height}{(Primary ? " · 主屏" : "")})";
+    }
+}
+
+internal record SessionCapabilities(bool Clipboard = true, bool FileTransfer = true, int MaxFileTransferMb = 50);
+internal record ClipboardState(int Sequence, string? Direction, string? Text, bool Unchanged = false);
+internal record TransferredFile(string Id, string Direction, string Name, long Size, string Sha256, long CreatedAt);
+
+internal record Device(
+    string Id,
+    string Name,
+    string? Code,
+    string Status,
+    bool Occupied,
+    string? StatusDetail,
+    bool Unattended = false,
+    DisplayInfo[]? Displays = null
+);
+
+internal record StreamLease(
+    string Lease,
+    string? State,
+    string? Address,
+    string? Pin,
+    long? Expires = null,
+    int DisplayIndex = 0,
+    DisplayInfo[]? Displays = null,
+    SessionCapabilities? Capabilities = null
+);
+
 internal record Pairing(string Lease, string Source, string Pin);
 internal record Assistance(string Code, string Password, long Expires);
 
@@ -33,7 +66,8 @@ internal record HostSessionInfo(
     bool External,
     string Method,
     long? Expires,
-    long? StartedAt
+    long? StartedAt,
+    int DisplayIndex = 0
 )
 {
     internal string DisplayCaller =>
@@ -59,7 +93,18 @@ internal record UpdateInfo(
 );
 
 internal record ControllerApprovalDraft(string Server, string PendingKey, string Code, long Expires, Uri ApprovalUrl);
-internal record HostEventEnvelope(string? Type, LocalDeviceInfo LocalDevice, Pairing? PairingJob);
+
+internal record HostEventEnvelope(
+    string? Type,
+    LocalDeviceInfo LocalDevice,
+    Pairing? PairingJob,
+    string? Lease = null,
+    int? DisplayIndex = null,
+    int? Sequence = null,
+    string? Direction = null,
+    string? FileId = null,
+    string? Name = null
+);
 
 internal static class EnrollmentLink
 {
@@ -104,7 +149,11 @@ internal sealed class DeskClient
     internal const string ClientPlatform = "windows";
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskRemote");
+    internal static readonly string MachineData = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "DeskRemote");
     private static readonly string IdentityFile = Path.Combine(Data, "identity.dpapi");
+    private static readonly string MachineIdentityFile = Path.Combine(MachineData, "host-identity.dpapi");
+    private readonly bool machineScopeOnly;
+
     private static HttpClientHandler CreateHttpHandler() => new()
     {
         AllowAutoRedirect = false,
@@ -135,15 +184,54 @@ internal sealed class DeskClient
     internal bool Registered => Local?.Registered == true && !string.IsNullOrEmpty(Local.DeviceKey);
     internal bool HasController => !string.IsNullOrEmpty(Local?.ControllerKey) && !string.IsNullOrEmpty(ControllerOrigin);
     internal string? HostOrigin => Registered ? Local?.Server : null;
-    internal string? ControllerOrigin => Local?.ControllerServer ?? ( !string.IsNullOrEmpty(Local?.ControllerKey) ? Local?.Server : null );
+    internal string? ControllerOrigin => Local?.ControllerServer ?? (!string.IsNullOrEmpty(Local?.ControllerKey) ? Local?.Server : null);
     internal string? AnyOrigin => HostOrigin ?? ControllerOrigin ?? Installation.ReadManagedPolicy().Server;
 
-    internal DeskClient()
+    internal DeskClient(bool machineScopeOnly = false)
     {
-        if (File.Exists(IdentityFile))
+        this.machineScopeOnly = machineScopeOnly;
+        ReloadIdentity();
+    }
+
+    internal void ReloadIdentity()
+    {
+        Identity? machineHost = TryReadIdentity(MachineIdentityFile, DataProtectionScope.LocalMachine);
+        Identity? userEntry = machineScopeOnly ? null : TryReadIdentity(IdentityFile, DataProtectionScope.CurrentUser);
+
+        if (machineHost is not null && userEntry is not null)
         {
-            var bytes = ProtectedData.Unprotect(File.ReadAllBytes(IdentityFile), null, DataProtectionScope.CurrentUser);
-            Local = JsonSerializer.Deserialize<Identity>(bytes, Json) ?? throw new InvalidDataException("本机登记文件无法读取。");
+            Local = machineHost.Registered
+                ? machineHost with { ControllerKey = userEntry.ControllerKey, ControllerServer = userEntry.ControllerServer }
+                : userEntry;
+        }
+        else
+        {
+            Local = machineHost ?? userEntry;
+        }
+    }
+
+    internal void PromoteHostIdentityToMachineScope()
+    {
+        if (Local is not { Registered: true } current) return;
+        var hostOnly = new Identity(current.Server, current.Id, current.DeviceKey, null, true, null);
+        Directory.CreateDirectory(MachineData);
+        var encrypted = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(hostOnly, Json), null, DataProtectionScope.LocalMachine);
+        string temp = MachineIdentityFile + ".new";
+        File.WriteAllBytes(temp, encrypted);
+        File.Move(temp, MachineIdentityFile, overwrite: true);
+    }
+
+    private static Identity? TryReadIdentity(string path, DataProtectionScope scope)
+    {
+        if (!File.Exists(path)) return null;
+        try
+        {
+            var bytes = ProtectedData.Unprotect(File.ReadAllBytes(path), null, scope);
+            return JsonSerializer.Deserialize<Identity>(bytes, Json);
+        }
+        catch
+        {
+            return null;
         }
     }
 
@@ -257,12 +345,46 @@ internal sealed class DeskClient
 
     private void Save(Identity identity)
     {
-        Directory.CreateDirectory(Data);
-        var bytes = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(identity, Json), null, DataProtectionScope.CurrentUser);
-        var temporary = IdentityFile + ".new";
-        File.WriteAllBytes(temporary, bytes);
-        File.Move(temporary, IdentityFile, overwrite: true);
         Local = identity;
+        if (!machineScopeOnly)
+        {
+            Directory.CreateDirectory(Data);
+            var bytes = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(identity, Json), null, DataProtectionScope.CurrentUser);
+            var temporary = IdentityFile + ".new";
+            File.WriteAllBytes(temporary, bytes);
+            File.Move(temporary, IdentityFile, overwrite: true);
+        }
+        if (identity.Registered)
+        {
+            try
+            {
+                PromoteHostIdentityToMachineScope();
+            }
+            catch
+            {
+                if (machineScopeOnly) throw;
+            }
+        }
+    }
+
+    internal static DisplayInfo[] ScreenInventory()
+    {
+        try
+        {
+            var screens = Screen.AllScreens;
+            if (screens.Length == 0) return [new DisplayInfo(0, "主显示器", 1920, 1080, true)];
+            return screens.Select((scr, idx) => new DisplayInfo(
+                idx,
+                scr.Primary ? "主显示器" : $"显示器 {idx + 1}",
+                Math.Max(1, scr.Bounds.Width),
+                Math.Max(1, scr.Bounds.Height),
+                scr.Primary
+            )).Take(16).ToArray();
+        }
+        catch
+        {
+            return [new DisplayInfo(0, "主显示器", 1920, 1080, true)];
+        }
     }
 
     internal Task<JsonElement> Send(HttpMethod method, string route, string? key = null, object? body = null) =>
@@ -311,12 +433,130 @@ internal sealed class DeskClient
 
     internal async Task<Device[]> Devices() => (await Control(HttpMethod.Get, "v1/devices")).Deserialize<Device[]>(Json) ?? [];
 
-    internal async Task<StreamLease> Acquire(string? id, string code, string password)
+    internal async Task<StreamLease> Acquire(string? id, string code, string password, int displayIndex = 0)
     {
         var payload = id is null
-            ? await Control(HttpMethod.Post, "v1/direct-session", new { code, password })
-            : await Control(HttpMethod.Post, $"v1/devices/{Guid.Parse(id):D}/session");
+            ? await Control(HttpMethod.Post, "v1/direct-session", new { code, password, displayIndex })
+            : await Control(HttpMethod.Post, $"v1/devices/{Guid.Parse(id):D}/session", new { displayIndex });
         return payload.Deserialize<StreamLease>(Json) ?? throw new InvalidDataException("会话未创建。");
+    }
+
+    internal Task SwitchDisplay(string lease, int displayIndex) =>
+        Control(Patch, $"v1/sessions/{Guid.Parse(lease):D}/display", new { displayIndex });
+
+    internal async Task<int> PushClipboard(string lease, string text, bool asHost = false)
+    {
+        string route = $"v1/sessions/{Guid.Parse(lease):D}/clipboard";
+        var res = asHost
+            ? await Host(HttpMethod.Post, route, new { text })
+            : await Control(HttpMethod.Post, route, new { text });
+        return res.GetProperty("sequence").GetInt32();
+    }
+
+    internal async Task<ClipboardState> PullClipboard(string lease, int after = 0, bool asHost = false)
+    {
+        string route = $"v1/sessions/{Guid.Parse(lease):D}/clipboard?after={after}";
+        var res = asHost ? await Host(HttpMethod.Get, route) : await Control(HttpMethod.Get, route);
+        return res.Deserialize<ClipboardState>(Json) ?? new ClipboardState(after, null, null, true);
+    }
+
+    internal async Task<TransferredFile[]> ListSessionFiles(string lease, bool asHost = false)
+    {
+        string route = $"v1/sessions/{Guid.Parse(lease):D}/files";
+        var res = asHost ? await Host(HttpMethod.Get, route) : await Control(HttpMethod.Get, route);
+        return res.GetProperty("files").Deserialize<TransferredFile[]>(Json) ?? [];
+    }
+
+    internal async Task<TransferredFile> UploadSessionFile(string lease, string filePath, bool asHost = false)
+    {
+        var info = new FileInfo(filePath);
+        if (!info.Exists || info.Length == 0)
+            throw new InvalidDataException("请选择有效的非空文件。");
+
+        string origin = asHost
+            ? (HostOrigin ?? throw new InvalidOperationException("本机尚未登记。"))
+            : (ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"));
+        string key = asHost
+            ? (Local?.DeviceKey ?? throw new InvalidOperationException("本机尚未登记。"))
+            : (Local?.ControllerKey ?? throw new InvalidOperationException("请先登录控制端账号。"));
+
+        string shaHex;
+        await using (var hashStream = File.OpenRead(filePath))
+        {
+            byte[] digest = await SHA256.HashDataAsync(hashStream);
+            shaHex = Convert.ToHexString(digest).ToLowerInvariant();
+        }
+
+        await using var bodyStream = File.OpenRead(filePath);
+        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(SecureServer(origin), $"v1/sessions/{Guid.Parse(lease):D}/files"));
+        request.Headers.TryAddWithoutValidation("X-Desk-Client-Platform", ClientPlatform);
+        request.Headers.TryAddWithoutValidation("X-Desk-Client-Version", Installation.Revision);
+        request.Headers.TryAddWithoutValidation("X-Desk-File-Name", Uri.EscapeDataString(info.Name));
+        request.Headers.TryAddWithoutValidation("X-Desk-SHA256", shaHex);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        request.Content = new StreamContent(bodyStream);
+        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+
+        using var response = await StreamHttp.SendAsync(request);
+        var payload = await response.Content.ReadFromJsonAsync<JsonElement>();
+        if (!response.IsSuccessStatusCode)
+        {
+            string? errCode = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("code", out var c) ? c.GetString() : null;
+            string text = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("message", out var m) && m.GetString() is { } msg
+                ? msg : $"文件上传失败（HTTP {(int)response.StatusCode}）。";
+            throw new DeskApiException(text, (int)response.StatusCode, errCode);
+        }
+        return payload.Deserialize<TransferredFile>(Json) ?? throw new InvalidDataException("文件上传响应无效。");
+    }
+
+    internal async Task DownloadSessionFile(string lease, string fileId, string targetPath, bool asHost = false)
+    {
+        string origin = asHost
+            ? (HostOrigin ?? throw new InvalidOperationException("本机尚未登记。"))
+            : (ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"));
+        string key = asHost
+            ? (Local?.DeviceKey ?? throw new InvalidOperationException("本机尚未登记。"))
+            : (Local?.ControllerKey ?? throw new InvalidOperationException("请先登录控制端账号。"));
+
+        using var request = new HttpRequestMessage(HttpMethod.Get,
+            new Uri(SecureServer(origin), $"v1/sessions/{Guid.Parse(lease):D}/files/{Guid.Parse(fileId):D}"));
+        request.Headers.TryAddWithoutValidation("X-Desk-Client-Platform", ClientPlatform);
+        request.Headers.TryAddWithoutValidation("X-Desk-Client-Version", Installation.Revision);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+
+        using var response = await StreamHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new DeskApiException($"文件下载失败（HTTP {(int)response.StatusCode}）。", (int)response.StatusCode);
+        }
+
+        string? expectedSha = response.Headers.TryGetValues("X-Desk-SHA256", out var vals)
+            ? vals.FirstOrDefault()?.Trim().ToLowerInvariant()
+            : null;
+
+        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
+        string tempFile = targetPath + ".part";
+        try
+        {
+            await using (var input = await response.Content.ReadAsStreamAsync())
+            await using (var output = File.Create(tempFile))
+            {
+                await input.CopyToAsync(output);
+            }
+            if (!string.IsNullOrEmpty(expectedSha))
+            {
+                await using var verifyStream = File.OpenRead(tempFile);
+                string actualSha = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream)).ToLowerInvariant();
+                if (actualSha != expectedSha)
+                    throw new InvalidDataException("下载文件 SHA-256 校验不一致，已拒绝保存。");
+            }
+            File.Move(tempFile, targetPath, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(tempFile); } catch { }
+            throw;
+        }
     }
 
     internal async Task<StreamLease> PollSession(string lease) =>
@@ -453,14 +693,16 @@ internal sealed class DeskClient
         }
     }
 
-    internal Task Heartbeat(string? issue, string? address) =>
+    internal Task Heartbeat(string? issue, string? address, bool unattended = false, DisplayInfo[]? displays = null) =>
         Host(HttpMethod.Post, "v1/heartbeat", new
         {
             ready = issue is null,
             address,
             healthReason = issue,
             platform = ClientPlatform,
-            clientVersion = Installation.Revision
+            clientVersion = Installation.Revision,
+            unattended,
+            displays = displays ?? ScreenInventory()
         });
 
     internal Task Complete(string lease) => Control(HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/pairing-complete");

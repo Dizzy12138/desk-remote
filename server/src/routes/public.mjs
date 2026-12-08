@@ -14,7 +14,7 @@ const signupVerificationTtlMs = 30 * 60_000;
 const maxPendingSignupsPerIp = 5;
 
 export const RESERVED_SLUGS = new Set([
-  'default', 'admin', 'api', 'status', 'www', 'mesh', 'derp', 'mail', 'auth', 'billing', 'metrics', 'healthz', 'readyz',
+  'default', 'admin', 'api', 'status', 'mobile', 'www', 'mesh', 'derp', 'mail', 'auth', 'billing', 'metrics', 'healthz', 'readyz',
 ]);
 
 function normalizeHostHeader(raw) {
@@ -50,7 +50,7 @@ export default async function publicRoutes(app) {
     return {
       ok,
       status: ok ? 'operational' : 'degraded',
-      version: '0.9.0',
+      version: '1.0.0',
       productName: app.desk.productName,
       region: app.desk.region,
       allowSelfSignup: app.desk.allowSelfSignup,

@@ -48,7 +48,7 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 | `DESK_PUBLIC_URL` | 对外访问地址，如 `https://desk.example.cn`，用于生成单点登录回调地址与设备登记链接 |
 | `DESK_OIDC_ALLOW_PRIVATE` | 设为 `true` 允许内网身份提供方（仅私有化部署；托管环境要求公网 HTTPS，防止 SSRF） |
 | `DESK_UPDATE_ENABLED` | 是否开启客户端自动更新提示与更新源（默认 `true`，私有化可设 `false`） |
-| `DESK_CLIENT_LATEST_VERSION` / `DESK_CLIENT_MIN_VERSION` | 最新客户端版本与最低兼容版本（默认 `0.8.0` / `0.6.0`；低于最低版本返回 `426 UPGRADE_REQUIRED`） |
+| `DESK_CLIENT_LATEST_VERSION` / `DESK_CLIENT_MIN_VERSION` | 最新客户端版本与最低兼容版本（默认 `1.0.0` / `0.6.0`；低于最低版本返回 `426 UPGRADE_REQUIRED`） |
 | `DESK_MACOS_DOWNLOAD_URL` / `DESK_WINDOWS_DOWNLOAD_URL` | macOS `.pkg` 与 Windows `.msi` 下载地址；配置后服务端自动提供 Sparkle 2.x 更新源 `/v1/client/appcast.xml` |
 | `DESK_SPARKLE_EDDSA_SIGNATURE` / `DESK_MACOS_DOWNLOAD_LENGTH` | 可选，Sparkle 更新包的 EdDSA 签名与字节长度 |
 | `REDIS_URL` / `DESK_REDIS_PREFIX` | 可选，多 Pod 部署时的 Redis 连接串与键前缀（用于跨实例 SSE 实时推送、全集群限流与短缓存；未设置时自动回退进程内内存总线） |
@@ -60,6 +60,7 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 | `DESK_BASE_DOMAIN` | 托管主域名（如 `deskremote.cn`），用于自动识别 `<slug>.deskremote.cn` 组织子域及校验自定义域名 |
 | `DESK_BILLING_WEBHOOK_SECRET` | 计费系统回调 `POST /v1/platform/billing/webhooks` 的 HMAC-SHA256 签名密钥 |
 | `DESK_REGION` / `DESK_ICP_NUMBER` / `DESK_PSB_NUMBER` | 区域标识（`cn` / `global`）及中国大陆区页脚自动展示的 ICP 备案号、公安联网备案号 |
+| `DESK_FILE_SPOOL_DIR` | 可选，活跃远控会话文件传输的临时中转目录（会话断开或超时时立即自动销毁） |
 
 > 0.7.0 起服务端改用 PostgreSQL，旧版 `local/desk.sqlite` 数据不会自动迁移，试点设备需重新登记。
 
@@ -81,6 +82,13 @@ curl -sX POST https://desk.example.org/v1/platform/organizations \
 - **套餐、配额与宽限期保护**：内置 `trial`（14 天试用 + 3 天宽限期，10 设备 / 5 成员 / 3 并发会话）、`starter`、`business`、`enterprise` 与 `standard` 套餐，按套餐与组织级覆盖强制执行设备数、成员数、并发会话上限及 SSO / 审计导出 / 自定义域名功能开关。**到期进入宽限期（`grace`）时仅提示续费并暂停新设备登记，不中断已有远控连接**；超过宽限期（`expired`）自动回收会话并阻断新建连接。
 - **平台运营台、账单导出与计费 Webhook**：用 `DESK_ADMIN_KEY` 登录 `/admin#platform` 可可视化调整各组织套餐、配额、到期日、Headscale 分片并一键导出月度账单 CSV（`GET /v1/platform/billing/export`）；租户可在「活动记录」一键导出会话与审计 CSV（防公式注入转义）；外部计费系统通过 HMAC-SHA256 签名的幂等接口 `POST /v1/platform/billing/webhooks` 自动同步续费、升降级与停用。
 - **专属域名、状态页与合规文档**：支持 `<slug>.<DESK_BASE_DOMAIN>` 子域与客户自定义域名自动识别组织与 SSO 入口；公开状态页 `/status` 实时展示当前区域组件健康度与备案信息。开源许可证清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)，中国大陆区 ICP / 跨境边界与等保 2.0 技术控制项映射见 [`docs/compliance-cn-icp-mlps.md`](docs/compliance-cn-icp-mlps.md)。
+
+### 无人值守服务、多显示器切换、剪贴板/文件传输 DLP 与移动工作台（H6 · 1.0）
+
+- **Windows 开机无人值守服务（`DeskRemoteHost`）**：MSI 安装包默认安装 `LocalSystem` 系统服务 `DeskRemoteHost`（`Desk Remote.exe --host-service`，单文件 EXE 也可在界面一键启用）。开机未登录前自动接入组网并在当前物理/控制台会话（`winsta0\default`）内拉起画面采集，完整支持**登录界面、锁屏界面与 UAC 权限提升弹窗**远控；用户登录后的托盘程序自动切换为连接确认、一键断开与控制端界面。
+- **多显示器识别与会话内实时切屏**：macOS 与 Windows 被控端自动上报显示器列表（分辨率、主副屏标识），控制端（桌面与移动端）可在会话进行中随时通过 `PATCH /v1/sessions/:id/display` 实时切换远端屏幕。
+- **双向剪贴板同步与 SHA-256 安全文件传输（DLP 策略管控）**：仅限当前活跃会话的参与双方读写剪贴板（`GET/POST /v1/sessions/:id/clipboard`）与流式收发文件（`GET/POST /v1/sessions/:id/files`，强制文件名安全净化、端到端 SHA-256 校验与 `session.file-transfer` 审计留痕，会话结束立即清理中转文件）。组织管理员可在「组织设置」独立开关 `allowClipboard`、`allowFileTransfer` 并配置单文件上限 `maxFileTransferMb`（1–500 MB）。
+- **移动端远控工作台（`/mobile` PWA）**：手机与平板浏览器打开 `/mobile`（可添加到主屏幕），使用成员账号登录后自动签发个人移动控制端身份（`POST /v1/me/mobile-controller`），支持授权设备直连、9 位设备码连接、远端切屏、双向剪贴板、文件上传下载及一键唤起 Moonlight 画面。
 
 ### 人员、角色与登录
 

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2357de">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Desk Remote · 移动控制工作台</title>
+  <link rel="icon" href="/admin/desk-remote-mark.png" type="image/png">
+  <link rel="manifest" href="/mobile/manifest.webmanifest">
+  <link rel="stylesheet" href="/admin/style.css">
+  <script type="module" src="/mobile/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="mobile-shell bar">
+      <a class="brand" href="/mobile"><img src="/admin/desk-remote-mark.png" width="32" height="32" alt=""><span>Desk Remote 移动端</span></a>
+      <div id="mobile-user-box" class="user-box end" hidden>
+        <span id="mobile-identity" class="identity"></span>
+        <button id="mobile-sign-out" type="button" class="quiet">退出</button>
+      </div>
+    </div>
+  </header>
+  <main class="mobile-shell">
+    <p id="mobile-message" class="message" aria-live="polite" hidden></p>
+
+    <div id="mobile-login-wrap" class="login-wrap" hidden>
+      <form id="mobile-sign-in" class="surface login">
+        <h1>登录移动控制端</h1>
+        <p>使用成员账号直接发起设备远控、多显示器切换、剪贴板同步与文件收发。</p>
+        <label for="mobile-org">组织标识</label>
+        <input id="mobile-org" autocomplete="organization" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="例如：acme" required>
+        <p id="mobile-org-hint" class="hint" hidden></p>
+        <label for="mobile-email">邮箱</label>
+        <input id="mobile-email" type="email" autocomplete="username" maxlength="254" required>
+        <label for="mobile-password">密码</label>
+        <input id="mobile-password" type="password" autocomplete="current-password" required>
+        <div id="mobile-totp-field" class="field" hidden>
+          <label for="mobile-totp">两步验证码</label>
+          <input id="mobile-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6 位数字验证码">
+        </div>
+        <button class="primary">登录并启用移动控制</button>
+      </form>
+    </div>
+
+    <div id="mobile-workspace" class="mobile-stack" hidden>
+      <section id="mobile-session-card" class="surface mobile-card mobile-session-live" hidden>
+        <div class="section-heading">
+          <div>
+            <h2 id="session-title">远控会话进行中</h2>
+            <p id="session-subtitle"></p>
+          </div>
+          <button id="session-disconnect" type="button" class="mobile-danger">断开远控</button>
+        </div>
+
+        <dl id="session-facts" class="facts"></dl>
+
+        <div class="actions">
+          <a id="session-moonlight-link" class="btn-link primary" href="moonlight://" hidden>在 Moonlight App 中打开画面</a>
+        </div>
+
+        <div id="session-display-panel" class="field" hidden>
+          <label for="mobile-display-select">切换远端显示器</label>
+          <select id="mobile-display-select"></select>
+        </div>
+
+        <div id="session-clipboard-panel" class="field" hidden>
+          <label for="mobile-clipboard-text">双向剪贴板同步</label>
+          <textarea id="mobile-clipboard-text" class="mobile-textarea" maxlength="262144" placeholder="在此粘贴要发送到远端电脑的文本，或拉取远端剪贴板内容"></textarea>
+          <div class="actions">
+            <button id="clipboard-push" type="button" class="primary">发送到远端</button>
+            <button id="clipboard-pull" type="button" class="secondary">拉取远端剪贴板</button>
+          </div>
+        </div>
+
+        <div id="session-files-panel" class="field" hidden>
+          <label for="mobile-file-input">会话安全文件传输（SHA-256 校验）</label>
+          <p id="mobile-file-hint" class="hint"></p>
+          <div class="actions">
+            <input id="mobile-file-input" type="file">
+            <button id="file-upload-btn" type="button" class="primary">发送文件</button>
+            <button id="file-refresh-btn" type="button" class="secondary">刷新文件列表</button>
+          </div>
+          <ul id="mobile-file-list" class="mobile-file-list"></ul>
+        </div>
+      </section>
+
+      <section class="surface mobile-card">
+        <div class="section-heading">
+          <div>
+            <h2>我的授权设备</h2>
+            <p>点选在线设备即可直接发起远控会话。</p>
+          </div>
+          <button id="mobile-refresh-devices" type="button" class="secondary">刷新</button>
+        </div>
+        <div id="mobile-device-list" class="mobile-device-list"></div>
+      </section>
+
+      <section class="surface mobile-card">
+        <h2>通过设备码连接</h2>
+        <form id="mobile-code-form" class="field">
+          <label for="mobile-code">九位设备码</label>
+          <input id="mobile-code" inputmode="numeric" placeholder="123 456 789" maxlength="15" required>
+          <label for="mobile-conn-password">连接密码或一次性协助密码</label>
+          <input id="mobile-conn-password" type="password" autocomplete="off" required>
+          <p class="hint">自动识别长期连接密码与跨组织一次性临时协助密码。</p>
+          <button class="primary">发起远控连接</button>
+        </form>
+      </section>
+    </div>
+  </main>
+  <footer class="mobile-shell compliance-footer">
+    <a href="/admin">管理后台</a>
+    <a href="/status" target="_blank" rel="noopener">服务运行状态</a>
+  </footer>
+</body>
+</html>

@@ -59,6 +59,10 @@ final class ControllerModel {
     private(set) var loading = false
     private(set) var loaded = false
     private(set) var activeDevice: String?
+    private(set) var activeLease: String?
+    private(set) var activeDisplays: [DeskDisplayInfo] = []
+    private(set) var selectedDisplayIndex: Int = 0
+    private(set) var activeCapabilities: DeskSessionCapabilities?
     private(set) var busy = false
     private(set) var waitingConsentLease: String?
     private(set) var connectionStage: String?
@@ -67,6 +71,7 @@ final class ControllerModel {
 
     @ObservationIgnored private var player: Process?
     @ObservationIgnored private var renewal: Task<Void, Never>?
+    @ObservationIgnored private var lastClipboardSequence = 0
 
     init(settings: ControllerSettings? = ControllerSettings.load()) {
         self.settings = settings
@@ -194,6 +199,50 @@ final class ControllerModel {
         }
     }
 
+    func switchRemoteDisplay(_ index: Int) async {
+        guard let lease = activeLease, let settings, index != selectedDisplayIndex else { return }
+        do {
+            let api = try DeskAPI(server: settings.server, key: settings.key)
+            try await api.switchDisplay(lease: lease, displayIndex: index)
+            selectedDisplayIndex = index
+        } catch {
+            sessionError = error.localizedDescription
+        }
+    }
+
+    func pushLocalClipboard(text: String) async throws {
+        guard let lease = activeLease, let settings else { return }
+        let api = try DeskAPI(server: settings.server, key: settings.key)
+        lastClipboardSequence = try await api.pushClipboard(lease: lease, text: text)
+    }
+
+    func pullRemoteClipboard() async throws -> String? {
+        guard let lease = activeLease, let settings else { return nil }
+        let api = try DeskAPI(server: settings.server, key: settings.key)
+        let state = try await api.pullClipboard(lease: lease, after: lastClipboardSequence)
+        if state.unchanged == true { return nil }
+        lastClipboardSequence = state.sequence
+        return state.text
+    }
+
+    func sendFileToRemote(_ fileURL: URL) async throws -> DeskTransferredFile {
+        guard let lease = activeLease, let settings else { throw DeskError.response("当前没有激活的远控会话。") }
+        let api = try DeskAPI(server: settings.server, key: settings.key)
+        return try await api.uploadSessionFile(lease: lease, fileURL: fileURL)
+    }
+
+    func downloadLatestRemoteFile(into directory: URL) async throws -> URL? {
+        guard let lease = activeLease, let settings else { return nil }
+        let api = try DeskAPI(server: settings.server, key: settings.key)
+        let files = try await api.listSessionFiles(lease: lease)
+        guard let remote = files.first(where: { $0.direction == "host-to-controller" }) ?? files.first else {
+            return nil
+        }
+        let target = directory.appending(path: remote.name.replacingOccurrences(of: "/", with: "_"))
+        try await api.downloadSessionFile(lease: lease, fileId: remote.id, destination: target)
+        return target
+    }
+
     private func startConnection(quality: StreamQuality, deviceID: String? = nil,
                                  acquire: (DeskAPI) async throws -> DeskLease) async {
         guard !busy, activeDevice == nil, monitorError == nil, !forceUpdateRequired, let settings else { return }
@@ -243,7 +292,12 @@ final class ControllerModel {
                 }
                 try process.run()
                 player = process
+                lastClipboardSequence = 0
                 activeDevice = session.deviceID ?? deviceID
+                activeLease = session.lease
+                activeDisplays = session.displays ?? []
+                selectedDisplayIndex = session.displayIndex ?? 0
+                activeCapabilities = session.capabilities
                 keepAlive(api: api, lease: session.lease)
             } catch {
                 try? await api.release(session.lease)
@@ -326,6 +380,10 @@ final class ControllerModel {
         try? await api.release(lease)
         player = nil
         activeDevice = nil
+        activeLease = nil
+        activeDisplays = []
+        selectedDisplayIndex = 0
+        activeCapabilities = nil
         await refresh()
     }
 

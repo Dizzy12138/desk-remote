@@ -1,0 +1,17 @@
+{
+  "name": "Desk Remote 移动控制端",
+  "short_name": "Desk Remote",
+  "description": "面向手机与平板的 Desk Remote 移动远控工作台：设备连接、多屏切换、剪贴板同步与安全文件传输。",
+  "start_url": "/mobile",
+  "scope": "/mobile",
+  "display": "standalone",
+  "background_color": "#f3f5fa",
+  "theme_color": "#2357de",
+  "icons": [
+    {
+      "src": "/admin/desk-remote-mark.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

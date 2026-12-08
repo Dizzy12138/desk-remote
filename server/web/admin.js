@@ -654,8 +654,13 @@ function details(device) {
   byID('detail-title').textContent = device.name;
   const platformLabel = device.platform === 'macos' ? 'macOS' : device.platform === 'windows' ? 'Windows' : (device.platform ?? '');
   const versionText = [platformLabel, device.clientVersion].filter(Boolean).join(' ') || '—';
+  const displayCount = Array.isArray(device.displays) && device.displays.length
+    ? `${device.displays.length} 台（${device.displays.map(d => `${d.name || `#${d.index + 1}`} ${d.width}×${d.height}`).join('、')}）`
+    : '默认主屏';
   const fields = [
     ['设备码', device.code ?? '—'], ['状态', deviceStatus(device)[0]], ['客户端版本', versionText],
+    ['无人值守服务', device.unattended ? '已启用（支持锁屏与 UAC）' : '仅登录会话'],
+    ['显示器', displayCount],
     ['注册时间', displayDate(device.registeredAt)], ['私网地址', device.address ?? '等待组网'], ['最近心跳', displayDate(device.lastSeen)],
   ];
   byID('detail-fields').replaceChildren(...fields.flatMap(([label, value]) => [node('dt', label), node('dd', value)]));
@@ -1083,6 +1088,9 @@ async function refreshSettings() {
   byID('org-external').checked = Boolean(organization.allowExternalAssistance);
   byID('org-require-consent').checked = Boolean(organization.requireHostConsent);
   byID('org-require-totp').checked = Boolean(organization.requireTotp);
+  byID('org-allow-clipboard').checked = organization.allowClipboard !== false;
+  byID('org-allow-file-transfer').checked = organization.allowFileTransfer !== false;
+  byID('org-max-file-mb').value = String(organization.maxFileTransferMb ?? 50);
 
   byID('billing-email').value = billing.organization.billingEmail ?? '';
   byID('billing-custom-domain').value = billing.organization.customDomain ?? '';
@@ -1125,6 +1133,9 @@ byID('organization-form').addEventListener('submit', event => {
     await request('/v1/admin/organization', 'PATCH', {
       name: byID('org-name').value.trim(), allowExternalAssistance: byID('org-external').checked,
       requireHostConsent: byID('org-require-consent').checked, requireTotp: byID('org-require-totp').checked,
+      allowClipboard: byID('org-allow-clipboard').checked,
+      allowFileTransfer: byID('org-allow-file-transfer').checked,
+      maxFileTransferMb: Number(byID('org-max-file-mb').value) || 50,
     });
     await refreshSettings();
     if (mode === 'account') {

@@ -155,13 +155,30 @@ export default async function hostRoutes(app) {
           healthReason: { type: ['string', 'null'], enum: [...hostHealthReasons.keys(), null] },
           platform: { type: ['string', 'null'], enum: ['macos', 'windows', null] },
           clientVersion: { type: ['string', 'null'], maxLength: 40 },
+          unattended: { type: 'boolean' },
+          displays: {
+            type: 'array',
+            maxItems: 16,
+            items: {
+              type: 'object',
+              required: ['index', 'name', 'width', 'height', 'primary'],
+              additionalProperties: false,
+              properties: {
+                index: { type: 'integer', minimum: 0, maximum: 15 },
+                name: { type: 'string', minLength: 1, maxLength: 80 },
+                width: { type: 'integer', minimum: 1, maximum: 32768 },
+                height: { type: 'integer', minimum: 1, maximum: 32768 },
+                primary: { type: 'boolean' },
+              },
+            },
+          },
         },
       },
     },
   }, async request => {
     const credential = bearer(request);
     if (!credential) throw issue(401, 'DEVICE_UNAUTHORIZED', '设备密钥无效');
-    const { ready, address, healthReason, platform } = request.body;
+    const { ready, address, healthReason, platform, unattended, displays } = request.body;
     const rawVersion = request.body.clientVersion ?? request.headers['x-desk-client-version'] ?? null;
     const clientVersion = typeof rawVersion === 'string' && validSemver(rawVersion.trim()) ? rawVersion.trim() : null;
     if ((request.body.clientVersion != null && !validSemver(request.body.clientVersion)) ||
@@ -173,9 +190,20 @@ export default async function hostRoutes(app) {
     const credentialHash = hash(credential);
     const result = await db.query(`
       UPDATE devices d SET last_seen = $1, ready = $2, address = COALESCE($3, d.address), health_reason = $4,
-        platform = COALESCE($5, d.platform), client_version = COALESCE($6, d.client_version)
-      FROM organizations o WHERE o.id = d.org_id AND d.credential = $7 AND NOT d.disabled AND NOT o.disabled
-    `, [now(), ready, address === undefined ? null : address ?? '', healthReason ?? null, resolvedPlatform, clientVersion, credentialHash]);
+        platform = COALESCE($5, d.platform), client_version = COALESCE($6, d.client_version),
+        unattended = COALESCE($7, d.unattended), displays = COALESCE($8::jsonb, d.displays)
+      FROM organizations o WHERE o.id = d.org_id AND d.credential = $9 AND NOT d.disabled AND NOT o.disabled
+    `, [
+      now(),
+      ready,
+      address === undefined ? null : address ?? '',
+      healthReason ?? null,
+      resolvedPlatform,
+      clientVersion,
+      unattended ?? null,
+      displays === undefined ? null : JSON.stringify(displays),
+      credentialHash,
+    ]);
     if (!result.rowCount) {
       if (await one(db, 'SELECT 1 FROM devices WHERE credential = $1', [credentialHash])) {
         throw issue(403, 'DEVICE_DISABLED', '设备已暂停');
@@ -196,7 +224,8 @@ export async function loadLocalDeviceSnapshot(app, host) {
   `, [host.id]);
   const lease = await one(db, `
     SELECT id, state, method, controller_name AS "controllerName", controller_org_id AS "controllerOrgId",
-           controller_org_name AS "controllerOrgName", expires, started_at AS "startedAt"
+           controller_org_name AS "controllerOrgName", expires, started_at AS "startedAt",
+           display_index AS "displayIndex"
     FROM leases WHERE device_id = $1 AND expires > $2
   `, [host.id, timestamp]);
   const status = deviceStatus(device, timestamp);
@@ -212,7 +241,9 @@ export async function loadLocalDeviceSnapshot(app, host) {
     statusDetail: deviceStatusDetail(device, status),
     healthReason: status === 'unavailable' ? device.healthReason : null,
     pendingSession: lease?.state === 'pending' ? { ...summary, expires: lease.expires } : null,
-    activeSession: lease?.state === 'active' ? { ...summary, startedAt: lease.startedAt } : null,
+    activeSession: lease?.state === 'active'
+      ? { ...summary, startedAt: lease.startedAt, displayIndex: lease.displayIndex ?? 0 }
+      : null,
   };
 }
 
