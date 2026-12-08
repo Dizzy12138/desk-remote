@@ -15,6 +15,7 @@
       <nav id="navigation" aria-label="管理导航" hidden>
         <a class="active" href="#devices">设备管理</a>
         <a href="#controllers">控制端</a>
+        <a href="#activity">活动记录</a>
       </nav>
       <button id="sign-out" class="quiet end" hidden>退出</button>
     </div>
@@ -98,6 +99,24 @@
               <tbody id="controller-rows"></tbody>
             </table>
           </div>
+        </div>
+      </section>
+      <section id="activity">
+        <h2>活动记录</h2>
+        <p>最近的远程会话与管理操作。跨组织协助会同时记录在双方组织。</p>
+        <h3>远程会话</h3>
+        <div class="surface scroll">
+          <table>
+            <thead><tr><th>开始时间</th><th>设备</th><th>控制端</th><th>方式</th><th>结束时间</th><th>结束原因</th></tr></thead>
+            <tbody id="session-rows"></tbody>
+          </table>
+        </div>
+        <h3>管理审计</h3>
+        <div class="surface scroll">
+          <table>
+            <thead><tr><th>时间</th><th>操作者</th><th>操作</th><th>对象</th><th>来源 IP</th></tr></thead>
+            <tbody id="audit-rows"></tbody>
+          </table>
         </div>
       </section>
     </div>

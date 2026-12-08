@@ -1,0 +1,21 @@
+{
+  "name": "desk-remote-server",
+  "version": "0.7.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "migrate": "node server.mjs migrate",
+    "test": "node --test --test-concurrency=1 \"test/*.test.mjs\"",
+    "openapi": "node scripts/export-openapi.mjs"
+  },
+  "dependencies": {
+    "@fastify/rate-limit": "^10.3.0",
+    "@fastify/swagger": "^9.9.6",
+    "fastify": "^5.12.8",
+    "pg": "^8.23.1"
+  }
+}

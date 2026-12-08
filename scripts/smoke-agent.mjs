@@ -7,8 +7,10 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { createRequire } from 'node:module';
 import { createDeskServer } from '../server/server.mjs';
 
+const pg = createRequire(new URL('../server/package.json', import.meta.url))('pg');
 const run = promisify(execFile);
 const executable = process.argv[2];
 if (!executable) throw new Error('用法：node scripts/smoke-agent.mjs ./local/desk-agent');
@@ -16,15 +18,26 @@ const admin = randomBytes(32).toString('hex');
 const directory = await mkdtemp(join(tmpdir(), 'desk-agent-smoke-'));
 const statePath = join(directory, 'state.json');
 const configPath = join(directory, 'Desk Enrollment.json');
-const server = createDeskServer({ databasePath: ':memory:', adminKey: admin });
+// Throwaway database on the PostgreSQL server at DATABASE_URL (default: local development container).
+const databaseBase = process.env.DATABASE_URL ?? 'postgres://desk:desk@127.0.0.1:5432/desk';
+const databaseName = `desk_smoke_${randomBytes(6).toString('hex')}`;
+async function maintenance(sql) {
+  const client = new pg.Client({ connectionString: databaseBase });
+  await client.connect();
+  try { await client.query(sql); } finally { await client.end(); }
+}
+await maintenance(`CREATE DATABASE ${databaseName}`);
+const databaseUrl = new URL(databaseBase);
+databaseUrl.pathname = `/${databaseName}`;
+const app = await createDeskServer({ databaseUrl: databaseUrl.toString(), adminKey: admin });
+const server = app.server;
 const sunshine = createServer((request, response) => {
   assert.equal(request.url, '/serverinfo');
   response.end('<root><hostname>Smoke Mac</hostname><appversion>7.1</appversion></root>');
 });
 const close = server => new Promise(resolve => server.close(resolve));
 try {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await app.listen({ port: 0, host: '127.0.0.1' });
   const address = `http://127.0.0.1:${server.address().port}`;
   const headers = { authorization: `Bearer ${admin}` };
   const inviteResponse = await fetch(`${address}/v1/invitations`, { method: 'POST', headers });
@@ -99,6 +112,7 @@ try {
   console.log('通过：原有注册和心跳、同包登记两台 Mac、升级保留原设备 ID。');
 } finally {
   if (sunshine.listening) await close(sunshine);
-  if (server.listening) await close(server);
+  await app.close();
+  await maintenance(`DROP DATABASE IF EXISTS ${databaseName} WITH (FORCE)`);
   await rm(directory, { recursive: true, force: true });
 }

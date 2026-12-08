@@ -1,6 +1,17 @@
 const networkIP = /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/;
 export const nodeTag = (role, id) => `tag:desk-${role}-${id}`;
 
+/**
+ * Headscale-backed NetworkProvider.
+ *
+ * Interface used by the server:
+ *   server: string                                     public coordination URL
+ *   publish(tags, assignments, controllerTag): Promise  replace the access policy
+ *   nodes(): Promise<Node[]>
+ *   address(nodes, tag): string | null                  tailnet IPv4 of the single online node with `tag`
+ *   enroll(tag): Promise<{ server, key }>               one-time pre-auth key bound to `tag`
+ *   removeNodes(tag): Promise<number>                   delete nodes carrying `tag`
+ */
 export function headscaleFromEnvironment(environment) {
   const { DESK_HEADSCALE_URL: server, DESK_HEADSCALE_API_KEY: apiKey } = environment;
   if (!server && !apiKey) return null;
@@ -50,6 +61,12 @@ export function headscaleFromEnvironment(environment) {
       const key = result.preAuthKey?.key;
       if (!key) throw new Error('Headscale 没有返回入网凭据。');
       return { server: origin.origin, key };
+    },
+    async removeNodes(tag) {
+      const { nodes } = await call('node');
+      const matched = (nodes ?? []).filter(node => node.tags?.includes(tag));
+      for (const node of matched) await call(`node/${encodeURIComponent(node.id)}`, 'DELETE');
+      return matched.length;
     },
   };
 }
