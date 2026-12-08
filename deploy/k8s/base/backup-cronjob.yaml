@@ -21,7 +21,7 @@ spec:
             runAsNonRoot: true
           containers:
             - name: pg-backup
-              image: ghcr.io/dizzy12138/desk-remote-server:0.8.0
+              image: ghcr.io/dizzy12138/desk-remote-server:0.9.0
               command: ["/app/scripts/backup-db.sh"]
               env:
                 - name: DESK_BACKUP_DIR

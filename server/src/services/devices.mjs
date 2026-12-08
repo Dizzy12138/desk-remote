@@ -2,6 +2,7 @@ import { all, isUniqueViolation, one } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
 import { accessCode, durations } from '../util.mjs';
+import { assertCanEnrollDevice } from './billing.mjs';
 
 export const hostHealthReasons = new Map([
   ['network', '等待组网'],
@@ -39,13 +40,9 @@ export function unavailable(device, status) {
   return issue(409, 'DEVICE_UNAVAILABLE', deviceStatusDetail(device, status), { reason: deviceStatusReason(device, status) });
 }
 
-/** Inserts a device with a globally unique 9-digit access code, enforcing the organization's device limit. */
+/** Inserts a device with a globally unique 9-digit access code, enforcing the organization's device limit & subscription state. */
 export async function insertDevice(client, { id, orgId, name, address, credential }, timestamp) {
-  const org = await one(client, 'SELECT device_limit FROM organizations WHERE id = $1 FOR UPDATE', [orgId]);
-  if (org?.device_limit != null) {
-    const { count } = await one(client, 'SELECT COUNT(*)::int AS count FROM devices WHERE org_id = $1', [orgId]);
-    if (count >= org.device_limit) throw issue(403, 'DEVICE_LIMIT_REACHED', '组织设备数量已达到套餐上限');
-  }
+  await assertCanEnrollDevice(client, orgId, timestamp);
   for (let attempt = 0; ; attempt++) {
     await client.query('SAVEPOINT insert_device');
     try {

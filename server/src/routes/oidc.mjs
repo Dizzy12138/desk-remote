@@ -3,6 +3,7 @@ import { adminActor, audit } from '../audit.mjs';
 import { one, transaction } from '../db.mjs';
 import { DeskError, issue } from '../errors.mjs';
 import { assertSafeUrl } from '../providers/oidc.mjs';
+import { assertPlanFeature } from '../services/billing.mjs';
 import { durations } from '../util.mjs';
 import { startWebSession } from './account.mjs';
 import { insertUser, normalizeEmail } from './users.mjs';
@@ -133,6 +134,9 @@ export default async function oidcRoutes(app) {
   }, async request => {
     const context = await adminContext(app, request, 'sso');
     const { enabled = true, issuer, clientId, clientSecret, allowedDomains = [], autoCreateRole = null } = request.body;
+    if (enabled) {
+      await assertPlanFeature(db, context.orgId, 'sso', '企业单点登录 (SSO)', now());
+    }
     await assertSafeUrl(issuer, { allowPrivate: app.desk.oidcAllowPrivate });
     await oidc.discover(issuer);
     await transaction(db, async client => {

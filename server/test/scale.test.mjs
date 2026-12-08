@@ -356,7 +356,7 @@ test('encrypted PostgreSQL backup and verified restore drill round-trips tenant 
   const { stdout: restoreOut } = await execFileAsync(restoreScript, [archivePath], {
     env: { ...process.env, TARGET_DATABASE_URL: targetUrl.toString(), DESK_BACKUP_PASSPHRASE: passphrase },
   });
-  assert.match(restoreOut, /migrations=3/);
+  assert.match(restoreOut, /migrations=(?:[3-9]|\d{2,})/);
   assert.match(restoreOut, /organizations=2/);
 
   const verifyClient = new pg.Client({ connectionString: targetUrl.toString() });

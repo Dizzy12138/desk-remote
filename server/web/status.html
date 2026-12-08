@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Desk Remote 服务状态</title>
+  <link rel="icon" href="/admin/desk-remote-mark.png" type="image/png">
+  <link rel="stylesheet" href="/admin/style.css">
+  <script type="module" src="/status/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="shell bar">
+      <a class="brand" href="/status"><img src="/admin/desk-remote-mark.png" width="34" height="34" alt=""><span id="status-product">Desk Remote</span></a>
+      <div class="end actions">
+        <span id="status-region" class="status">区域：—</span>
+        <a class="secondary btn-link" href="/admin">进入管理后台</a>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <div class="section-heading">
+      <div>
+        <h1>服务运行状态</h1>
+        <p>实时展示当前独立部署区域的协调服务、数据库、推送总线与组网控制面可用性（每 30 秒自动刷新）。</p>
+      </div>
+      <div class="actions">
+        <button id="refresh-status" class="secondary" type="button">立即刷新</button>
+      </div>
+    </div>
+
+    <div id="overall-banner" class="credential status-banner">正在检测服务状态…</div>
+
+    <dl class="fleet-summary status-grid" aria-label="核心组件状态">
+      <div><dt>协调 API 服务</dt><dd id="comp-api">—</dd></div>
+      <div><dt>PostgreSQL 数据库</dt><dd id="comp-db">—</dd></div>
+      <div><dt>实时推送集群总线</dt><dd id="comp-bus">—</dd></div>
+      <div><dt>Headscale 组网控制面</dt><dd id="comp-mesh">—</dd></div>
+    </dl>
+
+    <div class="surface form-panel status-meta">
+      <dl class="facts">
+        <div><dt>服务版本</dt><dd id="meta-version">—</dd></div>
+        <div><dt>数据驻留区域</dt><dd id="meta-region">—</dd></div>
+        <div><dt>自助试用开通</dt><dd id="meta-signup">—</dd></div>
+        <div><dt>最近检测时间</dt><dd id="meta-checked">—</dd></div>
+      </dl>
+    </div>
+  </main>
+  <footer id="compliance-footer" class="shell compliance-footer" hidden></footer>
+</body>
+</html>

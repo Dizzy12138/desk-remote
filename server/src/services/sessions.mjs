@@ -4,6 +4,7 @@ import { one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
 import { durations, pairingPin } from '../util.mjs';
+import { assertCanStartSession } from './billing.mjs';
 import { deviceStatus, networkTag, unavailable } from './devices.mjs';
 
 const revoked = () => issue(403, 'ACCESS_REVOKED', '该设备的访问权限已撤销');
@@ -19,7 +20,7 @@ export async function endSessions(db, timestamp, reason) {
   `, [timestamp, reason]);
 }
 
-/** Expires lapsed leases and pending consent requests. Returns true when the network policy may have changed. */
+/** Expires lapsed leases, pending consent requests, and hard-expired subscriptions. Returns true when policy may have changed. */
 export async function sweepSessions(db, timestamp, bus = null) {
   const expiredRows = await transaction(db, async client => {
     await client.query(`
@@ -27,14 +28,28 @@ export async function sweepSessions(db, timestamp, bus = null) {
         end_reason = CASE WHEN l.state = 'pending' THEN 'consent-timeout' ELSE 'expired' END
       FROM leases l WHERE l.id = h.id AND h.ended_at IS NULL AND l.expires <= $1
     `, [timestamp]);
-    const rows = (await client.query(`
+    const lapsedRows = (await client.query(`
       DELETE FROM leases WHERE expires <= $1 RETURNING id, device_id, state
     `, [timestamp])).rows;
     await endSessions(client, timestamp, 'expired');
-    await client.query('DELETE FROM pairing_jobs WHERE expires <= $1', [timestamp]);
+
+    const subExpiredRows = (await client.query(`
+      DELETE FROM leases l USING devices d, organizations o
+      WHERE d.id = l.device_id AND o.id = d.org_id AND (
+        (o.expires_at IS NOT NULL AND COALESCE(o.grace_until, o.expires_at) <= $1)
+        OR (o.billing_status = 'canceled' AND (o.expires_at IS NULL OR o.expires_at <= $1))
+      )
+      RETURNING l.id, l.device_id, l.state
+    `, [timestamp])).rows;
+    if (subExpiredRows.length) {
+      await endSessions(client, timestamp, 'subscription-expired');
+    }
+
+    await client.query('DELETE FROM pairing_jobs WHERE expires <= $1 OR NOT EXISTS (SELECT 1 FROM leases l WHERE l.id = pairing_jobs.lease)', [timestamp]);
     await client.query('DELETE FROM network_admissions WHERE expires <= $1', [timestamp]);
     await client.query('DELETE FROM connection_attempts WHERE window_ends <= $1', [timestamp]);
-    return rows;
+    await client.query('DELETE FROM signup_verifications WHERE expires <= $1', [timestamp]);
+    return [...lapsedRows, ...subExpiredRows];
   });
   for (const row of expiredRows) {
     await bus?.emit(`host:${row.device_id}`, { type: 'session-expired', lease: row.id });
@@ -54,6 +69,7 @@ export async function startSession(app, { controller, device, method, ip }) {
   const { db, network, now, publishPolicy, bus } = app.desk;
   const temporary = method !== 'assigned';
   const assistance = method === 'assistance' || method === 'external-assistance';
+  await assertCanStartSession(db, device.org_id, now());
   const status = deviceStatus(device, now());
   if (status !== 'ready') throw unavailable(device, status);
 

@@ -44,13 +44,14 @@ export default async function adminRoutes(app) {
   const tags = ['admin'];
 
   app.get('/v1/admin/organization', { schema: { tags, summary: 'Current organization settings' } }, async request => {
-    const { orgId } = await adminContext(app, request);
-    return one(db, `
+    const context = await adminContext(app, request);
+    const org = await one(db, `
       SELECT id, name, slug, plan, device_limit AS "deviceLimit", allow_external_assistance AS "allowExternalAssistance",
              require_totp AS "requireTotp", require_host_consent AS "requireHostConsent",
              (SELECT COUNT(*)::int FROM devices WHERE org_id = $1) AS "deviceCount"
       FROM organizations WHERE id = $1
-    `, [orgId]);
+    `, [context.orgId]);
+    return { ...org, isPlatformAdmin: context.kind === 'platform' };
   });
 
   app.patch('/v1/admin/organization', {
