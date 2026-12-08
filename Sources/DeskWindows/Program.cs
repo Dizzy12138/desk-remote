@@ -827,7 +827,7 @@ internal sealed class DeskWindow : Form
             void UpdateModeUi()
             {
                 bool isRegister = registerRadio.Checked;
-                passwordBox.PlaceholderText = isRegister ? "设置登录密码（至少 10 位）" : "登录密码";
+                passwordBox.PlaceholderText = isRegister ? "设置登录密码（至少 8 位）" : "登录密码";
                 nameBox.Visible = isRegister;
                 if (isRegister)
                 {
@@ -864,9 +864,9 @@ internal sealed class DeskWindow : Form
                     errorLabel.Visible = true;
                     return;
                 }
-                if (isRegister && rawPassword.Length < 10)
+                if (isRegister && rawPassword.Length < 8)
                 {
-                    errorLabel.Text = "注册密码至少需要 10 位字符。";
+                    errorLabel.Text = "注册密码至少需要 8 位字符。";
                     errorLabel.Visible = true;
                     return;
                 }

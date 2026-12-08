@@ -138,8 +138,14 @@ struct SettingsView: View {
             TextField("手机号或邮箱", text: $account)
                 .controlSize(.large)
 
-            SecureField(tab == .register ? "设置登录密码（至少 10 位）" : "登录密码", text: $password)
+            SecureField(tab == .register ? "设置登录密码（至少 8 位）" : "登录密码", text: $password)
                 .controlSize(.large)
+
+            if tab == .register && !password.isEmpty && password.count < 8 {
+                Text("登录密码至少需要 8 位字符（当前 \(password.count) 位）")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             if tab == .register {
                 TextField("昵称（选填）", text: $displayName)
@@ -268,7 +274,7 @@ struct SettingsView: View {
     private var canSubmitDirect: Bool {
         guard !saving, !trimmedServer.isEmpty, !trimmedAccount.isEmpty else { return false }
         if tab == .register {
-            return password.count >= 10
+            return !password.isEmpty
         }
         return !password.isEmpty || !smsCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }

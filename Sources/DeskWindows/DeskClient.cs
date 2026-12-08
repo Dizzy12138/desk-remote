@@ -162,7 +162,8 @@ internal sealed class DeskClient
 {
     internal const string ClientPlatform = "windows";
     internal const string OfficialServer = "https://183.195.251.174:44205";
-    private const string PinnedBootstrapCertSha256 = "8E49CEF6AD530A03404ADF384F34E53D995F48EC42A4E9A4CC450E35F093B47C";
+    private const string PinnedBootstrapCertSha256 = "F66D8380DE5C03468C3CCC7AC32F9398D64CB7CA4031B731C194E07719C50EF8";
+    private const string PinnedBootstrapPublicKeySha256 = "FABF4CE9C9EE1B172A8FB5E4E5BFF68EF8736C589C832F99C500C25D38884215";
     private static readonly HashSet<string> PinnedBootstrapHosts = new(StringComparer.OrdinalIgnoreCase)
     {
         "183.195.251.174",
@@ -191,6 +192,15 @@ internal sealed class DeskClient
                 string sha256 = certificate.GetCertHashString(HashAlgorithmName.SHA256);
                 if (string.Equals(sha256, PinnedBootstrapCertSha256, StringComparison.OrdinalIgnoreCase))
                     return true;
+                if (certificate is X509Certificate2 x509 && x509.GetRSAPublicKey() is { } rsa)
+                {
+                    using (rsa)
+                    {
+                        string keySha = Convert.ToHexString(SHA256.HashData(rsa.ExportRSAPublicKey()));
+                        if (string.Equals(keySha, PinnedBootstrapPublicKeySha256, StringComparison.OrdinalIgnoreCase))
+                            return true;
+                    }
+                }
             }
             if (errors != SslPolicyErrors.RemoteCertificateChainErrors || certificate is null ||
                 request.RequestUri?.GetLeftPart(UriPartial.Authority) != Installation.PilotOrigin()?.GetLeftPart(UriPartial.Authority))

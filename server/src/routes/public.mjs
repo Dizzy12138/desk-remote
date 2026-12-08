@@ -114,7 +114,7 @@ export default async function publicRoutes(app) {
   app.post('/v1/public/signup', {
     config: {
       rateLimit: { max: 10, timeWindow: '1 minute' },
-      invalidMessage: '请填写完整的组织名称、组织标识、姓名、邮箱和至少 10 位的登录密码',
+      invalidMessage: '请填写完整的组织名称、组织标识、姓名、邮箱和至少 8 位的登录密码',
     },
     schema: {
       tags,
@@ -129,7 +129,7 @@ export default async function publicRoutes(app) {
           slug: { type: 'string', pattern: slugPattern },
           ownerName: { type: 'string', minLength: 1, maxLength: 100 },
           email: { type: 'string', maxLength: 254, pattern: emailPattern },
-          password: { type: 'string', minLength: 10, maxLength: 200 },
+          password: { type: 'string', minLength: 8, maxLength: 200 },
         },
       },
     },

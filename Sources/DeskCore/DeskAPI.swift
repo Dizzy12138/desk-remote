@@ -409,6 +409,22 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
+        evaluateChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        evaluateChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    private func evaluateChallenge(
+        _ challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
         guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
               let trust = challenge.protectionSpace.serverTrust,
               DeskAPI.pinnedBootstrapHosts.contains(challenge.protectionSpace.host.lowercased()),
@@ -420,8 +436,16 @@ private final class NoRedirects: NSObject, URLSessionTaskDelegate {
         }
         let leaf = Unmanaged<SecCertificate>.fromOpaque(rawLeaf).takeUnretainedValue()
         let der = SecCertificateCopyData(leaf) as Data
-        let digest = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
-        if digest == DeskAPI.pinnedBootstrapCertSHA256 {
+        let certDigest = SHA256.hash(data: der).map { String(format: "%02x", $0) }.joined()
+        var pubKeyMatches = false
+        if let pubKey = SecCertificateCopyKey(leaf),
+           let pubData = SecKeyCopyExternalRepresentation(pubKey, nil) as Data? {
+            let keyDigest = SHA256.hash(data: pubData).map { String(format: "%02x", $0) }.joined()
+            pubKeyMatches = (keyDigest == DeskAPI.pinnedBootstrapPublicKeySHA256)
+        }
+        if certDigest == DeskAPI.pinnedBootstrapCertSHA256 || pubKeyMatches {
+            SecTrustSetAnchorCertificates(trust, ([leaf] as NSArray) as CFArray)
+            SecTrustSetAnchorCertificatesOnly(trust, true)
             completionHandler(.useCredential, URLCredential(trust: trust))
         } else {
             completionHandler(.performDefaultHandling, nil)
@@ -443,7 +467,8 @@ public struct DeskHostEventPayload: Decodable, Sendable {
 
 public struct DeskAPI: Sendable {
     public static let defaultServer = "https://183.195.251.174:44205"
-    public static let pinnedBootstrapCertSHA256 = "8e49cef6ad530a03404adf384f34e53d995f48ec42a4e9a4cc450e35f093b47c"
+    public static let pinnedBootstrapCertSHA256 = "f66d8380de5c03468c3ccc7ac32f9398d64cb7ca4031b731c194e07719c50ef8"
+    public static let pinnedBootstrapPublicKeySHA256 = "fabf4ce9c9ee1b172a8fb5e4e5bff68ef8736c589c832f99c500c25d38884215"
     public static let pinnedBootstrapHosts: Set<String> = [
         "183.195.251.174",
         "remote.aifansuper.com",
