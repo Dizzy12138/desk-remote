@@ -50,12 +50,16 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
         WHERE co.network_shard = $1 AND dor.network_shard = $1
           AND NOT c.disabled AND NOT d.disabled AND NOT co.disabled AND NOT dor.disabled AND c.id <> d.id
           AND (c.user_id IS NULL OR NOT u.disabled) AND NOT dor.require_host_consent
+          AND NOT ((dor.expires_at IS NOT NULL AND COALESCE(dor.grace_until, dor.expires_at) <= $2)
+            OR (dor.billing_status = 'canceled' AND (dor.expires_at IS NULL OR dor.expires_at <= $2)))
         UNION
         SELECT l.controller_id, l.device_id FROM leases l
         JOIN controllers c ON c.id = l.controller_id JOIN devices d ON d.id = l.device_id
         JOIN organizations co ON co.id = c.org_id JOIN organizations dor ON dor.id = d.org_id
         WHERE co.network_shard = $1 AND dor.network_shard = $1
           AND l.state = 'active' AND l.expires > $2 AND NOT c.disabled AND NOT d.disabled
+          AND NOT ((dor.expires_at IS NOT NULL AND COALESCE(dor.grace_until, dor.expires_at) <= $2)
+            OR (dor.billing_status = 'canceled' AND (dor.expires_at IS NULL OR dor.expires_at <= $2)))
         ORDER BY 1, 2
       `, [shardId, now()]);
 

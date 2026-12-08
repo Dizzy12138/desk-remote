@@ -5,6 +5,7 @@ import { all, isUniqueViolation, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
 import { dropGrantsFor } from '../services/access.mjs';
+import { assertCanAddUser } from '../services/billing.mjs';
 import { endSessions } from '../services/sessions.mjs';
 import { durations, hash, token, uuidPattern, validName } from '../util.mjs';
 
@@ -22,8 +23,9 @@ export async function issueSetupToken(client, userId, timestamp) {
   return { setupToken: value, setupExpires: expires };
 }
 
-/** Inserts a person. Throws USER_EXISTS for a duplicate email in the organization. */
+/** Inserts a person, enforcing organization user quotas. Throws USER_EXISTS for a duplicate email in the organization. */
 export async function insertUser(client, { orgId, email, name, role, oidcSubject = null }, timestamp) {
+  await assertCanAddUser(client, orgId, timestamp);
   const id = randomUUID();
   try {
     await client.query('SAVEPOINT insert_user');

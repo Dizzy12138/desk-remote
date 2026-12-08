@@ -55,6 +55,11 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 | `DESK_HEADSCALE_SHARDS` | 可选，多 Headscale 分片 JSON 映射（例如 `'{"default":{"url":"https://mesh1...","apiKey":"..."},"vip":{...}}'`）；单分片部署可继续用 `DESK_HEADSCALE_URL` + `DESK_HEADSCALE_API_KEY` |
 | `DESK_POLICY_DEBOUNCE_MS` | Headscale 网络策略合并发布窗口（默认 `50` 毫秒，叠加 SHA-256 摘要去重，避免高并发会话重复写策略） |
 | `DESK_METRICS_TOKEN` | 可选，访问 Prometheus 指标端点 `GET /metrics` 所需的 Bearer Token |
+| `DESK_ALLOW_SELF_SIGNUP` | 是否开放 14 天企业试用自助注册（默认 `true`；内部或私有化环境可设 `false`） |
+| `DESK_MAIL_WEBHOOK_URL` / `_TOKEN` / `DESK_MAIL_FROM` | 自助注册验证邮件 HTTP Webhook 地址、可选 Bearer 令牌与发件邮箱（无云厂商 SDK 绑定） |
+| `DESK_BASE_DOMAIN` | 托管主域名（如 `deskremote.cn`），用于自动识别 `<slug>.deskremote.cn` 组织子域及校验自定义域名 |
+| `DESK_BILLING_WEBHOOK_SECRET` | 计费系统回调 `POST /v1/platform/billing/webhooks` 的 HMAC-SHA256 签名密钥 |
+| `DESK_REGION` / `DESK_ICP_NUMBER` / `DESK_PSB_NUMBER` | 区域标识（`cn` / `global`）及中国大陆区页脚自动展示的 ICP 备案号、公安联网备案号 |
 
 > 0.7.0 起服务端改用 PostgreSQL，旧版 `local/desk.sqlite` 数据不会自动迁移，试点设备需重新登记。
 
@@ -69,6 +74,13 @@ curl -sX POST https://desk.example.org/v1/platform/organizations \
 ```
 
 返回中的 `owner.setupToken` 只显示一次，把 `https://desk.example.org/admin#setup=<setupToken>` 发给该所有者设置密码（72 小时有效）。之后组织成员都用「组织标识 + 邮箱 + 密码」或企业单点登录进入同一个网页后台。
+
+### 套餐配额、自助试用、计费对接与合规（H5）
+
+- **零人工自助试用开通**：登录页支持「免费开通 14 天企业试用」（`POST /v1/public/signup` → 邮件一次性链接 `#verify-signup=<token>` → 自动开通 `trial` 套餐并直登后台生成设备登记链接）。
+- **套餐、配额与宽限期保护**：内置 `trial`（14 天试用 + 3 天宽限期，10 设备 / 5 成员 / 3 并发会话）、`starter`、`business`、`enterprise` 与 `standard` 套餐，按套餐与组织级覆盖强制执行设备数、成员数、并发会话上限及 SSO / 审计导出 / 自定义域名功能开关。**到期进入宽限期（`grace`）时仅提示续费并暂停新设备登记，不中断已有远控连接**；超过宽限期（`expired`）自动回收会话并阻断新建连接。
+- **平台运营台、账单导出与计费 Webhook**：用 `DESK_ADMIN_KEY` 登录 `/admin#platform` 可可视化调整各组织套餐、配额、到期日、Headscale 分片并一键导出月度账单 CSV（`GET /v1/platform/billing/export`）；租户可在「活动记录」一键导出会话与审计 CSV（防公式注入转义）；外部计费系统通过 HMAC-SHA256 签名的幂等接口 `POST /v1/platform/billing/webhooks` 自动同步续费、升降级与停用。
+- **专属域名、状态页与合规文档**：支持 `<slug>.<DESK_BASE_DOMAIN>` 子域与客户自定义域名自动识别组织与 SSO 入口；公开状态页 `/status` 实时展示当前区域组件健康度与备案信息。开源许可证清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)，中国大陆区 ICP / 跨境边界与等保 2.0 技术控制项映射见 [`docs/compliance-cn-icp-mlps.md`](docs/compliance-cn-icp-mlps.md)。
 
 ### 人员、角色与登录
 

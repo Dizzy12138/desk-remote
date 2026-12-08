@@ -1,6 +1,7 @@
 const byID = id => document.getElementById(id);
 let mode = null; // null (signed out) | 'key' | 'account'
 let adminKey = '';
+let isPlatformAdmin = false;
 let csrf = '';
 let session = null;
 let generation = 0;
@@ -61,6 +62,27 @@ async function request(path, method = 'GET', data) {
   return payload ?? {};
 }
 
+async function downloadEndpoint(path, fallbackFilename) {
+  const headers = {};
+  if (mode === 'key') headers.authorization = `Bearer ${adminKey}`;
+  const response = await fetch(path, { headers, cache: 'no-store', credentials: 'same-origin' });
+  if (!response.ok) {
+    let payload = null;
+    try { payload = await response.json(); } catch { payload = null; }
+    throw new Error(payload?.message ?? '导出失败');
+  }
+  const blob = await response.blob();
+  const disposition = response.headers.get('content-disposition') ?? '';
+  const match = /filename="([^"]+)"/.exec(disposition);
+  const filename = match?.[1] ?? fallbackFilename;
+  const url = URL.createObjectURL(blob);
+  const link = node('a');
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 async function run(action, trigger) {
   if (busy) return;
   busy = true;
@@ -111,7 +133,7 @@ function showSignIn() {
 
 function showIdentity() {
   if (mode === 'key') {
-    byID('identity').textContent = '访问密钥';
+    byID('identity').textContent = isPlatformAdmin ? '平台超级管理员' : '组织 API 密钥';
     return;
   }
   const { user, organization } = session;
@@ -130,6 +152,7 @@ function applyPermissions() {
   }
   byID('invite-user').hidden = !can('users');
   byID('org-fields').disabled = !can('settings');
+  byID('billing-fields').disabled = !can('sso');
   byID('sso-fields').disabled = !can('sso');
   byID('sso-save').hidden = !can('sso');
   byID('sso-delete').hidden = !can('sso');
@@ -145,6 +168,7 @@ async function loadSession() {
   session = await request('/v1/auth/session');
   csrf = session.csrf;
   mode = 'account';
+  isPlatformAdmin = false;
 }
 
 async function enterConsole() {
@@ -162,6 +186,8 @@ async function enterConsole() {
   }
   applyPermissions();
   await refresh();
+  applyPermissions();
+  showIdentity();
   showOnly('console');
   await route();
 }
@@ -172,19 +198,22 @@ function resetConsole() {
   if (byID('enrollment-dialog').open) byID('enrollment-dialog').close();
   mode = null;
   adminKey = '';
+  isPlatformAdmin = false;
   csrf = '';
   session = null;
   registrations = [];
   Object.assign(data, { devices: [], controllers: [], users: [], deviceGroups: [], userGroups: [], grants: [] });
   byID('device-search').value = '';
+  byID('billing-banner').hidden = true;
+  byID('platform-created-box').hidden = true;
   for (const id of ['device-rows', 'controller-rows', 'session-rows', 'audit-rows', 'user-rows', 'grant-rows', 'device-group-rows',
-    'user-group-rows', 'my-controller-rows', 'my-device-rows', 'profile-fields', 'account-totp', 'enroll-slot']) {
+    'user-group-rows', 'my-controller-rows', 'my-device-rows', 'profile-fields', 'account-totp', 'enroll-slot', 'platform-org-rows']) {
     byID(id).replaceChildren();
   }
   byID('controller-key').value = '';
   byID('controller-credential').hidden = true;
   closeSetupLink();
-  for (const id of ['create-controller', 'invite-user', 'create-device-group', 'create-user-group', 'password-form', 'approve-form']) {
+  for (const id of ['create-controller', 'invite-user', 'create-device-group', 'create-user-group', 'password-form', 'approve-form', 'platform-create-org']) {
     byID(id).reset();
   }
   byID('approve-details').hidden = true;
@@ -246,6 +275,53 @@ byID('key-sign-in').addEventListener('submit', event => {
     }
   }, event.submitter);
 });
+
+byID('self-signup-form').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  void run(async () => {
+    const email = byID('signup-email').value.trim();
+    const slug = byID('signup-slug').value.trim().toLowerCase();
+    await request('/v1/public/signup', 'POST', {
+      organizationName: byID('signup-org-name').value.trim(),
+      slug,
+      ownerName: byID('signup-owner-name').value.trim(),
+      email,
+      password: byID('signup-password').value,
+    });
+    form.reset();
+    byID('self-signup-box').open = false;
+    byID('login-org').value = slug;
+    byID('login-email').value = email;
+    notify(`验证邮件已发送至 ${email}，请点击邮件中的一次性链接立即开通 14 天企业试用。`);
+  }, event.submitter);
+});
+
+async function loadPublicContext() {
+  try {
+    const info = await request('/v1/public/org-resolve');
+    byID('self-signup-box').hidden = !info.allowSelfSignup;
+    const icp = info.compliance?.icpNumber;
+    const psb = info.compliance?.psbNumber;
+    if (icp) {
+      byID('compliance-icp').textContent = icp;
+      byID('compliance-icp').hidden = false;
+    }
+    if (psb) {
+      byID('compliance-psb').textContent = psb;
+      byID('compliance-psb').hidden = false;
+    }
+    if (info.organization) {
+      byID('login-org').value = info.organization.slug;
+      byID('login-org-name').textContent = `组织：${info.organization.name}`;
+      byID('login-org-name').hidden = false;
+      byID('sso-button').hidden = !info.organization.sso;
+      byID('sso-button').dataset.slug = info.organization.slug;
+    }
+  } catch {
+    // Public discovery is non-fatal.
+  }
+}
 
 let organizationTimer = null;
 let organizationLookup = 0;
@@ -919,8 +995,24 @@ const endReasons = {
   'controller-deleted': '控制端删除', 'device-disabled': '设备暂停', 'device-deleted': '设备删除',
   'password-rotated': '密码更换', 'organization-disabled': '组织暂停', 'user-disabled': '用户暂停', 'user-deleted': '用户删除',
   'host-rejected': '被控端拒绝', 'host-disconnected': '被控端断开', 'consent-timeout': '确认超时',
+  'subscription-expired': '订阅到期', 'network-shard-changed': '组网分片切换',
 };
-const actorTypes = { user: '用户', 'org-token': 'API 令牌', platform: '平台', controller: '控制端', device: '设备' };
+const actorTypes = {
+  user: '用户', 'org-token': 'API 令牌', platform: '平台', controller: '控制端', device: '设备', 'billing-webhook': '计费系统',
+};
+const lifecycleLabels = {
+  trialing: '试用中', active: '正常订阅', grace: '宽限期', past_due: '账单逾期', expired: '已到期', suspended: '已暂停',
+};
+
+byID('export-sessions-csv').addEventListener('click', event => run(async () => {
+  await downloadEndpoint('/v1/admin/sessions/export?format=csv', 'desk-sessions.csv');
+  notify('会话记录 CSV 已导出。');
+}, event.currentTarget));
+
+byID('export-audit-csv').addEventListener('click', event => run(async () => {
+  await downloadEndpoint('/v1/admin/audit/export?format=csv', 'desk-audit.csv');
+  notify('审计日志 CSV 已导出。');
+}, event.currentTarget));
 
 async function refreshActivity() {
   const [{ sessions }, { events }] = await Promise.all([
@@ -945,17 +1037,59 @@ async function refreshActivity() {
   }) : [emptyRow('还没有审计记录。', 5)]));
 }
 
+function renderBillingBanner(billing) {
+  const banner = byID('billing-banner');
+  if (!billing) {
+    banner.hidden = true;
+    return;
+  }
+  if (billing.expired) {
+    banner.textContent = `当前组织的${billing.plan.name}已到期，新设备登记与新远控会话已暂停，请联系平台续费升级。`;
+    banner.className = 'billing-banner warning';
+    banner.hidden = false;
+  } else if (billing.inGracePeriod) {
+    banner.textContent = `订阅已过到期日，当前处于宽限期（至 ${displayDate(billing.graceUntil)}）：现有远控不中断，但暂停登记新设备，请尽快续费。`;
+    banner.className = 'billing-banner warning';
+    banner.hidden = false;
+  } else if (billing.lifecycleState === 'past_due') {
+    banner.textContent = '当前账单逾期未结清，请及时处理以免影响服务。';
+    banner.className = 'billing-banner warning';
+    banner.hidden = false;
+  } else if (billing.lifecycleState === 'trialing' && billing.expiresAt) {
+    banner.textContent = `企业试用中（设备上限 ${billing.limits.deviceLimit ?? '不限'} 台），试用到期时间：${displayDate(billing.expiresAt)}。`;
+    banner.className = 'billing-banner';
+    banner.hidden = false;
+  } else {
+    banner.hidden = true;
+  }
+}
+
 // ---- Settings ----
 
 async function refreshSettings() {
-  const [organization, sso] = await Promise.all([request('/v1/admin/organization'), request('/v1/admin/sso')]);
+  const [organization, billing, sso] = await Promise.all([
+    request('/v1/admin/organization'), request('/v1/admin/billing'), request('/v1/admin/sso'),
+  ]);
+  isPlatformAdmin = Boolean(organization.isPlatformAdmin);
+  renderBillingBanner(billing);
   byID('org-slug').textContent = organization.slug;
-  byID('org-plan').textContent = organization.plan ?? '—';
-  byID('org-usage').textContent = `${organization.deviceCount ?? 0} / ${organization.deviceLimit ?? '不限'}`;
+  const stateLabel = lifecycleLabels[billing.lifecycleState] ?? billing.lifecycleState;
+  byID('org-plan').textContent = `${billing.plan?.name ?? organization.plan}（${stateLabel}）`;
+  byID('org-usage').textContent = `${billing.usage.deviceCount} / ${billing.limits.deviceLimit ?? '不限'}`;
+  byID('org-user-usage').textContent = `${billing.usage.userCount} / ${billing.limits.userLimit ?? '不限'}`;
+  byID('org-session-usage').textContent = `${billing.usage.activeSessionCount} / ${billing.limits.concurrentSessionLimit ?? '不限'}`;
+  byID('org-expires').textContent = billing.expiresAt ? displayDate(billing.expiresAt) : '长期有效';
   byID('org-name').value = organization.name;
   byID('org-external').checked = Boolean(organization.allowExternalAssistance);
   byID('org-require-consent').checked = Boolean(organization.requireHostConsent);
   byID('org-require-totp').checked = Boolean(organization.requireTotp);
+
+  byID('billing-email').value = billing.organization.billingEmail ?? '';
+  byID('billing-custom-domain').value = billing.organization.customDomain ?? '';
+  byID('billing-custom-domain').disabled = !billing.features.customDomain || !can('sso');
+  byID('billing-month-stats').textContent =
+    `本月（${billing.usage.month}）累计会话 ${billing.usage.monthSessionCount} 次，累计远控时长 ${billing.usage.monthSessionMinutes} 分钟。`;
+
   byID('sso-redirect').value = sso.redirectUri ?? '';
   const config = sso.config;
   byID('sso-enabled').checked = Boolean(config?.enabled);
@@ -970,6 +1104,20 @@ async function refreshSettings() {
   byID('sso-updated').hidden = !config;
   byID('sso-delete').disabled = !config;
 }
+
+byID('billing-form').addEventListener('submit', event => {
+  event.preventDefault();
+  void run(async () => {
+    const emailRaw = byID('billing-email').value.trim();
+    const domainRaw = byID('billing-custom-domain').value.trim().toLowerCase();
+    await request('/v1/admin/billing', 'PATCH', {
+      billingEmail: emailRaw || null,
+      ...(byID('billing-custom-domain').disabled ? {} : { customDomain: domainRaw || null }),
+    });
+    await refreshSettings();
+    notify('账单联系人与专属域名设置已保存。');
+  }, event.submitter);
+});
 
 byID('organization-form').addEventListener('submit', event => {
   event.preventDefault();
@@ -1010,6 +1158,148 @@ byID('sso-delete').addEventListener('click', event => run(async () => {
   notify('单点登录配置已删除。');
 }, event.currentTarget));
 byID('copy-sso-redirect').addEventListener('click', () => void copyField(byID('sso-redirect'), '回调地址已复制。'));
+
+// ---- Platform Operations (DESK_ADMIN_KEY) ----
+
+const planOptions = [
+  ['trial', '企业试用版'],
+  ['starter', '基础版'],
+  ['business', '商业版'],
+  ['enterprise', '企业旗舰版'],
+  ['standard', '标准版'],
+];
+
+async function refreshPlatform() {
+  if (!isPlatformAdmin) return;
+  const [orgs, shardData] = await Promise.all([
+    request('/v1/platform/organizations'),
+    request('/v1/platform/network-shards'),
+  ]);
+  const shardIds = (shardData.shards ?? []).map(s => s.id);
+  const monthInput = byID('platform-billing-month');
+  if (!monthInput.value) {
+    const nowDate = new Date();
+    monthInput.value = `${nowDate.getUTCFullYear()}-${String(nowDate.getUTCMonth() + 1).padStart(2, '0')}`;
+  }
+
+  byID('platform-org-rows').replaceChildren(...(orgs.length ? orgs.map(org => {
+    const row = node('tr');
+    const title = node('td');
+    title.append(node('strong', org.name), node('span', ` (${org.slug})`, 'muted'));
+
+    const planCell = node('td');
+    const planSelect = node('select');
+    planSelect.append(...planOptions.map(([val, label]) => option(val, label)));
+    if (!planOptions.some(([val]) => val === org.plan)) planSelect.append(option(org.plan, org.plan));
+    planSelect.value = org.plan;
+    planCell.append(planSelect);
+
+    const tone = org.disabled || org.lifecycleState === 'expired'
+      ? 'warning'
+      : (org.lifecycleState === 'grace' || org.lifecycleState === 'past_due' ? 'warning' : 'ready');
+    const stateCell = badge(lifecycleLabels[org.lifecycleState] ?? org.lifecycleState, tone);
+
+    const devCell = node('td');
+    const devInput = node('input');
+    devInput.type = 'number';
+    devInput.min = '0';
+    devInput.placeholder = '不限';
+    devInput.value = org.deviceLimit ?? '';
+    devCell.append(`${org.deviceCount} / `, devInput);
+
+    const userCell = node('td');
+    const userInput = node('input');
+    userInput.type = 'number';
+    userInput.min = '0';
+    userInput.placeholder = '不限';
+    userInput.value = org.userLimit ?? '';
+    userCell.append(`${org.userCount} / `, userInput);
+
+    const shardCell = node('td');
+    const shardSelect = node('select');
+    const allShards = shardIds.includes(org.networkShard) ? shardIds : [...shardIds, org.networkShard];
+    shardSelect.append(...allShards.map(s => option(s, s)));
+    shardSelect.value = org.networkShard;
+    shardCell.append(shardSelect);
+
+    const expCell = node('td');
+    const expInput = node('input');
+    expInput.type = 'date';
+    expInput.value = org.expiresAt ? new Date(org.expiresAt).toISOString().slice(0, 10) : '';
+    expCell.append(expInput);
+
+    const opsCell = node('td');
+    const wrap = node('div', undefined, 'row-actions');
+    const saveBtn = action('保存', async () => {
+      const expiresAt = expInput.value ? Date.parse(`${expInput.value}T23:59:59Z`) : null;
+      await request(`/v1/platform/organizations/${org.id}`, 'PATCH', {
+        plan: planSelect.value,
+        billingStatus: planSelect.value === 'trial' ? 'trialing' : 'active',
+        deviceLimit: devInput.value === '' ? null : Number(devInput.value),
+        userLimit: userInput.value === '' ? null : Number(userInput.value),
+        networkShard: shardSelect.value,
+        expiresAt,
+      });
+      await refreshPlatform();
+      notify(`已更新组织「${org.name}」的套餐与配额。`);
+    });
+    wrap.append(saveBtn);
+    if (org.id !== 'default') {
+      const pauseBtn = action(org.disabled ? '恢复' : '暂停', async () => {
+        if (!org.disabled && !confirm(`暂停组织「${org.name}」？其所有进行中远控会话将立即断开。`)) return;
+        await request(`/v1/platform/organizations/${org.id}`, 'PATCH', { disabled: !org.disabled });
+        await refreshPlatform();
+        notify(`已${org.disabled ? '恢复' : '暂停'}组织「${org.name}」。`);
+      });
+      wrap.append(pauseBtn);
+    }
+    opsCell.append(wrap);
+
+    row.append(title, planCell, stateCell, devCell, userCell, shardCell, expCell, opsCell);
+    return row;
+  }) : [emptyRow('暂无组织。', 8)]));
+}
+
+byID('platform-refresh').addEventListener('click', event => run(refreshPlatform, event.currentTarget));
+byID('platform-export-billing').addEventListener('click', event => run(async () => {
+  const month = byID('platform-billing-month').value;
+  const query = month ? `?format=csv&month=${encodeURIComponent(month)}` : '?format=csv';
+  await downloadEndpoint(`/v1/platform/billing/export${query}`, `desk-billing-${month || 'current'}.csv`);
+  notify('月度账单 CSV 已导出。');
+}, event.currentTarget));
+
+byID('platform-create-org').addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  void run(async () => {
+    const body = {
+      name: byID('plat-org-name').value.trim(),
+      slug: byID('plat-org-slug').value.trim().toLowerCase(),
+      plan: byID('plat-org-plan').value,
+    };
+    const ownerEmail = byID('plat-owner-email').value.trim();
+    const ownerName = byID('plat-owner-name').value.trim();
+    if (ownerEmail || ownerName) {
+      if (!ownerEmail || !ownerName) throw new Error('填写所有者时需同时提供邮箱与姓名。');
+      body.owner = { email: ownerEmail, name: ownerName };
+    }
+    const created = await request('/v1/platform/organizations', 'POST', body);
+    form.reset();
+    byID('plat-org-plan').value = 'business';
+    const setupPart = created.owner?.setupToken
+      ? ` | 所有者设置密码链接：${location.origin}/admin#setup=${created.owner.setupToken}`
+      : '';
+    byID('platform-created-info').value = `组织 API 令牌：${created.token}${setupPart}`;
+    byID('platform-created-box').hidden = false;
+    await refreshPlatform();
+    notify(`已开通组织「${created.name}」。`);
+  }, event.submitter);
+});
+byID('copy-platform-created').addEventListener('click', () => void copyField(byID('platform-created-info'), '新组织开通凭据已复制。'));
+byID('close-platform-created').addEventListener('click', () => {
+  byID('platform-created-info').value = '';
+  byID('platform-created-box').hidden = true;
+});
 
 // ---- My account ----
 
@@ -1069,9 +1359,16 @@ byID('password-form').addEventListener('submit', event => {
 // ---- Refresh and routing ----
 
 async function refreshAdmin() {
-  const [snapshot, users, groups, grants] = await Promise.all([
-    request('/v1/admin/devices'), request('/v1/admin/users'), request('/v1/admin/groups'), request('/v1/admin/grants'),
+  const [snapshot, users, groups, grants, orgInfo, billing] = await Promise.all([
+    request('/v1/admin/devices'),
+    request('/v1/admin/users'),
+    request('/v1/admin/groups'),
+    request('/v1/admin/grants'),
+    request('/v1/admin/organization'),
+    request('/v1/admin/billing'),
   ]);
+  isPlatformAdmin = Boolean(orgInfo.isPlatformAdmin);
+  renderBillingBanner(billing);
   Object.assign(data, {
     devices: snapshot.devices ?? [], controllers: snapshot.controllers ?? [], users: Array.isArray(users) ? users : users.users ?? [],
     deviceGroups: groups.deviceGroups ?? [], userGroups: groups.userGroups ?? [], grants: Array.isArray(grants) ? grants : grants.grants ?? [],
@@ -1093,6 +1390,7 @@ async function refresh() {
 function viewAllowed(view) {
   if (['devices', 'controllers', 'people', 'access', 'activity'].includes(view)) return can('read');
   if (view === 'settings') return can('settings');
+  if (view === 'platform') return mode === 'key' && isPlatformAdmin;
   if (view === 'account' || view === 'approve') return mode === 'account';
   return false;
 }
@@ -1127,12 +1425,18 @@ async function route() {
     } catch (error) {
       notify(error.message);
     }
+  } else if (view === 'platform') {
+    try {
+      await refreshPlatform();
+    } catch (error) {
+      notify(error.message);
+    }
   }
 }
 
 window.addEventListener('hashchange', () => {
   const hash = location.hash;
-  if (/^#sso-error=/.test(hash) || /^#setup=/.test(hash)) {
+  if (/^#sso-error=/.test(hash) || /^#setup=/.test(hash) || /^#verify-signup=/.test(hash)) {
     void handleSpecialHash();
     return;
   }
@@ -1393,6 +1697,23 @@ async function handleSpecialHash() {
     notify(ssoErrors[error[1]] ?? `单点登录失败（${error[1]}）`);
     return true;
   }
+  const verify = /^#verify-signup=([A-Za-z0-9_-]{32,128})$/.exec(location.hash);
+  if (verify) {
+    clearHash();
+    if (mode) resetConsole();
+    try {
+      const created = await request('/v1/public/signup/verify', 'POST', { token: verify[1] });
+      csrf = created.csrf;
+      localStorage.setItem('desk.org', created.organization.slug);
+      await loadSession();
+      await enterConsole();
+      notify(`欢迎使用！组织「${created.organization.name}」的 14 天企业试用已自动开通，现在可以点击右上角「生成登记链接」部署第一台设备。`);
+    } catch (err) {
+      showSignIn();
+      notify(err.message);
+    }
+    return true;
+  }
   const setup = /^#setup=([A-Za-z0-9_-]{32,128})$/.exec(location.hash);
   if (setup) {
     if (mode) {
@@ -1405,7 +1726,8 @@ async function handleSpecialHash() {
 }
 
 async function start() {
-  if (/^#setup=/.test(location.hash) && await handleSpecialHash()) return;
+  await loadPublicContext();
+  if ((/^#setup=/.test(location.hash) || /^#verify-signup=/.test(location.hash)) && await handleSpecialHash()) return;
   const ssoError = /^#sso-error=/.test(location.hash);
   if (ssoError) {
     await handleSpecialHash();

@@ -9,6 +9,7 @@ import { createSecretBox } from './crypto.mjs';
 import { createPool, migrate } from './db.mjs';
 import { DeskError, Errors, issue } from './errors.mjs';
 import { normalizeNetworkProvider } from './providers/headscale.mjs';
+import { createMailer } from './providers/mailer.mjs';
 import { createOidcClient } from './providers/oidc.mjs';
 import { createClusterBus } from './providers/redis.mjs';
 import { createMetrics } from './services/metrics.mjs';
@@ -17,6 +18,7 @@ import { sweepSessions } from './services/sessions.mjs';
 import { durations, hash, validToken } from './util.mjs';
 import accountRoutes from './routes/account.mjs';
 import adminRoutes from './routes/admin.mjs';
+import billingRoutes from './routes/billing.mjs';
 import clientRoutes from './routes/client.mjs';
 import controllerRoutes from './routes/controller.mjs';
 import eventRoutes from './routes/events.mjs';
@@ -25,6 +27,7 @@ import hostRoutes from './routes/host.mjs';
 import meRoutes from './routes/me.mjs';
 import oidcRoutes from './routes/oidc.mjs';
 import platformRoutes from './routes/platform.mjs';
+import publicRoutes from './routes/public.mjs';
 import registrationRoutes from './routes/registration.mjs';
 import userRoutes from './routes/users.mjs';
 
@@ -36,6 +39,9 @@ const adminFiles = new Map([
   ['/admin/app.js', ['web/admin.js', 'text/javascript; charset=utf-8']],
   ['/admin/style.css', ['web/admin.css', 'text/css; charset=utf-8']],
   ['/admin/desk-remote-mark.png', ['../assets/desk-remote-mark.png', 'image/png']],
+  ['/status', ['web/status.html', 'text/html; charset=utf-8']],
+  ['/status/', ['web/status.html', 'text/html; charset=utf-8']],
+  ['/status/app.js', ['web/status.js', 'text/javascript; charset=utf-8']],
 ]);
 const adminHeaders = {
   'cache-control': 'no-store',
@@ -53,6 +59,12 @@ const adminHeaders = {
  * @param options.redisKeyPrefix  Redis key/channel namespace prefix (default `'desk'`)
  * @param options.policyDebounceMs  optional coalescing window for Headscale policy publishes
  * @param options.metricsToken optional bearer token required on `GET /metrics`
+ * @param options.mailer       MailerProvider instance (or built from `mailWebhookUrl` / `mailWebhookToken`)
+ * @param options.allowSelfSignup  enable public self-service 14-day trial registration (`DESK_ALLOW_SELF_SIGNUP`, default `true`)
+ * @param options.baseDomain   parent domain for `<slug>.<baseDomain>` subdomain organization routing (`DESK_BASE_DOMAIN`)
+ * @param options.billingWebhookSecret  HMAC-SHA256 secret for `POST /v1/platform/billing/webhooks` (`DESK_BILLING_WEBHOOK_SECRET`)
+ * @param options.region       deployment region identifier (`cn` | `global`, `DESK_REGION`)
+ * @param options.compliance   optional `{ icpNumber, psbNumber }` displayed on Mainland China public pages
  * @param options.now          clock in epoch milliseconds (tests inject a fake clock)
  * @param options.logger       Fastify logger option
  * @param options.trustProxy   Fastify trustProxy option (set behind a reverse proxy so request.ip is the client)
@@ -63,7 +75,9 @@ const adminHeaders = {
  * @param options.clientReleases  update feed and minimum compatible version settings
  */
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, redisUrl = null,
-  redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, now = Date.now,
+  redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, mailer = null, mailWebhookUrl = null,
+  mailWebhookToken = null, mailFrom = null, allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
+  region = 'cn', compliance = {}, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
   publicUrl = null, oidcAllowPrivate = false, oidcFetch = fetch, productName = 'Desk Remote', clientReleases = {} }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
@@ -85,16 +99,31 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   const bus = await createClusterBus({ redisUrl, keyPrefix: redisKeyPrefix, log: app.log });
   const metrics = createMetrics({ db, now });
   const metricsHash = metricsToken ? Buffer.from(hash(metricsToken), 'hex') : null;
+  const resolvedMailer = mailer ?? createMailer({
+    webhookUrl: mailWebhookUrl,
+    webhookToken: mailWebhookToken,
+    fromAddress: mailFrom ?? 'noreply@deskremote.example.com',
+    log: app.log,
+  });
 
   app.decorate('desk', {
     db,
     network: shardedNetwork,
     bus,
     metrics,
+    mailer: resolvedMailer,
     now,
     adminHash: Buffer.from(hash(adminKey), 'hex'),
     defaultOrgId: DEFAULT_ORG_ID,
     durations, productName, oidcAllowPrivate,
+    region,
+    allowSelfSignup: Boolean(allowSelfSignup),
+    baseDomain: baseDomain ? baseDomain.trim().toLowerCase().replace(/^\./, '') : null,
+    billingWebhookSecret: billingWebhookSecret || null,
+    compliance: {
+      icpNumber: compliance.icpNumber || null,
+      psbNumber: compliance.psbNumber || null,
+    },
     publicUrl: publicUrl?.replace(/\/$/, '') ?? null,
     secrets: createSecretBox(dataKey ?? adminKey),
     oidc: createOidcClient({ allowPrivate: oidcAllowPrivate, fetchImpl: oidcFetch }),
@@ -116,7 +145,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
 
   await app.register(swagger, {
     openapi: {
-      info: { title: 'Desk Remote API', version: '0.8.0' },
+      info: { title: 'Desk Remote API', version: '0.9.0' },
       components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer' } } },
       security: [{ bearer: [] }],
     },
@@ -189,6 +218,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   });
   app.get('/openapi.json', { schema: { hide: true } }, async () => app.swagger());
 
+  await app.register(publicRoutes);
   await app.register(clientRoutes);
   await app.register(accountRoutes);
   await app.register(oidcRoutes);
@@ -200,6 +230,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   await app.register(registrationRoutes);
   await app.register(controllerRoutes);
   await app.register(adminRoutes);
+  await app.register(billingRoutes);
   await app.register(platformRoutes);
 
   const sweep = setInterval(() => {
