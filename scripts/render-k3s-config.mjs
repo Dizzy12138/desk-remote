@@ -39,6 +39,7 @@ function parseArgs(argv) {
     httpsPort: 443,
     stunPort: 3478,
     derpIpv4: '',
+    derpInsecureTls: false,
     replicas: null,
     image: 'ghcr.io/dizzy12138/desk-remote-server:1.0.0',
     tlsSecret: '',
@@ -73,6 +74,7 @@ function parseArgs(argv) {
       case '--https-port': opts.httpsPort = Number(next()); break;
       case '--stun-port': opts.stunPort = Number(next()); break;
       case '--derp-ipv4': opts.derpIpv4 = next().trim(); break;
+      case '--derp-insecure-tls': opts.derpInsecureTls = true; break;
       case '--replicas': opts.replicas = Number(next()); break;
       case '--image': opts.image = next().trim(); break;
       case '--tls-secret': opts.tlsSecret = next().trim(); break;
@@ -101,19 +103,20 @@ function parseArgs(argv) {
 }
 
 function printHelp() {
-  console.log(`用法: node scripts/render-k3s-config.mjs --region <cn|global> --domain <域名> [选项]
+  console.log(`用法: node scripts/render-k3s-config.mjs --region <cn|global> --domain <域名或公网IP> [选项]
 
 必填参数:
   --region <cn|global>          部署区域（cn 默认 3 副本 API；global 默认 2 副本 API）
-  --domain <host>               控制面与后台主域名（例如 cn.deskremote.cn）
+  --domain <host|ipv4>          控制面主域名（如 cn.deskremote.cn）或纯公网 IPv4（机房未过白时直连）
 
 可选参数:
-  --mesh-domain <host>          Headscale 协调域名（默认 mesh.<domain>）
-  --derp-domain <host>          本区主 DERP 中继域名（默认 derp.<domain>）
+  --mesh-domain <host>          Headscale 协调域名（默认 mesh.<domain>；纯 IP 模式下同 <domain> 按路径复用）
+  --derp-domain <host>          本区主 DERP 中继域名（默认 derp.<domain>；纯 IP 模式下同 <domain> 按路径复用）
   --extra-derp <host>           追加同区域备用 DERP 域名（可多次传入，如国内多线云主机）
   --https-port <1..65535>       公网 HTTPS 映射端口（默认 443，支持非标公网 NAT 端口如 44205）
   --stun-port <-1|1..65535>     公网 DERP STUN UDP 端口（默认 3478；未映射 UDP 时传 -1 禁用 STUN）
   --derp-ipv4 <ip>              可选指定主 DERP 节点公网 IPv4（避免 DNS 尚未生效时中继解析失败）
+  --derp-insecure-tls           允许客户端信任自签名 DERP 引导证书（纯 IP / 未签发公网 CA 证书过渡期使用）
   --base-domain <host>          组织专属子域根域名（例如 deskremote.cn -> <slug>.deskremote.cn）
   --replicas <N>                desk-api Pod 副本数（默认 cn=3, global=2）
   --image <repo:tag>            服务端镜像（默认 ghcr.io/dizzy12138/desk-remote-server:1.0.0）
@@ -152,8 +155,13 @@ function yamlQuote(value) {
   return JSON.stringify(String(value ?? ''));
 }
 
+function isIpv4(host) {
+  if (!/^(?:\d{1,3}\.){3}\d{1,3}$/.test(host)) return false;
+  return host.split('.').every(part => Number(part) >= 0 && Number(part) <= 255);
+}
+
 function validHostname(host) {
-  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host);
+  return isIpv4(host) || /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(host);
 }
 
 function writePrivateFile(path, content) {
@@ -167,12 +175,13 @@ function main() {
     throw new Error('--region 仅支持 cn 或 global');
   }
   if (!opts.domain || !validHostname(opts.domain)) {
-    throw new Error('请通过 --domain 提供有效的生产域名（例如 cn.deskremote.cn）');
+    throw new Error('请通过 --domain 提供有效的生产域名或公网 IPv4（例如 cn.deskremote.cn 或 183.195.251.174）');
   }
-  const meshDomain = opts.meshDomain || `mesh.${opts.domain}`;
-  const derpDomain = opts.derpDomain || `derp.${opts.domain}`;
+  const ipMode = isIpv4(opts.domain);
+  const meshDomain = opts.meshDomain || (ipMode ? opts.domain : `mesh.${opts.domain}`);
+  const derpDomain = opts.derpDomain || (ipMode ? opts.domain : `derp.${opts.domain}`);
   for (const h of [meshDomain, derpDomain, ...opts.extraDerps]) {
-    if (!validHostname(h)) throw new Error(`域名格式无效：${h}`);
+    if (!validHostname(h)) throw new Error(`域名或 IP 格式无效：${h}`);
   }
   if (!Number.isInteger(opts.httpsPort) || opts.httpsPort < 1 || opts.httpsPort > 65535) {
     throw new Error('--https-port 必须为 1..65535 之间的整数');
@@ -181,7 +190,8 @@ function main() {
   if (!Number.isInteger(stunPort) || (stunPort !== -1 && (stunPort < 1 || stunPort > 65535))) {
     throw new Error('--stun-port 必须为 -1（禁用 STUN）或 1..65535 之间的整数');
   }
-  if (opts.derpIpv4 && !/^(?:\d{1,3}\.){3}\d{1,3}$/.test(opts.derpIpv4)) {
+  const derpIpv4 = opts.derpIpv4 || (ipMode ? opts.domain : '');
+  if (derpIpv4 && !isIpv4(derpIpv4)) {
     throw new Error('--derp-ipv4 必须为有效的 IPv4 地址');
   }
 
@@ -194,7 +204,7 @@ function main() {
     ? opts.replicas
     : (opts.region === 'cn' ? 3 : 2);
   const tlsSecret = opts.tlsSecret || `desk-${opts.region}-tls`;
-  const mailFrom = opts.mailFrom || `noreply@${opts.baseDomain || opts.domain}`;
+  const mailFrom = opts.mailFrom || `noreply@${opts.baseDomain || (ipMode ? 'deskremote.local' : opts.domain)}`;
   const s3Uri = opts.s3Uri || `s3://desk-remote-backups-${opts.region}/postgres`;
   const outDir = resolve(process.cwd(), opts.output || `local/k3s-${opts.region}`);
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
@@ -264,15 +274,21 @@ function main() {
   const regionCode = opts.region === 'cn' ? 'desk-cn' : 'desk-global';
   const regionName = opts.region === 'cn' ? 'Desk Remote Mainland China' : 'Desk Remote Global';
   const allDerpHosts = [derpDomain, ...opts.extraDerps];
-  const derpNodesYaml = allDerpHosts.map((host, idx) => [
-    `          - name: ${yamlQuote(`${regionCode}-${idx + 1}`)}`,
-    `            regionid: ${regionId}`,
-    `            hostname: ${yamlQuote(host)}`,
-    `            stunport: ${stunPort}`,
-    `            derpport: ${opts.httpsPort}`,
-    `            ipv4: ${yamlQuote(idx === 0 ? opts.derpIpv4 : '')}`,
-    '            ipv6: ""',
-  ].join('\n')).join('\n');
+  const derpNodesYaml = allDerpHosts.map((host, idx) => {
+    const lines = [
+      `          - name: ${yamlQuote(`${regionCode}-${idx + 1}`)}`,
+      `            regionid: ${regionId}`,
+      `            hostname: ${yamlQuote(host)}`,
+      `            stunport: ${stunPort}`,
+      `            derpport: ${opts.httpsPort}`,
+      `            ipv4: ${yamlQuote(idx === 0 ? derpIpv4 : '')}`,
+      '            ipv6: ""',
+    ];
+    if (opts.derpInsecureTls) {
+      lines.push('            insecurefortests: true');
+    }
+    return lines.join('\n');
+  }).join('\n');
 
   const headscaleConfigMapYaml = `# Generated by scripts/render-k3s-config.mjs
 apiVersion: v1
@@ -337,6 +353,111 @@ ${derpNodesYaml}
     );
   }
 
+  // Hostless path-multiplexed rule lets pure-IP access (bypassing Mainland China IDC unfiled-domain SNI blocks)
+  // serve Desk Remote (/admin, /mobile, /status, /v1/*), Headscale (/key, /ts2021, /machine, /register, /noise, /api/*),
+  // and DERP (/derp*) simultaneously on one TCP port!
+  const multiplexedPathsYaml = `        paths:
+          - path: /derp
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-derp
+                port:
+                  name: derp-https
+          - path: /key
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /ts2021
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /machine
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /register
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /noise
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /api
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-api
+                port:
+                  name: http`;
+
+  const hostRulesYaml = ipMode
+    ? `    - http:\n${multiplexedPathsYaml}`
+    : `    - host: ${yamlQuote(opts.domain)}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-api
+                port:
+                  name: http
+    - host: ${yamlQuote(meshDomain)}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+    - host: ${yamlQuote(derpDomain)}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-derp
+                port:
+                  name: derp-https
+    - http:
+${multiplexedPathsYaml}`;
+
+  const tlsHosts = [...new Set([opts.domain, meshDomain, derpDomain])].filter(h => !isIpv4(h));
+  const tlsSectionYaml = tlsHosts.length
+    ? `  tls:
+    - hosts:
+${tlsHosts.map(h => `        - ${yamlQuote(h)}`).join('\n')}
+      secretName: ${yamlQuote(tlsSecret)}`
+    : `  tls:
+    - secretName: ${yamlQuote(tlsSecret)}`;
+
   const patchLiveYaml = `# Generated by scripts/render-k3s-config.mjs
 apiVersion: apps/v1
 kind: Deployment
@@ -388,52 +509,9 @@ spec:
       name: desk-api
       port:
         name: http
-  tls:
-    - hosts:
-        - ${yamlQuote(opts.domain)}
-        - ${yamlQuote(meshDomain)}
-        - ${yamlQuote(derpDomain)}
-      secretName: ${yamlQuote(tlsSecret)}
+${tlsSectionYaml}
   rules:
-    - host: ${yamlQuote(opts.domain)}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-api
-                port:
-                  name: http
-    - host: ${yamlQuote(meshDomain)}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-headscale
-                port:
-                  name: http
-    - host: ${yamlQuote(derpDomain)}
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-derp
-                port:
-                  name: derp-https
-    - http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-api
-                port:
-                  name: http
+${hostRulesYaml}
 `;
   writePrivateFile(resolve(outDir, 'patch-live.yaml'), patchLiveYaml);
 

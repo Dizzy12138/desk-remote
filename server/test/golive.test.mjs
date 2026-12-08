@@ -88,6 +88,27 @@ test('render-k3s-config.mjs and bootstrap-k3s.sh --dry-run generate 0600 manifes
   assert.match(customHs, /derpport: 44205/);
   assert.match(customHs, /stunport: -1/);
   assert.match(customHs, /ipv4: "183\.195\.251\.174"/);
+
+  // Pure-IP SNI-free mode (--domain 183.195.251.174 --https-port 44205 --derp-insecure-tls) multiplexes API, Headscale, and DERP on one IP:port
+  const { stdout: ipOut } = await execFileAsync(process.execPath, [
+    join(repoRoot, 'scripts/render-k3s-config.mjs'),
+    '--region', 'cn',
+    '--domain', '183.195.251.174',
+    '--https-port', '44205',
+    '--stun-port', '-1',
+    '--derp-insecure-tls',
+    '--output', cnOut,
+  ]);
+  const ipParsed = JSON.parse(ipOut);
+  assert.equal(ipParsed.endpoints.adminConsole, 'https://183.195.251.174:44205/admin');
+  assert.equal(ipParsed.endpoints.meshServer, 'https://183.195.251.174:44205');
+  assert.equal(ipParsed.endpoints.derpRelay, 'https://183.195.251.174:44205');
+  const ipHs = await readFile(join(cnOut, 'headscale-config.yaml'), 'utf8');
+  assert.match(ipHs, /server_url: https:\/\/183\.195\.251\.174:44205/);
+  assert.match(ipHs, /insecurefortests: true/);
+  const ipPatch = await readFile(join(cnOut, 'patch-live.yaml'), 'utf8');
+  assert.match(ipPatch, /- path: \/derp/);
+  assert.match(ipPatch, /- path: \/ts2021/);
 });
 
 test('loadtest-hosted.mjs executes full smoke + concurrent multi-device H6 session benchmark and cleans up tenant', async context => {
