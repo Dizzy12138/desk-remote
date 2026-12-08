@@ -98,3 +98,52 @@ dialog dt { color: var(--muted); font-weight: 600; }
   .fleet-summary { gap: 7px; }
   .fleet-summary > div { padding: 9px; }
 }
+
+/* Accounts, roles and organization settings */
+button, input, select { font: inherit; }
+select { padding: 7px 9px; border: 1px solid #b7c5df; border-radius: 6px; color: var(--ink); background: var(--surface); max-width: 100%; }
+fieldset { border: 0; margin: 0; padding: 0; min-width: 0; display: grid; gap: 10px; }
+fieldset:disabled input, fieldset:disabled select { background: var(--head); }
+h3 { margin: 30px 0 12px; font-size: 1.1rem; }
+.view > h2 + p { margin-bottom: 4px; }
+.hint { margin: 0; font-size: .9rem; }
+.muted { color: var(--muted); margin-inline-start: 4px; font-size: .92rem; }
+.joiner { color: var(--muted); }
+.login-wrap { display: grid; gap: 14px; }
+.login-wrap, #setup-view, #enroll-view { margin-bottom: 14px; }
+.login .field, .key-login .field { display: grid; gap: 10px; }
+.key-login { padding-block: 14px; }
+.key-login summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.key-login[open] summary { margin-bottom: 12px; }
+#sso-button { justify-self: stretch; }
+.user-box { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.identity { color: var(--muted); font-size: .92rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 32ch; }
+nav { overflow-x: auto; scrollbar-width: none; gap: 22px; }
+.bar { gap: 30px; }
+nav a { white-space: nowrap; }
+.form-panel { padding: 20px; display: grid; gap: 10px; max-width: 720px; }
+.form-panel input:not([type=checkbox]), .form-panel select { width: min(460px, 100%); }
+.form-panel .credential input { width: auto; }
+.form-panel .actions { margin-top: 6px; }
+label.check { display: flex; align-items: center; gap: 8px; font-weight: 500; }
+.facts { margin: 0 0 6px; display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px 20px; }
+.facts dt { color: var(--muted); font-weight: 600; font-size: .9rem; }
+.facts dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.row-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.row-actions select { padding: 3px 6px; }
+td > input { width: min(220px, 100%); }
+.totp { display: grid; gap: 14px; justify-items: start; }
+.totp-setup { display: grid; gap: 12px; }
+.qr { padding: 10px; border: 1px solid var(--line); border-radius: 10px; background: white; width: fit-content; }
+.qr img { display: block; width: 184px; height: 184px; image-rendering: pixelated; }
+.secret { font-size: 1rem; letter-spacing: .06em; padding: 3px 8px; border-radius: 5px; background: var(--head); overflow-wrap: anywhere; }
+.totp-form { border: 0; padding: 0; margin: 0; }
+.totp-form input { width: 12ch; letter-spacing: .2em; }
+#approve-details p { margin: 0 0 10px; color: var(--ink); font-weight: 600; }
+@media (max-width: 760px) {
+  .bar { flex-wrap: wrap; gap: 10px 18px; padding-block: 10px; }
+  nav { order: 3; flex-basis: 100%; min-height: 40px; }
+  .identity { max-width: 18ch; }
+  .create input, .create select { width: 100%; }
+}
+
