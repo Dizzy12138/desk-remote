@@ -77,6 +77,7 @@ enum DeskAgent {
     private static var captureRetryFile: URL { stateFile.deletingLastPathComponent().appending(path: "retry-capture") }
     private static var disconnectStreamFile: URL { stateFile.deletingLastPathComponent().appending(path: "disconnect-stream") }
     private static var keychainPrefix: String { stateFile.standardizedFileURL.path }
+    private static var useKeychain: Bool { environment["DESK_AGENT_USE_KEYCHAIN"] == "1" }
 
     static func main() async {
         umask(0o077)
@@ -87,9 +88,10 @@ enum DeskAgent {
                 guard arguments.count == 2 else { throw DeskError.response("请提供管理地址。") }
                 try writeRegistration(await requestRegistration(server: arguments[1]))
             case "registered-server":
-                if FileManager.default.fileExists(atPath: stateFile.path) {
-                    let state = try load()
-                    if state.isRegistered { print(state.server) }
+                if FileManager.default.fileExists(atPath: stateFile.path),
+                   let state = try? load(),
+                   state.isRegistered {
+                    print(state.server)
                 }
             case "local-identity":
                 let state = try load()
@@ -214,7 +216,7 @@ enum DeskAgent {
 
     private static func requestRegistration(server: String) async throws -> DeskDeviceRegistration {
         let management = try DeskAPI(server: server)
-        var state = FileManager.default.fileExists(atPath: stateFile.path) ? try load() : try makeState(server: server)
+        var state = (FileManager.default.fileExists(atPath: stateFile.path) ? (try? load()) : nil) ?? (try makeState(server: server))
         if !serverMatches(server, state: state) {
             guard !state.isRegistered, state.pendingInvitation == nil,
                   (try? await registrationStatus(state))?.state != .approved else {
@@ -269,8 +271,8 @@ enum DeskAgent {
 
     private static func register(server: String?, invitation: String?) async throws -> AgentState {
         var state: AgentState
-        if FileManager.default.fileExists(atPath: stateFile.path) {
-            state = try load()
+        if FileManager.default.fileExists(atPath: stateFile.path), let existing = try? load() {
+            state = existing
             try requireMatchingServer(server, state: state)
             if state.isRegistered { return state }
             guard let pending = state.pendingInvitation ?? invitation else {
@@ -319,7 +321,7 @@ enum DeskAgent {
         guard flock(lock, LOCK_EX) == 0 else { throw DeskError.response("无法锁定本机注册配置。") }
 
         let canRebind = allowRebind && (DeskManagedPolicy.current().server?.isEmpty ?? true)
-        var state = FileManager.default.fileExists(atPath: stateFile.path) ? try load() : try makeState(server: profile.server)
+        var state = (FileManager.default.fileExists(atPath: stateFile.path) ? (try? load()) : nil) ?? (try makeState(server: profile.server))
         if !serverMatches(profile.server, state: state) {
             if canRebind {
                 state = try makeState(server: profile.server)
@@ -631,7 +633,6 @@ enum DeskAgent {
         let raw = try JSONDecoder().decode(StoredAgentState.self, from: Data(contentsOf: stateFile))
         let deviceAccount = "device:\(keychainPrefix)"
         let controllerAccount = "controller:\(keychainPrefix)"
-        let useKeychain = environment["DESK_AGENT_USE_KEYCHAIN"] != "0"
         let credential: String
         var shouldRewrite = false
         if useKeychain, let stored = AgentKeychain.read(account: deviceAccount) {
@@ -643,7 +644,7 @@ enum DeskAgent {
                 shouldRewrite = true
             }
         } else {
-            throw DeskError.response("无法从 macOS 钥匙串读取本机设备密钥。")
+            throw DeskError.response("本机设备凭据需要重新登记。")
         }
 
         var controllerKey = raw.controllerKey
@@ -668,8 +669,11 @@ enum DeskAgent {
     }
 
     private static func save(_ state: AgentState) throws {
-        try FileManager.default.createDirectory(at: stateFile.deletingLastPathComponent(), withIntermediateDirectories: true)
-        let useKeychain = environment["DESK_AGENT_USE_KEYCHAIN"] != "0"
+        try FileManager.default.createDirectory(
+            at: stateFile.deletingLastPathComponent(),
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         let deviceInKeychain = useKeychain && AgentKeychain.write(state.credential, account: "device:\(keychainPrefix)")
         let controllerInKeychain = useKeychain && (state.controllerKey.map {
             AgentKeychain.write($0, account: "controller:\(keychainPrefix)")

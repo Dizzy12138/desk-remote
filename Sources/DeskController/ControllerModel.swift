@@ -1,54 +1,46 @@
 import DeskCore
 import Foundation
-import Security
 import SwiftUI
 
-struct ControllerSettings: Equatable {
+struct ControllerSettings: Codable, Equatable {
     let server: String
     let key: String
+
+    private static var storeFile: URL {
+        URL.applicationSupportDirectory.appending(path: "DeskRemote/controller.json")
+    }
 
     static func load() -> Self? {
         let environment = ProcessInfo.processInfo.environment
         if let server = environment["DESK_SERVER"], let key = environment["DESK_OPERATOR_KEY"] {
             return Self(server: server, key: key)
         }
-        guard let server = UserDefaults.standard.string(forKey: "server") else { return nil }
-        var query: [String: Any] = keychainQuery
-        query[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data, let key = String(data: data, encoding: .utf8) else { return nil }
-        return Self(server: server, key: key)
+        guard let data = try? Data(contentsOf: storeFile),
+              let saved = try? JSONDecoder().decode(Self.self, from: data),
+              !saved.server.isEmpty, !saved.key.isEmpty else {
+            return nil
+        }
+        return saved
     }
 
     func save() throws {
-        let data = Data(key.utf8)
-        let query = Self.keychainQuery
-        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecItemNotFound {
-            var item: [String: Any] = query
-            item[kSecValueData as String] = data
-            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess else { throw Self.keychainError }
-        } else if status != errSecSuccess {
-            throw Self.keychainError
-        }
+        let dir = Self.storeFile.deletingLastPathComponent()
+        try FileManager.default.createDirectory(
+            at: dir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let encoded = try JSONEncoder().encode(self)
+        try encoded.write(to: Self.storeFile, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.storeFile.path)
         UserDefaults.standard.set(server, forKey: "server")
     }
 
     static func clear() {
-        SecItemDelete(keychainQuery as CFDictionary)
+        try? FileManager.default.removeItem(at: storeFile)
         UserDefaults.standard.removeObject(forKey: "server")
         UserDefaults.standard.removeObject(forKey: "accountDisplayName")
     }
-
-    private static let keychainQuery: [String: String] = [
-        kSecClass as String: kSecClassGenericPassword as String,
-        kSecAttrService as String: "DeskRemote.Controller",
-        kSecAttrAccount as String: "operator",
-    ]
-
-    private static let keychainError = DeskError.response("无法把访问密钥保存到 macOS 钥匙串。")
 }
 
 @MainActor

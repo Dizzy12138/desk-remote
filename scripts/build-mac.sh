@@ -88,5 +88,11 @@ else
     /usr/bin/codesign --force --options runtime --timestamp --sign "$sign_identity" "$bundle"
     /usr/bin/codesign --verify --deep --strict "$bundle"
 fi
-install -m 755 "$bin_path/desk-agent" "$PWD/local/desk-agent"
+install -m 755 "$bundle/Contents/Resources/desk-agent" "$PWD/local/desk-agent"
+installed_agent="$HOME/Library/Application Support/DeskRemote/desk-agent"
+if [[ -z "${DESK_APP_OUTPUT:-}" && -f "$installed_agent" ]]; then
+    install -m 700 "$bundle/Contents/Resources/desk-agent" "$installed_agent.new"
+    mv -f "$installed_agent.new" "$installed_agent"
+    /bin/launchctl kickstart -k "gui/$(id -u)/local.deskremote.agent" >/dev/null 2>&1 || true
+fi
 printf '%s\n' "$bundle" "$PWD/local/desk-agent"
