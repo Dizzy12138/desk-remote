@@ -77,17 +77,19 @@ export default async function meRoutes(app) {
   }, async request => {
     const context = await userContext(app, request);
     const { id } = request.params;
-    await transaction(db, async client => {
+    const shard = await transaction(db, async client => {
+      const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [context.orgId]);
       const removed = await one(client, 'DELETE FROM controllers WHERE id = $1 AND user_id = $2 RETURNING name', [id, context.userId]);
       if (!removed) throw issue(404, 'CONTROLLER_NOT_FOUND', '控制端不存在');
       await dropGrantsFor(client, 'controller', id);
       await endSessions(client, now(), 'controller-deleted');
       await audit(client, now(), { orgId: context.orgId, actorType: 'user', actorId: context.userId,
         action: 'controller.delete-own', targetType: 'controller', targetId: id, ip: request.ip, detail: { name: removed.name } });
+      return org?.network_shard ?? 'default';
     });
-    await app.desk.publishPolicy();
-    await app.desk.network?.removeNodes?.(nodeTag('controller', id))
-      .catch(error => app.log.warn({ err: error }, 'failed to remove network node'));
+    await app.desk.publishPolicy(shard);
+    await app.desk.network?.forShard(shard).removeNodes?.(nodeTag('controller', id))
+      .catch(error => app.log.warn({ err: error, shard }, 'failed to remove network node'));
     return { ok: true };
   });
 }

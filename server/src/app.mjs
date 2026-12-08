@@ -1,19 +1,25 @@
+import { timingSafeEqual } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import swagger from '@fastify/swagger';
+import { bearer } from './auth.mjs';
 import { createSecretBox } from './crypto.mjs';
 import { createPool, migrate } from './db.mjs';
-import { DeskError, Errors } from './errors.mjs';
+import { DeskError, Errors, issue } from './errors.mjs';
+import { normalizeNetworkProvider } from './providers/headscale.mjs';
+import { createOidcClient } from './providers/oidc.mjs';
+import { createClusterBus } from './providers/redis.mjs';
+import { createMetrics } from './services/metrics.mjs';
 import { createPolicyPublisher } from './services/policy.mjs';
 import { sweepSessions } from './services/sessions.mjs';
-import { createOidcClient } from './providers/oidc.mjs';
 import { durations, hash, validToken } from './util.mjs';
 import accountRoutes from './routes/account.mjs';
 import adminRoutes from './routes/admin.mjs';
 import clientRoutes from './routes/client.mjs';
 import controllerRoutes from './routes/controller.mjs';
+import eventRoutes from './routes/events.mjs';
 import groupRoutes from './routes/groups.mjs';
 import hostRoutes from './routes/host.mjs';
 import meRoutes from './routes/me.mjs';
@@ -42,7 +48,11 @@ const adminHeaders = {
  * Builds the Desk Remote API.
  * @param options.databaseUrl  PostgreSQL connection string (or pass an existing `pool`)
  * @param options.adminKey     platform administrator key; also administers the default organization
- * @param options.network      NetworkProvider or null
+ * @param options.network      NetworkProvider (single-shard or multi-shard) or null
+ * @param options.redisUrl     Redis connection string for multi-pod SSE push, short-TTL cache & shared rate limits (optional)
+ * @param options.redisKeyPrefix  Redis key/channel namespace prefix (default `'desk'`)
+ * @param options.policyDebounceMs  optional coalescing window for Headscale policy publishes
+ * @param options.metricsToken optional bearer token required on `GET /metrics`
  * @param options.now          clock in epoch milliseconds (tests inject a fake clock)
  * @param options.logger       Fastify logger option
  * @param options.trustProxy   Fastify trustProxy option (set behind a reverse proxy so request.ip is the client)
@@ -52,7 +62,8 @@ const adminHeaders = {
  * @param options.oidcFetch    fetch implementation for identity provider calls (tests)
  * @param options.clientReleases  update feed and minimum compatible version settings
  */
-export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, now = Date.now,
+export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, redisUrl = null,
+  redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
   publicUrl = null, oidcAllowPrivate = false, oidcFetch = fetch, productName = 'Desk Remote', clientReleases = {} }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
@@ -63,6 +74,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     INSERT INTO organizations (id, name, slug, created_at) VALUES ($1, $2, $1, $3) ON CONFLICT (id) DO NOTHING
   `, [DEFAULT_ORG_ID, defaultOrgName, now()]);
 
+  const shardedNetwork = normalizeNetworkProvider(network);
   const app = Fastify({
     logger: logger && { ...(typeof logger === 'object' ? logger : {}), redact: ['req.headers.authorization'] },
     trustProxy,
@@ -70,18 +82,28 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     requestTimeout: 10_000,
     ajv: { customOptions: { coerceTypes: false, removeAdditional: false, useDefaults: false } },
   });
+  const bus = await createClusterBus({ redisUrl, keyPrefix: redisKeyPrefix, log: app.log });
+  const metrics = createMetrics({ db, now });
+  const metricsHash = metricsToken ? Buffer.from(hash(metricsToken), 'hex') : null;
+
   app.decorate('desk', {
-    db, network, now,
+    db,
+    network: shardedNetwork,
+    bus,
+    metrics,
+    now,
     adminHash: Buffer.from(hash(adminKey), 'hex'),
     defaultOrgId: DEFAULT_ORG_ID,
     durations, productName, oidcAllowPrivate,
     publicUrl: publicUrl?.replace(/\/$/, '') ?? null,
     secrets: createSecretBox(dataKey ?? adminKey),
     oidc: createOidcClient({ allowPrivate: oidcAllowPrivate, fetchImpl: oidcFetch }),
-    publishPolicy: createPolicyPublisher({ db, network, now, log: app.log }),
+    publishPolicy: createPolicyPublisher({
+      db, network: shardedNetwork, now, log: app.log, metrics, debounceMs: policyDebounceMs,
+    }),
     clientReleases: {
       enabled: clientReleases.enabled ?? true,
-      latestVersion: clientReleases.latestVersion ?? '0.7.0',
+      latestVersion: clientReleases.latestVersion ?? '0.8.0',
       minVersion: clientReleases.minVersion ?? '0.6.0',
       macosDownloadUrl: clientReleases.macosDownloadUrl ?? null,
       windowsDownloadUrl: clientReleases.windowsDownloadUrl ?? null,
@@ -94,7 +116,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
 
   await app.register(swagger, {
     openapi: {
-      info: { title: 'Desk Remote API', version: '0.7.0' },
+      info: { title: 'Desk Remote API', version: '0.8.0' },
       components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer' } } },
       security: [{ bearer: [] }],
     },
@@ -102,7 +124,17 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   await app.register(cookie);
   await app.register(rateLimit, {
     global: false,
+    ...(bus.rateLimitClient ? { redis: bus.rateLimitClient, nameSpace: `${redisKeyPrefix}:rl:` } : {}),
     errorResponseBuilder: () => Errors.rateLimited(),
+  });
+
+  app.addHook('onRequest', async request => {
+    request.deskStartedAt = process.hrtime.bigint();
+  });
+  app.addHook('onResponse', async (request, reply) => {
+    if (!request.deskStartedAt) return;
+    const elapsedSeconds = Number(process.hrtime.bigint() - request.deskStartedAt) / 1e9;
+    metrics.recordHttp(request.method, request.routeOptions.url ?? 'unmatched', reply.statusCode, elapsedSeconds);
   });
 
   app.setErrorHandler((error, request, reply) => {
@@ -135,10 +167,25 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     });
   }
 
-  app.get('/healthz', { schema: { tags: ['health'], summary: 'Liveness probe' } }, async () => ({ ok: true }));
-  app.get('/readyz', { schema: { tags: ['health'], summary: 'Readiness probe (database reachable)' } }, async () => {
+  app.get('/healthz', { schema: { tags: ['health'], summary: 'Liveness probe', security: [] } }, async () => ({ ok: true }));
+  app.get('/readyz', {
+    schema: { tags: ['health'], summary: 'Readiness probe (database and Redis cluster bus reachable)', security: [] },
+  }, async () => {
     await db.query('SELECT 1');
+    if (!await bus.ping()) throw issue(503, 'REDIS_UNAVAILABLE', 'Redis 集群总线不可用');
     return { ok: true };
+  });
+  app.get('/metrics', {
+    schema: { tags: ['health'], summary: 'Prometheus text-format metrics exporter' },
+  }, async (request, reply) => {
+    if (metricsHash) {
+      const supplied = bearer(request);
+      if (!supplied || !timingSafeEqual(Buffer.from(hash(supplied), 'hex'), metricsHash)) {
+        throw Errors.adminUnauthorized();
+      }
+    }
+    const body = await metrics.render();
+    reply.header('content-type', 'text/plain; version=0.0.4; charset=utf-8').send(body);
   });
   app.get('/openapi.json', { schema: { hide: true } }, async () => app.swagger());
 
@@ -149,13 +196,14 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   await app.register(userRoutes);
   await app.register(groupRoutes);
   await app.register(hostRoutes);
+  await app.register(eventRoutes);
   await app.register(registrationRoutes);
   await app.register(controllerRoutes);
   await app.register(adminRoutes);
   await app.register(platformRoutes);
 
   const sweep = setInterval(() => {
-    sweepSessions(db, now())
+    sweepSessions(db, now(), bus)
       .then(changed => (changed ? app.desk.publishPolicy() : undefined))
       .then(() => db.query(`
         WITH a AS (DELETE FROM web_sessions WHERE expires_at <= $1 OR last_seen_at <= $1 - $2),
@@ -165,12 +213,15 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
       .catch(error => app.log.warn({ err: error }, 'session sweep failed'));
   }, sweepInterval);
   sweep.unref();
-  const republish = network && setInterval(() => { void app.desk.publishPolicy().catch(() => {}); }, 30_000);
+  const republish = shardedNetwork && setInterval(() => {
+    void app.desk.publishPolicy(null, { force: true }).catch(() => {});
+  }, 30_000);
   republish?.unref();
 
   app.addHook('onClose', async () => {
     clearInterval(sweep);
     if (republish) clearInterval(republish);
+    await bus.close();
     if (ownsPool) await db.end();
   });
   return app;

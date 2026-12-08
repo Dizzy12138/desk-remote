@@ -148,7 +148,8 @@ export default async function userRoutes(app) {
   }, async request => {
     const context = await adminContext(app, request, 'users');
     const { id } = request.params;
-    const controllers = await transaction(db, async client => {
+    const { controllers, shard } = await transaction(db, async client => {
+      const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [context.orgId]);
       const target = await loadTarget(client, context, id);
       requireOwnerFor(context, target.role);
       if (context.userId === id) throw issue(409, 'SELF_CHANGE', '不能删除自己');
@@ -163,12 +164,12 @@ export default async function userRoutes(app) {
       await endSessions(client, now(), 'user-deleted');
       await audit(client, now(), { ...adminActor(context, request), action: 'user.delete', targetType: 'user',
         targetId: id, detail: { email: target.email, controllers: owned.length } });
-      return owned;
+      return { controllers: owned, shard: org?.network_shard ?? 'default' };
     });
-    await app.desk.publishPolicy();
+    await app.desk.publishPolicy(shard);
     for (const controller of controllers) {
-      await app.desk.network?.removeNodes?.(nodeTag('controller', controller))
-        .catch(error => app.log.warn({ err: error }, 'failed to remove network node'));
+      await app.desk.network?.forShard(shard).removeNodes?.(nodeTag('controller', controller))
+        .catch(error => app.log.warn({ err: error, shard }, 'failed to remove network node'));
     }
     return { ok: true };
   });

@@ -108,6 +108,7 @@ internal sealed class DeskWindow : Form
     private bool closing;
     private bool closeAfterRelease;
     private bool exitRequested;
+    private volatile bool hostSseConnected;
     private DateTimeOffset nextHostTick;
     private DateTimeOffset nextSessionWatchTick;
     private string? localAddress;
@@ -268,6 +269,7 @@ internal sealed class DeskWindow : Form
             Installation.EnsureProtocolRegistered();
             tray.Visible = true;
             _ = ListenForForwardedLinks(ipcCts.Token);
+            _ = RunHostEventLoop(ipcCts.Token);
             await Execute(Initialize);
             if (!string.IsNullOrWhiteSpace(initialLaunchUri))
             {
@@ -343,6 +345,48 @@ internal sealed class DeskWindow : Form
             {
                 await Task.Delay(500, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
             }
+        }
+    }
+
+    private async Task RunHostEventLoop(CancellationToken token)
+    {
+        int backoffSeconds = 1;
+        while (!token.IsCancellationRequested)
+        {
+            if (!Installation.Ready || !client.Registered)
+            {
+                hostSseConnected = false;
+                await Task.Delay(2000, token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+                continue;
+            }
+            try
+            {
+                await client.WatchHostEvents(
+                    onEvent: async envelope =>
+                    {
+                        backoffSeconds = 1;
+                        if (!IsDisposed && !closing)
+                        {
+                            BeginInvoke(() => ApplyLocalDeviceSnapshot(envelope.LocalDevice));
+                        }
+                        if (envelope.PairingJob is { } job && receive.Checked && localAddress is not null)
+                        {
+                            try { await streaming.AcceptPairing(job); } catch { }
+                        }
+                    },
+                    onStateChanged: connected => hostSseConnected = connected,
+                    token: token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                return;
+            }
+            catch
+            {
+                backoffSeconds = Math.Min(backoffSeconds * 2, 16);
+            }
+            hostSseConnected = false;
+            await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
     }
 
@@ -655,6 +699,11 @@ internal sealed class DeskWindow : Form
     {
         if (!client.Registered) return;
         var info = await client.LocalDeviceStatus();
+        ApplyLocalDeviceSnapshot(info);
+    }
+
+    private void ApplyLocalDeviceSnapshot(LocalDeviceInfo info)
+    {
         if (closing) return;
         ownCode.Text = info.Code;
         pendingHostSession = info.PendingSession;
@@ -804,8 +853,8 @@ internal sealed class DeskWindow : Form
             var now = DateTimeOffset.UtcNow;
             if (client.Registered && now >= nextSessionWatchTick)
             {
-                nextSessionWatchTick = now.AddSeconds(2);
-                await RefreshLocalDeviceState();
+                nextSessionWatchTick = now.AddSeconds(hostSseConnected ? 30 : 2);
+                if (!hostSseConnected) await RefreshLocalDeviceState();
             }
             if (now >= nextHostTick)
             {
@@ -813,7 +862,10 @@ internal sealed class DeskWindow : Form
                 if (client.HasController) UpdateDevices(await client.Devices());
                 if (client.Registered) await UpdateHostHealth();
             }
-            if (client.Registered && receive.Checked && localAddress is not null) await streaming.AcceptPairing();
+            if (client.Registered && receive.Checked && localAddress is not null && !hostSseConnected)
+            {
+                await streaming.AcceptPairing();
+            }
         }
         catch (Exception exception) { if (!busy && !closing) status.Text = exception.Message; }
         finally { polling = false; }
@@ -930,12 +982,7 @@ internal sealed class DeskWindow : Form
                 RefreshControls();
                 try
                 {
-                    while (!stopStream.IsCancellationRequested)
-                    {
-                        await Task.Delay(1500, stopStream.Token);
-                        session = await client.PollSession(session.Lease);
-                        if (session.State != "pending") break;
-                    }
+                    session = await client.WaitForConsent(session.Lease, stopStream.Token);
                     stopStream.Token.ThrowIfCancellationRequested();
                 }
                 finally

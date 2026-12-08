@@ -2,7 +2,7 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Desk Remote API",
-    "version": "0.7.0"
+    "version": "0.8.0"
   },
   "components": {
     "securitySchemes": {
@@ -20,6 +20,7 @@
         "tags": [
           "health"
         ],
+        "security": [],
         "responses": {
           "200": {
             "description": "Default Response"
@@ -29,7 +30,21 @@
     },
     "/readyz": {
       "get": {
-        "summary": "Readiness probe (database reachable)",
+        "summary": "Readiness probe (database and Redis cluster bus reachable)",
+        "tags": [
+          "health"
+        ],
+        "security": [],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/metrics": {
+      "get": {
+        "summary": "Prometheus text-format metrics exporter",
         "tags": [
           "health"
         ],
@@ -1422,6 +1437,43 @@
         }
       }
     },
+    "/v1/host/events": {
+      "get": {
+        "summary": "Real-time SSE push stream for host pairing, consent and disconnect events",
+        "tags": [
+          "host"
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/v1/controller/events": {
+      "get": {
+        "summary": "Real-time SSE push stream for controller session consent and lifecycle updates",
+        "tags": [
+          "controller"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "in": "query",
+            "name": "lease",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
     "/v1/device-request": {
       "get": {
         "summary": "Device registration request status",
@@ -2319,6 +2371,19 @@
         }
       }
     },
+    "/v1/platform/network-shards": {
+      "get": {
+        "summary": "Configured Headscale network shards and tenant counts",
+        "tags": [
+          "platform"
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
     "/v1/platform/organizations": {
       "get": {
         "summary": "List organizations",
@@ -2367,6 +2432,10 @@
                     "minimum": 0,
                     "nullable": true
                   },
+                  "networkShard": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
+                  },
                   "owner": {
                     "type": "object",
                     "required": [
@@ -2400,7 +2469,7 @@
     },
     "/v1/platform/organizations/{id}": {
       "patch": {
-        "summary": "Update an organization (plan, limits, suspension)",
+        "summary": "Update an organization (plan, limits, suspension, network shard)",
         "tags": [
           "platform"
         ],
@@ -2433,6 +2502,10 @@
                   },
                   "allowExternalAssistance": {
                     "type": "boolean"
+                  },
+                  "networkShard": {
+                    "type": "string",
+                    "pattern": "^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$"
                   }
                 }
               }

@@ -59,6 +59,7 @@ internal record UpdateInfo(
 );
 
 internal record ControllerApprovalDraft(string Server, string PendingKey, string Code, long Expires, Uri ApprovalUrl);
+internal record HostEventEnvelope(string? Type, LocalDeviceInfo LocalDevice, Pairing? PairingJob);
 
 internal static class EnrollmentLink
 {
@@ -104,7 +105,7 @@ internal sealed class DeskClient
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
     internal static readonly string Data = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskRemote");
     private static readonly string IdentityFile = Path.Combine(Data, "identity.dpapi");
-    private static readonly HttpClient Http = new(new HttpClientHandler
+    private static HttpClientHandler CreateHttpHandler() => new()
     {
         AllowAutoRedirect = false,
         ServerCertificateCustomValidationCallback = (request, certificate, chain, errors) =>
@@ -124,7 +125,10 @@ internal sealed class DeskClient
                 foreach (var element in chain.ChainElements) trusted.ChainPolicy.ExtraStore.Add(element.Certificate);
             return trusted.Build(certificate);
         }
-    }) { Timeout = TimeSpan.FromSeconds(20) };
+    };
+
+    private static readonly HttpClient Http = new(CreateHttpHandler()) { Timeout = TimeSpan.FromSeconds(20) };
+    private static readonly HttpClient StreamHttp = new(CreateHttpHandler()) { Timeout = Timeout.InfiniteTimeSpan };
     private static readonly HttpMethod Patch = new("PATCH");
 
     internal Identity? Local { get; private set; }
@@ -318,6 +322,136 @@ internal sealed class DeskClient
     internal async Task<StreamLease> PollSession(string lease) =>
         (await Control(HttpMethod.Get, $"v1/sessions/{Guid.Parse(lease):D}")).Deserialize<StreamLease>(Json)
             ?? throw new InvalidDataException("无法读取会话确认状态。");
+
+    internal async Task WatchHostEvents(
+        Func<HostEventEnvelope, Task> onEvent,
+        Action<bool>? onStateChanged,
+        CancellationToken token)
+    {
+        if (!Registered || Local is null) return;
+        await ReadSseStream(
+            Local.Server,
+            "v1/host/events",
+            Local.DeviceKey,
+            onConnected: () => onStateChanged?.Invoke(true),
+            onFrame: async (eventType, data) =>
+            {
+                if (eventType is "snapshot" or "update")
+                {
+                    var envelope = JsonSerializer.Deserialize<HostEventEnvelope>(data, Json);
+                    if (envelope is not null) await onEvent(envelope);
+                }
+                return false;
+            },
+            token: token);
+    }
+
+    internal async Task<StreamLease> WaitForConsent(string lease, CancellationToken token)
+    {
+        string normalized = Guid.Parse(lease).ToString("D");
+        while (!token.IsCancellationRequested)
+        {
+            try
+            {
+                StreamLease? resolved = null;
+                string origin = ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。");
+                string key = Local?.ControllerKey ?? throw new InvalidOperationException("请先登录控制端账号。");
+                await ReadSseStream(
+                    origin,
+                    $"v1/controller/events?lease={normalized}",
+                    key,
+                    onConnected: null,
+                    onFrame: (eventType, data) =>
+                    {
+                        if (eventType == "session")
+                        {
+                            var status = JsonSerializer.Deserialize<StreamLease>(data, Json);
+                            if (status is not null && status.State != "pending")
+                            {
+                                resolved = status;
+                                return Task.FromResult(true);
+                            }
+                        }
+                        else if (eventType == "ended")
+                        {
+                            using var doc = JsonDocument.Parse(data);
+                            var root = doc.RootElement;
+                            int codeStatus = root.TryGetProperty("status", out var s) ? s.GetInt32() : 409;
+                            string? errCode = root.TryGetProperty("code", out var c) ? c.GetString() : null;
+                            string msg = root.TryGetProperty("message", out var m) && m.GetString() is { } text ? text : "会话已结束";
+                            throw new DeskApiException(msg, codeStatus, errCode);
+                        }
+                        return Task.FromResult(false);
+                    },
+                    token: token);
+                if (resolved is not null) return resolved;
+            }
+            catch (DeskApiException) { throw; }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch
+            {
+                // Fallback to HTTP polling when an intermediate proxy buffers or drops SSE.
+            }
+            await Task.Delay(2000, token);
+            var polled = await PollSession(normalized);
+            if (polled.State != "pending") return polled;
+        }
+        throw new OperationCanceledException(token);
+    }
+
+    private static async Task ReadSseStream(
+        string serverOrigin,
+        string route,
+        string key,
+        Action? onConnected,
+        Func<string, string, Task<bool>> onFrame,
+        CancellationToken token)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(SecureServer(serverOrigin), route));
+        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+        request.Headers.TryAddWithoutValidation("X-Desk-Client-Platform", ClientPlatform);
+        request.Headers.TryAddWithoutValidation("X-Desk-Client-Version", Installation.Revision);
+        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        using var response = await StreamHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new DeskApiException($"事件流返回 HTTP {(int)response.StatusCode}。", (int)response.StatusCode);
+        }
+        onConnected?.Invoke();
+        await using var stream = await response.Content.ReadAsStreamAsync(token);
+        using var reader = new StreamReader(stream);
+        string currentEvent = "message";
+        var dataLines = new List<string>();
+        while (!token.IsCancellationRequested)
+        {
+            using var readBudget = CancellationTokenSource.CreateLinkedTokenSource(token);
+            readBudget.CancelAfter(TimeSpan.FromSeconds(60));
+            string? line = await reader.ReadLineAsync(readBudget.Token);
+            if (line is null) break;
+            if (line.Length == 0)
+            {
+                if (dataLines.Count > 0)
+                {
+                    string payload = string.Join("\n", dataLines);
+                    dataLines.Clear();
+                    if (await onFrame(currentEvent, payload)) return;
+                }
+                currentEvent = "message";
+                continue;
+            }
+            if (line.StartsWith(':')) continue;
+            if (line.StartsWith("event:", StringComparison.Ordinal))
+            {
+                currentEvent = line[6..].Trim();
+            }
+            else if (line.StartsWith("data:", StringComparison.Ordinal))
+            {
+                string value = line[5..];
+                if (value.StartsWith(' ')) value = value[1..];
+                dataLines.Add(value);
+            }
+        }
+    }
 
     internal Task Heartbeat(string? issue, string? address) =>
         Host(HttpMethod.Post, "v1/heartbeat", new

@@ -304,11 +304,15 @@ internal sealed class Streaming(DeskClient client)
         catch (TaskCanceledException) { return "stream"; }
     }
 
-    internal async Task AcceptPairing()
+    internal async Task AcceptPairing(Pairing? pushedJob = null)
     {
         if (hostAddress is null || host is not { HasExited: false } || !File.Exists(FileInHost("cert.pem"))) return;
-        var queue = await client.Host(HttpMethod.Get, "v1/pairing");
-        var job = queue.GetProperty("job").Deserialize<Pairing>(DeskClient.Json);
+        Pairing? job = pushedJob;
+        if (job is null)
+        {
+            var queue = await client.Host(HttpMethod.Get, "v1/pairing");
+            job = queue.GetProperty("job").Deserialize<Pairing>(DeskClient.Json);
+        }
         if (job is null || job.Lease == lastPairing || !DeskClient.TailnetAddress(job.Source) ||
             job.Pin.Length != 4 || !job.Pin.All(char.IsAsciiDigit)) return;
         using var expected = X509Certificate2.CreateFromPem(await File.ReadAllTextAsync(FileInHost("cert.pem")));

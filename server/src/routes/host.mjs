@@ -25,15 +25,15 @@ export default async function hostRoutes(app) {
     };
 
     app.get(path, { schema: { tags: ['network'], summary: `Network identity for the ${role} role` } }, async request => {
-      const { id } = await identify(request);
-      const network = requireNetwork();
-      return { server: network.server, tag: await networkTag(db, role, id) };
+      const { id, networkShard } = await identify(request);
+      const shard = requireNetwork().forShard(networkShard);
+      return { server: shard.server, tag: await networkTag(db, role, id) };
     });
 
     app.post(path, { schema: { tags: ['network'], summary: `One-time network enrollment key for the ${role} role` } },
       async request => {
-        const { id } = await identify(request);
-        const network = requireNetwork();
+        const { id, networkShard } = await identify(request);
+        const shard = requireNetwork().forShard(networkShard);
         const tag = await networkTag(db, role, id);
         // Serialize per tag across instances so concurrent requests share one key.
         return transaction(db, async client => {
@@ -41,11 +41,11 @@ export default async function hostRoutes(app) {
           const existing = await one(client, 'SELECT server, key FROM network_admissions WHERE tag = $1 AND expires > $2',
             [tag, now()]);
           if (existing) return existing;
-          await app.desk.publishPolicy();
-          if ((await network.nodes()).some(node => node.tags?.includes(tag))) {
+          await app.desk.publishPolicy(networkShard);
+          if (await shard.hasTag(tag)) {
             throw issue(409, 'NETWORK_NODE_EXISTS', '该设备已绑定一个组网节点，请恢复原节点或由管理员移除旧节点');
           }
-          const ticket = await network.enroll(tag);
+          const ticket = await shard.enroll(tag);
           await client.query(`
             INSERT INTO network_admissions (tag, server, key, expires) VALUES ($1, $2, $3, $4)
             ON CONFLICT (tag) DO UPDATE SET server = excluded.server, key = excluded.key, expires = excluded.expires
@@ -68,15 +68,18 @@ export default async function hostRoutes(app) {
   }, async request => {
     const controller = await controllerContext(app, request);
     const device = await one(db, `
-      SELECT d.id FROM devices d JOIN organizations o ON o.id = d.org_id
+      SELECT d.id, o.network_shard AS "networkShard" FROM devices d JOIN organizations o ON o.id = d.org_id
       WHERE d.credential = $1 AND NOT d.disabled AND NOT o.disabled
     `, [hash(request.body.deviceCredential)]);
     if (!device) throw issue(403, 'DEVICE_UNAUTHORIZED', '本机设备凭据无效或已暂停');
+    if (device.networkShard !== controller.networkShard) {
+      throw issue(409, 'CROSS_SHARD_BIND_UNSUPPORTED', '本机设备与当前控制端不在同一组网分片，无法共用节点');
+    }
     await db.query('UPDATE controllers SET host_device_id = $1 WHERE id = $2', [device.id, controller.id]);
-    await app.desk.publishPolicy();
+    await app.desk.publishPolicy(controller.networkShard);
     return {
       hostDeviceID: device.id,
-      server: app.desk.network?.server ?? null,
+      server: app.desk.network?.forShard(controller.networkShard).server ?? null,
       tag: await networkTag(db, 'controller', controller.id),
     };
   });
@@ -84,31 +87,7 @@ export default async function hostRoutes(app) {
   app.get('/v1/local-device', { schema: { tags: ['host'], summary: 'Own device code, health and incoming session status' } },
     async request => {
       const host = await hostContext(app, request);
-      const timestamp = now();
-      const device = await one(db, `
-        SELECT access_code AS code, last_seen AS "lastSeen", address, ready, health_reason AS "healthReason"
-        FROM devices WHERE id = $1
-      `, [host.id]);
-      const lease = await one(db, `
-        SELECT id, state, method, controller_name AS "controllerName", controller_org_id AS "controllerOrgId",
-               controller_org_name AS "controllerOrgName", expires, started_at AS "startedAt"
-        FROM leases WHERE device_id = $1 AND expires > $2
-      `, [host.id, timestamp]);
-      const status = deviceStatus(device, timestamp);
-      const summary = lease && {
-        lease: lease.id,
-        controllerName: lease.controllerName,
-        controllerOrgName: lease.controllerOrgName,
-        external: Boolean(lease.controllerOrgId && lease.controllerOrgId !== host.orgId),
-        method: lease.method,
-      };
-      return {
-        code: device.code,
-        statusDetail: deviceStatusDetail(device, status),
-        healthReason: status === 'unavailable' ? device.healthReason : null,
-        pendingSession: lease?.state === 'pending' ? { ...summary, expires: lease.expires } : null,
-        activeSession: lease?.state === 'active' ? { ...summary, startedAt: lease.startedAt } : null,
-      };
+      return loadLocalDeviceSnapshot(app, host);
     });
 
   app.post('/v1/host/sessions/:id/decision', {
@@ -207,20 +186,55 @@ export default async function hostRoutes(app) {
   });
 }
 
+/** Builds the `/v1/local-device` payload (shared with SSE `/v1/host/events`). */
+export async function loadLocalDeviceSnapshot(app, host) {
+  const { db, now } = app.desk;
+  const timestamp = now();
+  const device = await one(db, `
+    SELECT access_code AS code, last_seen AS "lastSeen", address, ready, health_reason AS "healthReason"
+    FROM devices WHERE id = $1
+  `, [host.id]);
+  const lease = await one(db, `
+    SELECT id, state, method, controller_name AS "controllerName", controller_org_id AS "controllerOrgId",
+           controller_org_name AS "controllerOrgName", expires, started_at AS "startedAt"
+    FROM leases WHERE device_id = $1 AND expires > $2
+  `, [host.id, timestamp]);
+  const status = deviceStatus(device, timestamp);
+  const summary = lease && {
+    lease: lease.id,
+    controllerName: lease.controllerName,
+    controllerOrgName: lease.controllerOrgName,
+    external: Boolean(lease.controllerOrgId && lease.controllerOrgId !== host.orgId),
+    method: lease.method,
+  };
+  return {
+    code: device.code,
+    statusDetail: deviceStatusDetail(device, status),
+    healthReason: status === 'unavailable' ? device.healthReason : null,
+    pendingSession: lease?.state === 'pending' ? { ...summary, expires: lease.expires } : null,
+    activeSession: lease?.state === 'active' ? { ...summary, startedAt: lease.startedAt } : null,
+  };
+}
+
 /** Replaces a device's long-term connection password and revokes temporary sessions that used the old one. */
 export async function rotateConnectionPassword(app, request, deviceID, orgId, actor) {
-  const { db, now } = app.desk;
+  const { db, now, bus } = app.desk;
   const password = generatedPassword();
-  const revoked = await transaction(db, async client => {
+  const { removedIds, shard } = await transaction(db, async client => {
+    const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [orgId]);
     const changed = await client.query('UPDATE devices SET connection_password = $1 WHERE id = $2 AND org_id = $3',
       [hash(password), deviceID, orgId]);
     if (!changed.rowCount) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
-    const removed = (await client.query('DELETE FROM leases WHERE device_id = $1 AND temporary', [deviceID])).rowCount;
+    const removed = (await client.query('DELETE FROM leases WHERE device_id = $1 AND temporary RETURNING id', [deviceID])).rows;
     await endSessions(client, now(), 'password-rotated');
     await audit(client, now(), { ...actor, ip: request.ip, action: 'device.connection-password.rotate',
-      targetType: 'device', targetId: deviceID, detail: { revokedSessions: removed } });
-    return removed;
+      targetType: 'device', targetId: deviceID, detail: { revokedSessions: removed.length } });
+    return { removedIds: removed.map(row => row.id), shard: org?.network_shard ?? 'default' };
   });
-  if (revoked) await app.desk.publishPolicy();
+  if (removedIds.length) {
+    await app.desk.publishPolicy(shard);
+    await bus?.emit(`host:${deviceID}`, { type: 'session-revoked' });
+    for (const id of removedIds) await bus?.emit(`lease:${id}`, { type: 'revoked' });
+  }
   return { password };
 }

@@ -48,9 +48,13 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 | `DESK_PUBLIC_URL` | 对外访问地址，如 `https://desk.example.cn`，用于生成单点登录回调地址与设备登记链接 |
 | `DESK_OIDC_ALLOW_PRIVATE` | 设为 `true` 允许内网身份提供方（仅私有化部署；托管环境要求公网 HTTPS，防止 SSRF） |
 | `DESK_UPDATE_ENABLED` | 是否开启客户端自动更新提示与更新源（默认 `true`，私有化可设 `false`） |
-| `DESK_CLIENT_LATEST_VERSION` / `DESK_CLIENT_MIN_VERSION` | 最新客户端版本与最低兼容版本（默认 `0.7.0` / `0.6.0`；低于最低版本返回 `426 UPGRADE_REQUIRED`） |
+| `DESK_CLIENT_LATEST_VERSION` / `DESK_CLIENT_MIN_VERSION` | 最新客户端版本与最低兼容版本（默认 `0.8.0` / `0.6.0`；低于最低版本返回 `426 UPGRADE_REQUIRED`） |
 | `DESK_MACOS_DOWNLOAD_URL` / `DESK_WINDOWS_DOWNLOAD_URL` | macOS `.pkg` 与 Windows `.msi` 下载地址；配置后服务端自动提供 Sparkle 2.x 更新源 `/v1/client/appcast.xml` |
 | `DESK_SPARKLE_EDDSA_SIGNATURE` / `DESK_MACOS_DOWNLOAD_LENGTH` | 可选，Sparkle 更新包的 EdDSA 签名与字节长度 |
+| `REDIS_URL` / `DESK_REDIS_PREFIX` | 可选，多 Pod 部署时的 Redis 连接串与键前缀（用于跨实例 SSE 实时推送、全集群限流与短缓存；未设置时自动回退进程内内存总线） |
+| `DESK_HEADSCALE_SHARDS` | 可选，多 Headscale 分片 JSON 映射（例如 `'{"default":{"url":"https://mesh1...","apiKey":"..."},"vip":{...}}'`）；单分片部署可继续用 `DESK_HEADSCALE_URL` + `DESK_HEADSCALE_API_KEY` |
+| `DESK_POLICY_DEBOUNCE_MS` | Headscale 网络策略合并发布窗口（默认 `50` 毫秒，叠加 SHA-256 摘要去重，避免高并发会话重复写策略） |
+| `DESK_METRICS_TOKEN` | 可选，访问 Prometheus 指标端点 `GET /metrics` 所需的 Bearer Token |
 
 > 0.7.0 起服务端改用 PostgreSQL，旧版 `local/desk.sqlite` 数据不会自动迁移，试点设备需重新登记。
 
@@ -106,6 +110,29 @@ export DESK_HEADSCALE_API_KEY="$(cat /path/to/headscale-api.key)"
 ```
 
 Desk Remote 会在该实例发布根据设备分配生成的网络访问规则，现有规则会被覆盖。两端自动申请一次性入网凭据，使用 Tailscale 建立加密连接。网络允许时直连，无法直连时使用 Headscale 配置的 DERP。两台电脑都只需出站连接。建议沿用 Headscale 的默认 Tailscale IPv4 地址段。
+
+### 多 Pod 高可用、Headscale 分片、监控与异地备份（k3s `cn` / `global`）
+
+- **实时推送（SSE + 自动降级轮询）**：被控端与控制端分别通过 `GET /v1/host/events` 与 `GET /v1/controller/events?lease=...` 订阅实时配对、本机确认与一键断开推送；多 Pod 经 Redis Pub/Sub 跨节点扇出，代理缓冲或断线时客户端自动回退到 HTTP 轮询。
+- **Headscale 多分片隔离**：通过 `DESK_HEADSCALE_SHARDS` 配置多个 Headscale 控制面分片，平台接口 `GET /v1/platform/network-shards` 查看分片容量，创建或更新组织时用 `networkShard` 把大客户隔离到专属分片。
+- **k3s 多 Pod 零停机部署（`cn` 境内 / `global` 海外独立区域）**：
+  ```sh
+  # 构建生产镜像（非 root Alpine）
+  docker build -f server/Dockerfile -t ghcr.io/dizzy12138/desk-remote-server:0.8.0 .
+
+  # 按 deploy/k8s/base/secret.example.yaml 创建 desk-secrets 后，分别部署境内 cn（3 副本 API + 境内对象存储备份）或海外 global：
+  kubectl apply -k deploy/k8s/overlays/cn
+  kubectl apply -k deploy/k8s/overlays/global
+  ```
+  包含自建鉴权 DERP（`-verify-clients`）、`RollingUpdate (maxUnavailable: 0)`、`PodDisruptionBudget`、`/healthz` 与 `/readyz`（同时校验 PostgreSQL 与 Redis），以及 `deploy/k8s/base/prometheus-alerts.yaml` 告警规则（抓取 `GET /metrics`）。
+- **加密异地备份与恢复演练**：
+  ```sh
+  # 生成压缩 + AES-256 加密 + SHA-256 校验的 PostgreSQL 备份（配置 DESK_BACKUP_S3_URI 时自动上传 S3 兼容对象存储）
+  DATABASE_URL='postgres://...' DESK_REGION=cn DESK_BACKUP_PASSPHRASE='...' scripts/backup-db.sh
+
+  # 校验 SHA-256、解密并单事务恢复校验
+  TARGET_DATABASE_URL='postgres://...' DESK_BACKUP_PASSPHRASE='...' scripts/restore-db.sh /path/to/desk-cn-*.dump.enc
+  ```
 
 ## 构建通用签名安装包与运行时登记（推荐）
 

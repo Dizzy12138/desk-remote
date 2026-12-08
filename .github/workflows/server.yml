@@ -3,9 +3,9 @@ name: server
 on:
   push:
     branches: [main]
-    paths: ['server/**', '.github/workflows/server.yml']
+    paths: ['server/**', 'scripts/*-db.sh', 'deploy/**', '.github/workflows/server.yml']
   pull_request:
-    paths: ['server/**', '.github/workflows/server.yml']
+    paths: ['server/**', 'scripts/*-db.sh', 'deploy/**', '.github/workflows/server.yml']
 
 jobs:
   test:
@@ -20,11 +20,17 @@ jobs:
         ports: ['5432:5432']
         options: >-
           --health-cmd "pg_isready -U desk" --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
     defaults:
       run:
         working-directory: server
     env:
       DESK_TEST_DATABASE_URL: postgres://desk:desk@127.0.0.1:5432/desk
+      DESK_TEST_REDIS_URL: redis://127.0.0.1:6379
       DATABASE_URL: postgres://desk:desk@127.0.0.1:5432/desk
     steps:
       - uses: actions/checkout@v4
@@ -33,7 +39,12 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: server/package-lock.json
+      - name: Install PostgreSQL client tools for backup/restore drill test
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
       - run: npm ci
       - run: npm test
       - name: OpenAPI document is up to date
         run: npm run openapi && git diff --exit-code openapi.json
+      - name: Container image builds cleanly
+        working-directory: .
+        run: docker build -f server/Dockerfile -t desk-remote-server:ci .
