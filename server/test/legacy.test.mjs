@@ -1,26 +1,12 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
 import test from 'node:test';
-import { createDeskServer } from './server.mjs';
+import { admin, startServer } from './helpers.mjs';
 
-const admin = 'a'.repeat(32);
 const credential = 'c'.repeat(32);
 
 test('registration without a routable address and isolation across controllers', async context => {
   let now = 1_000_000;
-  const server = createDeskServer({ databasePath: ':memory:', adminKey: admin, now: () => now });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  context.after(() => new Promise(resolve => server.close(resolve)));
-  const base = `http://127.0.0.1:${server.address().port}`;
-
-  async function request(method, path, key, body) {
-    const headers = {};
-    if (key) headers.authorization = `Bearer ${key}`;
-    if (body) headers['content-type'] = 'application/json';
-    const response = await fetch(base + path, { method, headers, body: body && JSON.stringify(body) });
-    return { status: response.status, data: await response.json() };
-  }
+  const { base, request } = await startServer(context, { now: () => now });
 
   const page = await fetch(base + '/admin');
   assert.equal(page.status, 200);
@@ -85,10 +71,10 @@ test('registration without a routable address and isolation across controllers',
   const deviceStatus = (await request('GET', '/v1/devices', first.key)).data[0];
   assert.equal(deviceStatus.networkReady, true);
   assert.equal(deviceStatus.status, 'unavailable');
-  assert.equal(deviceStatus.statusDetail, '被控 Mac 缺少录屏权限');
+  assert.equal(deviceStatus.statusDetail, '被控端缺少录屏权限');
   assert.equal((await request('GET', '/v1/local-device', credential)).data.statusDetail, deviceStatus.statusDetail);
   assert.equal((await request('GET', '/v1/admin/devices', admin)).data.devices[0].statusDetail, deviceStatus.statusDetail);
-  assert.deepEqual(await request('POST', path, first.key), { status: 409, data: { message: deviceStatus.statusDetail } });
+  assert.deepEqual(await request('POST', path, first.key), { status: 409, data: { code: 'DEVICE_UNAVAILABLE', message: deviceStatus.statusDetail, reason: 'capture-permission' } });
   await request('POST', '/v1/heartbeat', credential, { ready: true, address: '100.64.0.42' });
   assert.equal((await request('GET', '/v1/devices', first.key)).data[0].statusDetail, '可接收连接');
   await request('PATCH', secondPath, admin, { deviceIDs: [id] });
@@ -150,19 +136,7 @@ test('preauthorized controllers and managed pairing are scoped to assigned devic
     },
   };
 
-  const server = createDeskServer({ databasePath: ':memory:', adminKey: admin, network });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  context.after(() => new Promise(resolve => server.close(resolve)));
-  const base = `http://127.0.0.1:${server.address().port}`;
-
-  async function request(method, path, key, body) {
-    const headers = {};
-    if (key) headers.authorization = `Bearer ${key}`;
-    if (body) headers['content-type'] = 'application/json';
-    const response = await fetch(base + path, { method, headers, body: body && JSON.stringify(body) });
-    return { status: response.status, data: await response.json() };
-  }
+  const { base, request } = await startServer(context, { network });
 
   const controllerKey = 'b'.repeat(32);
   const { data: { invitation, id: controller } } = await request('POST', '/v1/admin/controller-invitations', admin, { name: 'Control' });
@@ -219,19 +193,7 @@ test('one deployment registers two bidirectional Macs with one network identity 
     async nodes() { return nodes; },
     address(snapshot, tag) { return snapshot.find(node => node.tags.includes(tag))?.ip; },
   };
-  const server = createDeskServer({ databasePath: ':memory:', adminKey: admin, network, now: () => time });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  context.after(() => new Promise(resolve => server.close(resolve)));
-  const base = `http://127.0.0.1:${server.address().port}`;
-
-  async function request(method, path, key, body) {
-    const headers = {};
-    if (key) headers.authorization = `Bearer ${key}`;
-    if (body) headers['content-type'] = 'application/json';
-    const response = await fetch(base + path, { method, headers, body: body && JSON.stringify(body) });
-    return { status: response.status, data: await response.json() };
-  }
+  const { base, request } = await startServer(context, { network, now: () => time });
 
   const deploy = '/v1/admin/deployments';
   assert.equal((await request('POST', deploy, credential, { limit: 2 })).status, 401);

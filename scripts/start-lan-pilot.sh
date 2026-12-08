@@ -101,6 +101,8 @@ export DESK_LAN_TLS_CERT="$root/server.pem"
 export DESK_LAN_TLS_KEY="$root/server.key"
 export NODE_EXTRA_CA_CERTS="$root/Desk Remote 试点 CA.cer"
 printf '跨机后台 https://%s:8843/admin\n仅将此公用证书交给 Windows 使用 %s\n' "$lan_ip" "$NODE_EXTRA_CA_CERTS"
-node --disable-warning=ExperimentalWarning server/server.mjs &
+export DATABASE_URL="${DATABASE_URL:-postgres://desk:desk@127.0.0.1:5432/desk}"
+(cd server && npm ci --omit=dev --silent)
+node server/server.mjs &
 api_pid=$!
 wait "$api_pid"

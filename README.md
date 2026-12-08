@@ -10,7 +10,15 @@
 
 ## 启动管理后台
 
-需要 Node.js 22.13+。启动命令：
+需要 Node.js 22.13+ 和 PostgreSQL 14+（推荐 17）。本机开发可用 Docker 启动数据库：
+
+```sh
+docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e POSTGRES_DB=desk \
+  -p 127.0.0.1:5432:5432 -v desk-pg:/var/lib/postgresql/data postgres:17-alpine
+(cd server && npm ci)
+```
+
+启动命令（首次启动会自动执行数据库迁移，也可单独运行 `npm run migrate --prefix server`）：
 
 ```sh
 (
@@ -20,11 +28,36 @@
     openssl rand -hex 32 > local/admin.key
   fi
   export DESK_ADMIN_KEY="$(cat local/admin.key)"
-  exec node --disable-warning=ExperimentalWarning server/server.mjs
+  export DATABASE_URL='postgres://desk:desk@127.0.0.1:5432/desk'
+  exec node server/server.mjs
 )
 ```
 
-打开 [本机管理后台](http://127.0.0.1:8787/admin)，使用 `DESK_ADMIN_KEY` 登录。后续启动可继续使用原管理密钥。SQLite 数据默认保存在 `local/desk.sqlite`。
+打开 [本机管理后台](http://127.0.0.1:8787/admin)，使用 `DESK_ADMIN_KEY` 登录。后续启动可继续使用原管理密钥。
+
+| 环境变量 | 说明 |
+| --- | --- |
+| `DATABASE_URL` | PostgreSQL 连接串（必填） |
+| `DESK_ADMIN_KEY` | 平台管理员密钥，至少 32 个 URL 安全字符；同时管理默认组织 |
+| `DESK_PORT` / `DESK_BIND` | 监听端口与地址，默认 `8787` / `127.0.0.1` |
+| `DESK_TRUST_PROXY` | 位于反向代理后时设为 `true`、跳数或代理地址列表，用于获取真实客户端 IP（限流与审计） |
+| `DESK_LOG_LEVEL` | `info`（默认 JSON 日志）、`debug`、`silent` 等 |
+| `DESK_DEFAULT_ORG_NAME` | 默认组织名称 |
+| `DESK_LAN_TLS_BIND` / `_CERT` / `_KEY` / `_PORT` | 局域网试点的可选 HTTPS 监听 |
+
+> 0.7.0 起服务端改用 PostgreSQL，旧版 `local/desk.sqlite` 数据不会自动迁移，试点设备需重新登记。
+
+### 托管多组织
+
+托管服务中每个客户是一个组织，数据按组织隔离。平台管理员用 `DESK_ADMIN_KEY` 创建组织，返回的令牌只显示一次，交给该组织管理员登录同一个网页后台：
+
+```sh
+curl -sX POST https://desk.example.org/v1/platform/organizations \
+  -H "authorization: Bearer $DESK_ADMIN_KEY" -H 'content-type: application/json' \
+  -d '{"name":"Acme","slug":"acme","deviceLimit":50}'
+```
+
+组织可在 `PATCH /v1/admin/organization` 中关闭 `allowExternalAssistance`，禁止其他组织的控制端用临时协助密码连接本组织设备。长期连接密码只在本组织内有效。会话历史与审计分别见 `GET /v1/admin/sessions`、`GET /v1/admin/audit`，网页后台「活动记录」页展示最近记录。完整接口见 [`server/openapi.json`](server/openapi.json)（运行时也可访问 `/openapi.json`）。错误响应统一为 `{"code": "...", "message": "..."}`，客户端应按 `code` 判断。
 
 用于多机时，通过现有 HTTPS 反向代理提供设备可访问的管理地址。被控 Mac 通过出站 HTTPS 注册和上报心跳，无需固定公网 IP 或入站端口。`127.0.0.1` 只适用于运行管理服务的那台 Mac。
 
@@ -113,7 +146,7 @@ Mac 同时运行 Desk Remote 后台和 Headscale，无需第三台设备。准�
 scripts/start-lan-pilot.sh
 ```
 
-如果网卡为其他名称，把 Mac 的局域网 IP 作为第一个参数。脚本使用原来的 SQLite 和管理员密钥，保持 `127.0.0.1:8787` 供已登记的 Mac 使用，并提供 `https://<Mac 局域网 IP>:8843/admin` 给另一台机器。保持终端运行。若系统询问，允许 Headscale 和 Node 接收局域网连接。
+如果网卡为其他名称，把 Mac 的局域网 IP 作为第一个参数。脚本使用 `DATABASE_URL`（默认本机 Docker PostgreSQL）和原管理员密钥，保持 `127.0.0.1:8787` 供已登记的 Mac 使用，并提供 `https://<Mac 局域网 IP>:8843/admin` 给另一台机器。保持终端运行。若系统询问，允许 Headscale 和 Node 接收局域网连接。
 
 1. 安装 Mac 0.5.4 或更新版通用安装包。后台组网和串流组件都在包内。预置了当前局域网试点证书的版本只在 Desk Remote 后台服务内信任该证书。首次接收远控时允许录屏和辅助功能权限。
 2. 将 Windows 0.5.4 或更新版单文件 EXE 传到另一台电脑并双击。首次按 Desk Remote 引导确认系统授权，程序会安装自己的 Windows 后台组网服务、配置仅组网地址可访问的串流端口，并沿用本机已登记的身份或按内置配置登记。
@@ -133,11 +166,11 @@ scripts/build-mac.sh
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
-node --disable-warning=ExperimentalWarning --test server/server.test.mjs
-node --disable-warning=ExperimentalWarning scripts/smoke-agent.mjs ./local/desk-agent
+npm test --prefix server
+node scripts/smoke-agent.mjs ./local/desk-agent
 ```
 
-后两项使用本机回环地址。代理集成测试需要空闲的本机 47989 端口来模拟 Sunshine。
+后两项使用本机回环地址和 PostgreSQL（`DESK_TEST_DATABASE_URL` / `DATABASE_URL`，默认 `postgres://desk:desk@127.0.0.1:5432/desk`），每个测试创建并删除独立的临时数据库，账号需要 `CREATEDB` 权限。代理集成测试需要空闲的本机 47989 端口来模拟 Sunshine。修改接口后运行 `npm run openapi --prefix server` 更新 `server/openapi.json`。
 
 ## 试点范围
 

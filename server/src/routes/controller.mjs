@@ -1,0 +1,159 @@
+import { timingSafeEqual } from 'node:crypto';
+import { controllerContext } from '../auth.mjs';
+import { audit } from '../audit.mjs';
+import { all, one } from '../db.mjs';
+import { issue } from '../errors.mjs';
+import { deviceStatus, deviceStatusDetail, deviceStatusReason } from '../services/devices.mjs';
+import { endSessions, startSession } from '../services/sessions.mjs';
+import { durations, hash, uuidPattern } from '../util.mjs';
+
+/** Failed direct-connection attempts allowed per window. */
+const controllerFailures = 5;
+const codeFailures = 30;
+const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
+
+const deviceColumns = `
+  d.id, d.org_id, d.name, d.address, d.last_seen AS "lastSeen", d.ready, d.health_reason AS "healthReason"
+`;
+
+/** Records a failed attempt for each subject and reports whether any subject is over its limit. */
+async function countFailure(db, timestamp, subjects) {
+  for (const subject of subjects) {
+    await db.query(`
+      INSERT INTO connection_attempts (subject, count, window_ends) VALUES ($1, 1, $2)
+      ON CONFLICT (subject) DO UPDATE SET
+        count = CASE WHEN connection_attempts.window_ends <= $3 THEN 1 ELSE connection_attempts.count + 1 END,
+        window_ends = CASE WHEN connection_attempts.window_ends <= $3 THEN $2 ELSE connection_attempts.window_ends END
+    `, [subject, timestamp + durations.attemptWindow, timestamp]);
+  }
+}
+
+async function blocked(db, timestamp, controllerID, code) {
+  const rows = await all(db, 'SELECT subject, count FROM connection_attempts WHERE subject = ANY($1) AND window_ends > $2',
+    [[`controller:${controllerID}`, `code:${code}`], timestamp]);
+  return rows.some(row => row.count >= (row.subject.startsWith('controller:') ? controllerFailures : codeFailures));
+}
+
+/** Routes used by the controlling side. */
+export default async function controllerRoutes(app) {
+  const { db, now } = app.desk;
+
+  app.get('/v1/devices', { schema: { tags: ['controller'], summary: 'Devices assigned to this controller' } },
+    async request => {
+      const controller = await controllerContext(app, request);
+      const timestamp = now();
+      const rows = await all(db, `
+        SELECT d.id, d.access_code AS code, d.name, d.address, d.last_seen AS "lastSeen", d.ready,
+               d.health_reason AS "healthReason", l.expires AS "leaseExpiry"
+        FROM assignments a JOIN devices d ON d.id = a.device_id LEFT JOIN leases l ON l.device_id = d.id
+        WHERE a.controller_id = $1 AND d.org_id = $2 AND NOT d.disabled AND d.id <> a.controller_id
+        ORDER BY lower(d.name), d.id
+      `, [controller.id, controller.orgId]);
+      return rows.map(({ id, code, name, lastSeen, ready, address, healthReason, leaseExpiry }) => {
+        const status = deviceStatus({ lastSeen, ready, address }, timestamp);
+        const device = { lastSeen, address, healthReason };
+        return {
+          id, code, name, lastSeen, networkReady: Boolean(address), status,
+          statusDetail: deviceStatusDetail(device, status), statusReason: deviceStatusReason(device, status),
+          occupied: leaseExpiry !== null && leaseExpiry > timestamp,
+        };
+      });
+    });
+
+  app.post('/v1/devices/:id/session', {
+    schema: { tags: ['controller'], summary: 'Start a session with an assigned device', params: idParams },
+  }, async request => {
+    const controller = await controllerContext(app, request);
+    const device = await one(db, `
+      SELECT ${deviceColumns} FROM assignments a JOIN devices d ON d.id = a.device_id
+      WHERE d.id = $1 AND a.controller_id = $2 AND d.org_id = $3 AND NOT d.disabled AND d.id <> a.controller_id
+    `, [request.params.id, controller.id, controller.orgId]);
+    if (!device) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
+    return startSession(app, { controller, device, method: 'assigned', ip: request.ip });
+  });
+
+  app.post('/v1/direct-session', {
+    config: { rateLimit: { max: 30, timeWindow: '1 minute' }, invalidMessage: '请输入 9 位设备码和有效的连接密码' },
+    schema: {
+      tags: ['controller'], summary: 'Start a session with a device code and password',
+      body: {
+        type: 'object', required: ['code', 'password'],
+        properties: { code: { type: 'string', pattern: '^[1-9]\\d{8}$' }, password: { type: 'string', pattern: '^[A-Za-z0-9_-]{12}$' } },
+      },
+    },
+  }, async request => {
+    const controller = await controllerContext(app, request);
+    if (!app.desk.network) throw issue(409, 'NETWORK_NOT_CONFIGURED', '设备码连接需要管理服务启用自动组网');
+    const { code, password } = request.body;
+    const timestamp = now();
+    if (await blocked(db, timestamp, controller.id, code)) throw issue(429, 'RATE_LIMITED', '连接尝试过多，请稍后重试');
+    const device = await one(db, `
+      SELECT ${deviceColumns}, d.connection_password AS password, d.assistance_password AS "assistancePassword",
+             d.assistance_expires AS "assistanceExpires", o.allow_external_assistance AS "allowExternal"
+      FROM devices d JOIN organizations o ON o.id = d.org_id
+      WHERE d.access_code = $1 AND NOT d.disabled AND NOT o.disabled AND d.id <> $2
+    `, [code, controller.id]);
+    const digest = Buffer.from(hash(password), 'hex');
+    const matches = saved => Boolean(saved) && timingSafeEqual(Buffer.from(saved, 'hex'), digest);
+    const external = device && device.org_id !== controller.orgId;
+    const assistance = device?.assistanceExpires > timestamp && matches(device.assistancePassword) &&
+      (!external || device.allowExternal);
+    // Long-term connection passwords only work inside the device's own organization.
+    const longTerm = !external && matches(device?.password);
+    if (!assistance && !longTerm) {
+      await countFailure(db, timestamp, [`controller:${controller.id}`, `code:${code}`]);
+      await audit(db, timestamp, {
+        orgId: device?.org_id ?? controller.orgId, actorType: 'controller', actorId: controller.id,
+        action: 'session.denied', targetType: 'device', targetId: device?.id ?? null, ip: request.ip,
+        detail: { code, controllerOrgId: controller.orgId },
+      });
+      throw issue(403, 'BAD_CREDENTIALS', '设备码或连接密码错误');
+    }
+    const method = assistance ? (external ? 'external-assistance' : 'assistance') : 'password';
+    const target = assistance ? { ...device, password: device.assistancePassword } : device;
+    const result = await startSession(app, { controller, device: target, method, ip: request.ip });
+    if (external) {
+      // Cross-organization assistance is recorded on both sides.
+      for (const orgId of [device.org_id, controller.orgId]) {
+        await audit(db, now(), { orgId, actorType: 'controller', actorId: controller.id, action: 'session.external-assistance',
+          targetType: 'device', targetId: device.id, ip: request.ip,
+          detail: { lease: result.lease, deviceOrgId: device.org_id, controllerOrgId: controller.orgId,
+            controllerName: controller.name, deviceName: device.name } });
+      }
+    }
+    return result;
+  });
+
+  app.post('/v1/sessions/:id/pairing-complete', {
+    schema: { tags: ['controller'], summary: 'Confirm that streaming pairing finished', params: idParams },
+  }, async request => {
+    const controller = await controllerContext(app, request);
+    const active = await one(db, 'SELECT device_id FROM leases WHERE id = $1 AND controller_id = $2 AND expires > $3',
+      [request.params.id, controller.id, now()]);
+    if (!active) throw issue(409, 'SESSION_EXPIRED', '会话已过期');
+    await db.query('DELETE FROM pairing_jobs WHERE device_id = $1 AND lease = $2', [active.device_id, request.params.id]);
+    return { ok: true };
+  });
+
+  app.patch('/v1/sessions/:id', {
+    schema: { tags: ['controller'], summary: 'Renew a session lease', params: idParams },
+  }, async request => {
+    const controller = await controllerContext(app, request);
+    const timestamp = now();
+    const result = await db.query('UPDATE leases SET expires = $1 WHERE id = $2 AND controller_id = $3 AND expires > $4',
+      [timestamp + durations.lease, request.params.id, controller.id, timestamp]);
+    if (!result.rowCount) throw issue(409, 'SESSION_EXPIRED', '会话已过期');
+    return { ok: true };
+  });
+
+  app.delete('/v1/sessions/:id', {
+    schema: { tags: ['controller'], summary: 'End a session', params: idParams },
+  }, async request => {
+    const controller = await controllerContext(app, request);
+    const removed = await one(db, 'DELETE FROM leases WHERE id = $1 AND controller_id = $2 RETURNING temporary',
+      [request.params.id, controller.id]);
+    if (removed) await endSessions(db, now(), 'released');
+    if (removed?.temporary) await app.desk.publishPolicy();
+    return { ok: true };
+  });
+}

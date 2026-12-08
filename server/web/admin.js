@@ -162,7 +162,13 @@ function renderDevice(device) {
     await request(`/v1/admin/devices/${device.id}`, 'PATCH', { disabled: !device.disabled });
     await refresh();
   });
-  controls.append(browse, ' ', toggle);
+  const remove = action('删除', async () => {
+    if (!confirm(`删除设备「${device.name}」？该设备需要重新注册才能再次使用，正在进行的连接会立即结束。`)) return;
+    await request(`/v1/admin/devices/${device.id}`, 'DELETE');
+    await refresh();
+    notify(`已删除设备「${device.name}」。`);
+  });
+  controls.append(browse, ' ', toggle, ' ', remove);
   row.append(node('td', device.name), node('td', device.code ?? '—'), badge, address, node('td', displayDate(device.lastSeen)), controls);
   return row;
 }
@@ -192,7 +198,13 @@ function renderController(controller, devices) {
     await request(`/v1/admin/controllers/${controller.id}`, 'PATCH', { disabled: !controller.disabled });
     await refresh();
   });
-  controls.append(save, ' ', toggle);
+  const remove = action('删除', async () => {
+    if (!confirm(`删除控制端「${controller.name}」？它的密钥会立即失效。`)) return;
+    await request(`/v1/admin/controllers/${controller.id}`, 'DELETE');
+    await refresh();
+    notify(`已删除控制端「${controller.name}」。`);
+  });
+  controls.append(save, ' ', toggle, ' ', remove);
   row.append(node('td', controller.disabled ? `${controller.name}（已暂停）` : controller.name), assignments, controls);
   return row;
 }
@@ -204,6 +216,36 @@ async function refresh() {
   byID('controller-rows').replaceChildren(...(controllers.length
     ? controllers.map(controller => renderController(controller, devices))
     : [emptyRow('创建控制端后，可以在这里分配设备。', 3)]));
+  await refreshActivity();
+}
+
+const sessionMethods = {
+  assigned: '已分配', password: '连接密码', assistance: '临时协助', 'external-assistance': '跨组织协助',
+};
+const endReasons = {
+  released: '主动结束', expired: '超时', 'access-revoked': '权限撤销', 'controller-disabled': '控制端暂停',
+  'controller-deleted': '控制端删除', 'device-disabled': '设备暂停', 'device-deleted': '设备删除',
+  'password-rotated': '密码更换', 'organization-disabled': '组织暂停',
+};
+
+async function refreshActivity() {
+  const [{ sessions }, { events }] = await Promise.all([
+    request('/v1/admin/sessions?limit=50'), request('/v1/admin/audit?limit=50'),
+  ]);
+  byID('session-rows').replaceChildren(...(sessions.length ? sessions.map(item => {
+    const row = node('tr');
+    row.append(node('td', displayDate(item.startedAt)), node('td', item.deviceName), node('td', item.controllerName),
+      node('td', sessionMethods[item.method] ?? item.method), node('td', item.endedAt == null ? '进行中' : displayDate(item.endedAt)),
+      node('td', item.endReason == null ? '—' : endReasons[item.endReason] ?? item.endReason));
+    return row;
+  }) : [emptyRow('还没有远程会话。', 6)]));
+  byID('audit-rows').replaceChildren(...(events.length ? events.map(item => {
+    const row = node('tr');
+    const target = item.targetType ? `${item.targetType} ${item.targetID ?? ''}`.trim() : '—';
+    row.append(node('td', displayDate(item.at)), node('td', item.actorType), node('td', item.action),
+      node('td', target), node('td', item.sourceIP ?? '—'));
+    return row;
+  }) : [emptyRow('还没有审计记录。', 5)]));
 }
 
 function showDevices({ devices, invitation, pendingDevices }) {
@@ -243,7 +285,8 @@ function renderDeviceList() {
 }
 
 function updateNavigation() {
-  const selected = location.hash === '#controllers' || location.hash.startsWith('#approve=') ? '#controllers' : '#devices';
+  const selected = location.hash === '#activity' ? '#activity'
+    : location.hash === '#controllers' || location.hash.startsWith('#approve=') ? '#controllers' : '#devices';
   for (const link of byID('navigation').querySelectorAll('a')) {
     link.classList.toggle('active', link.hash === selected);
   }
@@ -280,6 +323,8 @@ byID('sign-out').addEventListener('click', () => {
   byID('device-search').value = '';
   byID('device-rows').replaceChildren();
   byID('controller-rows').replaceChildren();
+  byID('session-rows').replaceChildren();
+  byID('audit-rows').replaceChildren();
   byID('controller-key').value = '';
   byID('controller-credential').hidden = true;
   byID('create-controller').reset();
