@@ -30,7 +30,9 @@
  *     [--json]
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
+import { pathToFileURL } from 'node:url';
 
 function parseArgs(argv) {
   const opts = {
@@ -290,7 +292,11 @@ export async function runHostedAcceptance(opts) {
         key: ctrl.data.key,
         body: { displayIndex: 0 },
       });
-      if (smoke.managedNetwork && startRes.status === 409 && startRes.data?.code === 'NETWORK_NOT_READY') {
+      const isExpectedWireGuardGate = smoke.managedNetwork && startRes.status === 409 && (
+        startRes.data?.code === 'NETWORK_NOT_READY' ||
+        (startRes.data?.code === 'DEVICE_UNAVAILABLE' && startRes.data?.reason === 'network')
+      );
+      if (isExpectedWireGuardGate) {
         // Expected on live Headscale cluster because simulated HTTP hosts do not run real tailscaled WireGuard tunnels.
         recordStage('session-start-network-gated', startRes.elapsed, true);
         return;
@@ -383,7 +389,15 @@ function buildReport({ opts, smoke, latencies, stageStats, totalRequests, unexpe
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isDirectRun = Boolean(process.argv[1]) && (() => {
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href;
+  } catch {
+    return import.meta.url === `file://${process.argv[1]}`;
+  }
+})();
+
+if (isDirectRun) {
   runHostedAcceptance(parseArgs(process.argv.slice(2)))
     .then(report => {
       if (report.ok && !process.argv.includes('--json')) {
