@@ -1,0 +1,16 @@
+This installer can contain unmodified upstream components distributed under their respective licenses.
+
+Tailscale 1.106.4 (open-source background daemon and CLI on macOS and Windows)
+https://dl.tailscale.com/stable/
+Open-source core: https://github.com/tailscale/tailscale/tree/v1.106.4
+
+Wintun 0.14.1 (signed Windows driver package)
+https://www.wintun.net/
+
+Sunshine v2026.914.233613 (GPL-3.0)
+Binary, license, and corresponding source: https://github.com/SunshineStream/Sunshine/releases/tag/v2026.914.233613
+https://github.com/SunshineStream/Sunshine/tree/v2026.914.233613
+
+Moonlight Qt v6.2.0 (GPL-3.0)
+Binary, license, and corresponding source: https://github.com/moonlight-stream/moonlight-qt/releases/tag/v6.2.0
+https://github.com/moonlight-stream/moonlight-qt/tree/v6.2.0

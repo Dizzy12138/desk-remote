@@ -1,0 +1,7 @@
+.build/
+local/
+node_modules/
+.DS_Store
+
+Sources/DeskWindows/bin/
+Sources/DeskWindows/obj/

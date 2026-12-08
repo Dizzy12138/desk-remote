@@ -1,0 +1,15 @@
+#!/bin/bash
+set -euo pipefail
+
+# Installation on a different volume or without a signed-in user uses first-launch enrollment.
+[[ "${3:-/}" == / ]] || exit 0
+login_user="$(/usr/bin/stat -f %Su /dev/console)"
+[[ "$login_user" != root && "$login_user" != loginwindow && "$login_user" != _mbsetupuser ]] || exit 0
+uid="$(/usr/bin/id -u "$login_user")"
+resources="/Applications/Desk Remote.app/Contents/Resources"
+[[ -f "$resources/enrollment.json" ]] || exit 0
+if ! /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$login_user" \
+  /usr/bin/env "DESK_AGENT_BINARY=$resources/desk-agent" \
+  /bin/bash "$resources/install-agent.sh" "$resources/enrollment.json"; then
+    printf '%s\n' 'Desk Remote will retry device enrollment on first launch.'
+fi

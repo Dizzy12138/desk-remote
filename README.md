@@ -1,0 +1,144 @@
+# Desk Remote
+
+独立 Web 后台管理被控 Mac 和多个控制端。Mac 可本地生成设备 ID 并提交注册，控制端登录后只看到分配给自己的 Mac。设计和正式发布验收见 [设计稿](mac-remote-design.md)。
+
+## 1.0 开发预览
+
+[1.0 产品与技术设计](desk-remote-1.0-design.md)对应的首批功能在 0.6.0 中提供。Mac 和 Windows 首页可以按设备码连接并生成临时协助密码。临时密码有效十分钟，成功创建会话后不能再次使用。已有设备和长期连接密码可继续使用。
+
+预览客户端需配合当前源码的管理后台，才能显示详细设备健康状态和生成临时协助密码。Windows 已登记且允许被控时，关闭主窗口会隐藏到通知区域，从托盘菜单可以重新打开或退出。
+
+## 启动管理后台
+
+需要 Node.js 22.13+。启动命令：
+
+```sh
+(
+  umask 077
+  mkdir -p local
+  if [ ! -s local/admin.key ]; then
+    openssl rand -hex 32 > local/admin.key
+  fi
+  export DESK_ADMIN_KEY="$(cat local/admin.key)"
+  exec node --disable-warning=ExperimentalWarning server/server.mjs
+)
+```
+
+打开 [本机管理后台](http://127.0.0.1:8787/admin)，使用 `DESK_ADMIN_KEY` 登录。后续启动可继续使用原管理密钥。SQLite 数据默认保存在 `local/desk.sqlite`。
+
+用于多机时，通过现有 HTTPS 反向代理提供设备可访问的管理地址。被控 Mac 通过出站 HTTPS 注册和上报心跳，无需固定公网 IP 或入站端口。`127.0.0.1` 只适用于运行管理服务的那台 Mac。
+
+## 部署自动组网
+
+为 Desk Remote 准备专用 Headscale 实例并启用 `policy.mode: database`。服务器应能通过 HTTPS 访问 Desk Remote 和 Headscale，可分别使用两个域名。先用 Headscale 的 `apikeys create` 签发 API 密钥，再在启动 Desk Remote 服务的环境中配置：
+
+```sh
+export DESK_HEADSCALE_URL='https://mesh.example.org'
+export DESK_HEADSCALE_API_KEY="$(cat /path/to/headscale-api.key)"
+```
+
+Desk Remote 会在该实例发布根据设备分配生成的网络访问规则，现有规则会被覆盖。两端自动申请一次性入网凭据，使用 Tailscale 建立加密连接。网络允许时直连，无法直连时使用 Headscale 配置的 DERP。两台 Mac 都只需出站连接。建议沿用 Headscale 的默认 Tailscale IPv4 地址段。
+
+Mac 安装包从 `DESK_VENDOR_DIR` 读取已验证签名的 `Sunshine.app` 和 `Moonlight.app`。从 `DESK_MAC_NETWORK_DIR`（默认 `local/network-bin`）读取开源组网工具 `tailscale`、`tailscaled` 和其 `LICENSE`。有 Go 1.27.4 及 Xcode 工具链时，可运行 `scripts/build-mac-network.sh` 构建。通用安装包在已登录用户的 Mac 上安装 Desk Remote 专用后台服务，使用独立的本机套接字与组网身份。当前试点使用 Apple 芯片 Mac。同一份安装包可发给多台受信任的 Mac，内置票据有效期为 24 小时，最多可登记构建时指定的数量。每台 Mac 独立生成设备身份。Mac 已连接其他 Tailscale 身份时，先确认该设备是否专用于此部署。
+
+## 构建通用安装包
+
+所有 Mac 安装同一份包，安装时自动登记本机。首次打开会补做未完成的登记，同时显示本机设备 ID 和被分配的远程设备。在网页后台为每台控制 Mac 分配可访问的设备，分配前新设备没有主动连接权限。
+
+```sh
+DESK_DEFAULT_SERVER='https://desk.example.org' \
+DESK_VENDOR_DIR="$PWD/local/vendor" \
+DESK_DEPLOY_LIMIT=10 \
+DESK_PKG_OUTPUT="$PWD/local/Desk Remote.pkg" \
+scripts/build-preauthorized-mac.sh
+```
+
+构建从 `DESK_ADMIN_KEY` 或 `local/admin.key` 读取管理密钥，安装包仅携带有期限和数量限制的安装票据。本机试点可以省略 `DESK_DEFAULT_SERVER`，使用 `127.0.0.1:8787`。安装包尚未做发行签名和公证。
+
+普通客户端也保留申请注册和配置导入：
+
+1. 在被控 Mac 打开 `Desk Remote.app`，点「注册本机」。应用使用预设或已保存的管理地址立即提交申请，设备身份由 Mac 生成并保存，申请有效期十分钟。地址错误时可在「高级设置」修改，随后点「重试注册」。
+2. 网页后台会带入审批码。管理员登录后点「查看注册申请」，核对设备名称和 ID，再点「批准注册」。客户端会自动完成注册并设置登录后启动心跳。管理员与被控 Mac 分开时，可把审批码交给管理员在自己的网页后台批准。
+3. Web 后台刷新后可见设备 ID、注册时间、最近心跳和私网地址。如果设备还没加入 Tailscale，会显示「等待组网」。已加入时代理自动读取其 IPv4 地址，地址变化随心跳更新，设备 ID 保持不变。
+
+也可以由管理员在 Web 后台下载一次性配置，然后在 Mac 上点「导入注册配置」。每份配置有效期一小时，可绑定一台 Mac。文件导入支持命令行，局域网试点可显式提供私网 IPv4：
+
+```sh
+# 自动检测 Tailscale 地址
+scripts/install-agent.sh "/path/to/Desk Enrollment.json"
+
+# 可选，仅局域网且不用 Tailscale 时指定可达地址
+DESK_ADDRESS=192.168.1.30 scripts/install-agent.sh "/path/to/Desk Enrollment.json"
+```
+
+### 分发免填写的客户端
+
+本机试点的默认地址是 `http://127.0.0.1:8787`。分发给其他 Mac 时，由管理员在构建客户端时预设设备能访问的 HTTPS 地址，再复制生成的应用：
+
+```sh
+DESK_DEFAULT_SERVER='https://desk.example.org' scripts/build-mac.sh
+```
+
+需要被控 Mac 首次打开应用就提交申请时，可再设 `DESK_ENROLL_ON_LAUNCH=1`。该开关适用于分发给被控 Mac 的构建。双击打开应用后即可发起请求，网页批准后启动心跳。部署包只包含服务地址，无需携带管理员密钥。
+
+## 分配控制端
+
+通用包自动创建本机对应的控制端记录。网页后台为这条记录选择允许连接的 Mac。使用同一份安装包的 Mac 可以发起连接，也可以接受已授权的连接。首次接收远控时按系统提示授予录屏和辅助功能权限。
+
+以下流程适用于旧版或未预置安装票据的客户端。
+
+**从客户端开始。** 在 Desk Remote 的「连接设置」里填管理地址，点「创建控制端密钥」。应用会打开网页后台并带入八位审批码。管理员登录后点「查看申请」，核对终端名称并批准。客户端会检测到批准，自动连接并把密钥保存到该 Mac 的钥匙串。申请有效期十分钟。
+
+**从网页后台开始。** 点「创建控制端」，再点「下载控制端配置」。在指定的控制端应用里点「导入控制端配置」，选择下载的文件即可连接。该文件包含控制端密钥，只交给对应的操作者。也可以手动输入已有密钥。
+
+两条流程都会在后台产生同样的控制端记录。在该控制端名称下勾选需要访问的 Mac，点击「保存」。设备分配会随客户端刷新生效，密钥也可在后台独立暂停。管理员密钥用于网页审批，控制端应用保存自己的密钥。
+
+旧试点版的 `DESK_OPERATOR_KEY` 已由后台签发的独立控制端密钥替代。已有设备注册记录保留，可直接分配给新建的控制端。
+
+## 按设备码连接
+
+每台 Mac 显示固定的 9 位设备码，设备码在同一个协调服务内唯一。打开被控 Mac 的「连接密码」，或在网页后台点对应设备的「查看」，可生成并复制新密码。密码只在生成时显示，重新生成会替换旧密码，并撤销旧密码会话的网络授权。
+
+控制端点「按设备码连接」，填写设备码和密码。使用此入口的控制端仍需登记到同一部署。协调服务为这次连接发放临时的网络权限，结束或超时后撤回。这条流程需要启用 Headscale。
+
+## 一台 Mac 和一台 Windows 的双机测试
+
+Windows 支持 Windows 10/11 x64。打开 Desk Remote 的单文件 EXE 即可发起和接收连接，首次启动时会配置内置组网和串流组件。当前 Windows 试用版在用户登录且窗口保持运行时提供被控服务。从设备列表或用 9 位码和连接密码可连接另一端。
+
+### 同一局域网
+
+Mac 同时运行 Desk Remote 后台和 Headscale，无需第三台设备。准备 [Headscale v0.29.8](https://github.com/juanfont/headscale/releases/tag/v0.29.8) 的 Mac 可执行文件。如果原本在运行本机后台，先停止该进程。Mac 和 Windows 准备好连接同一个 Wi-Fi 或有线局域网后，从项目目录运行：
+
+```sh
+scripts/start-lan-pilot.sh
+```
+
+如果网卡为其他名称，把 Mac 的局域网 IP 作为第一个参数。脚本使用原来的 SQLite 和管理员密钥，保持 `127.0.0.1:8787` 供已登记的 Mac 使用，并提供 `https://<Mac 局域网 IP>:8843/admin` 给另一台机器。保持终端运行。若系统询问，允许 Headscale 和 Node 接收局域网连接。
+
+1. 安装 Mac 0.5.4 或更新版通用安装包。后台组网和串流组件都在包内。预置了当前局域网试点证书的版本只在 Desk Remote 后台服务内信任该证书。首次接收远控时允许录屏和辅助功能权限。
+2. 将 Windows 0.5.4 或更新版单文件 EXE 传到另一台电脑并双击。首次按 Desk Remote 引导确认系统授权，程序会安装自己的 Windows 后台组网服务、配置仅组网地址可访问的串流端口，并沿用本机已登记的身份或按内置配置登记。
+3. 先在任一被控端生成连接密码，另一端用其 9 位码连接，再交换方向。第一次建议选 1080p 60 FPS，双向通过后再切换到 4K 60 FPS。
+
+通用 Windows 构建可在 HTTPS 管理后台下载并导入跨平台登记配置，也可在构建时通过 `DESK_WINDOWS_PROFILE` 预置。运行 `DESK_DOTNET=/path/to/dotnet scripts/build-windows.sh` 生成单文件 EXE。构建脚本读取 `local/windows-vendor` 中经过 SHA-256 校验的 Sunshine、Moonlight，以及由 `scripts/build-desktop-network.sh windows` 生成的独立后台组网文件和 Wintun 驱动。局域网试点分别通过 `DESK_NETWORK_CA` 给后台组网服务预置 CA，以及通过 `DESK_WINDOWS_CA` 给 Windows 客户端预置同一 CA。跨国测试使用正式对两台电脑可达的 HTTPS 后台及 Headscale，局域网 IP 会随网络变化。旧试点如果曾把 CA 加入系统证书库，可在试点结束后手动移除。
+
+## 构建和测试
+
+原生应用需要 macOS 14+ 和 Swift 6 工具链。生成应用与代理：
+
+```sh
+scripts/build-mac.sh
+```
+
+构建产物为 `local/Desk Remote.app` 和 `local/desk-agent`。启用自动组网后，代理配置并启动 Sunshine，控制端调用 Moonlight 配对和播放。旧版试点环境仍可沿用已配置的 Tailscale、Sunshine 和预配对 Moonlight。
+
+```sh
+DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
+node --disable-warning=ExperimentalWarning --test server/server.test.mjs
+node --disable-warning=ExperimentalWarning scripts/smoke-agent.mjs ./local/desk-agent
+```
+
+后两项使用本机回环地址。代理集成测试需要空闲的本机 47989 端口来模拟 Sunshine。
+
+## 试点范围
+
+启用 Headscale 后，Web 后台的分配和暂停同步到组网规则。视频在 Moonlight 窗口中播放。正式发行签名和公证、自动重连及跨国 4K60 仍需实机验收。

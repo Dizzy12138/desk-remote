@@ -1,0 +1,287 @@
+import DeskCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct LocalIdentity: Decodable {
+    let id: String
+    let server: String
+    let key: String
+}
+
+enum HostDeployment {
+    static let localServer = "http://127.0.0.1:8787"
+    static let completedServerKey = "completedHostRegistrationServer"
+
+    static var presetServer: String? {
+        guard let server = Bundle.main.object(forInfoDictionaryKey: "DeskDefaultServer") as? String,
+              (try? DeskAPI(server: server)) != nil else { return nil }
+        return server
+    }
+
+    static var enrollOnLaunch: Bool {
+        Bundle.main.object(forInfoDictionaryKey: "DeskEnrollOnLaunch") as? Bool == true
+    }
+
+    static var enrollmentProfile: URL? {
+        Bundle.main.url(forResource: "enrollment", withExtension: "json")
+    }
+
+    static func initialServer(suggested: String?) -> String {
+        if let saved = UserDefaults.standard.string(forKey: "hostServer"), !saved.isEmpty { return saved }
+        return presetServer ?? suggested ?? localServer
+    }
+}
+
+struct HostSetupView: View {
+    private struct Pending: Identifiable {
+        let id: String
+        let approvalURL: URL
+        let deviceID: String?
+    }
+
+    let suggestedServer: String?
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.openURL) private var openURL
+    @AppStorage("hostServer") private var savedServer = ""
+    @State private var server = ""
+    @State private var showAdvanced = false
+    @State private var choosing = false
+    @State private var running = false
+    @State private var result: String?
+    @State private var failure: String?
+    @State private var pending: Pending?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("注册这台 Mac").font(.title2.bold())
+            if let result {
+                Text(result).textSelection(.enabled)
+            } else if let pending {
+                Text("等待网页后台批准").font(.headline)
+                Text("核对这台 Mac 的名称和设备 ID 后批准，客户端会自动完成注册。")
+                    .foregroundStyle(.secondary)
+                LabeledContent("审批码") {
+                    Text(pending.id).monospaced().textSelection(.enabled)
+                }
+                if let deviceID = pending.deviceID {
+                    LabeledContent("设备 ID") {
+                        Text(deviceID).font(.callout.monospaced()).textSelection(.enabled)
+                    }
+                }
+            } else {
+                if running || failure == nil {
+                    ProgressView("正在提交注册申请…")
+                }
+                DisclosureGroup("高级设置", isExpanded: $showAdvanced) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        TextField("管理地址", text: $server, prompt: Text(HostDeployment.localServer))
+                            .textFieldStyle(.roundedBorder)
+                        Button("导入注册配置") { choosing = true }
+                    }
+                    .padding(.top, 8)
+                }
+                .disabled(running)
+            }
+            if let failure {
+                Label(failure, systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.orange)
+            }
+            HStack {
+                Button(result == nil ? "关闭" : "完成") { dismiss() }.disabled(running)
+                Spacer()
+                if let pending {
+                    Button("打开网页后台") { openURL(pending.approvalURL) }
+                        .buttonStyle(.borderedProminent)
+                } else if result == nil && failure != nil {
+                    Button("重试注册") { Task { await submit() } }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut(.defaultAction)
+                        .disabled(running || server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+        }
+        .padding(24)
+        .frame(width: 485)
+        .interactiveDismissDisabled(running)
+        .task {
+            let registered = try? await Self.existingServer()
+            guard !Task.isCancelled else { return }
+            server = registered ?? HostDeployment.initialServer(suggested: suggestedServer)
+            await submit()
+        }
+        .task(id: pending?.id) {
+            if pending != nil { await waitForApproval() }
+        }
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.json]) { selection in
+            switch selection {
+            case .success(let file): Task { await importProfile(file) }
+            case .failure(let error): failure = error.localizedDescription
+            }
+        }
+    }
+
+    private func submit() async {
+        guard !running else { return }
+        running = true
+        failure = nil
+        defer { running = false }
+        do {
+            let address = server.trimmingCharacters(in: .whitespacesAndNewlines)
+            let api = try DeskAPI(server: address)
+            if let profile = HostDeployment.enrollmentProfile, address == HostDeployment.presetServer {
+                result = try await Self.runInstaller(arguments: [profile.path])
+                markCompleted(server: address)
+                return
+            }
+            let progress = try await Self.registration(["request-registration", address])
+            try Task.checkCancellation()
+            savedServer = address
+            if progress.state == .approved {
+                try await finishRegistration()
+            } else if let code = progress.code {
+                let url = api.deviceApprovalURL(code: code)
+                pending = Pending(id: code, approvalURL: url, deviceID: progress.id)
+                openURL(url)
+            } else {
+                throw DeskError.response("未收到审批码，请重新提交。")
+            }
+        } catch {
+            guard !Task.isCancelled else { return }
+            failure = error.localizedDescription
+        }
+    }
+
+    private func waitForApproval() async {
+        while !Task.isCancelled {
+            do {
+                let progress = try await Self.registration(["registration-status"])
+                try Task.checkCancellation()
+                switch progress.state {
+                case .approved:
+                    running = true
+                    defer { running = false }
+                    do {
+                        try await finishRegistration()
+                    } catch {
+                        failure = error.localizedDescription
+                    }
+                    pending = nil
+                    return
+                case .expired:
+                    failure = "申请已过期，请重新提交。"
+                    pending = nil
+                    return
+                case .pending:
+                    failure = nil
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                failure = error.localizedDescription
+            }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+        }
+    }
+
+    private func finishRegistration() async throws {
+        result = try await Self.runInstaller(arguments: ["--finish-registration"])
+        failure = nil
+        markCompleted(server: savedServer)
+    }
+
+    private func markCompleted(server: String) {
+        savedServer = server
+        UserDefaults.standard.set(server, forKey: HostDeployment.completedServerKey)
+    }
+
+    private func importProfile(_ file: URL) async {
+        running = true
+        failure = nil
+        defer { running = false }
+        let hasAccess = file.startAccessingSecurityScopedResource()
+        defer { if hasAccess { file.stopAccessingSecurityScopedResource() } }
+        do {
+            result = try await Self.runInstaller(arguments: [file.path])
+        } catch {
+            failure = error.localizedDescription
+        }
+    }
+
+    private static func registration(_ arguments: [String]) async throws -> DeskDeviceRegistration {
+        let agent = try bundledAgent()
+        let data = try await run(executable: agent, arguments: arguments)
+        return try JSONDecoder().decode(DeskDeviceRegistration.self, from: data)
+    }
+
+    static func localValue(_ command: String) async throws -> String {
+        let data = try await run(executable: bundledAgent(), arguments: [command])
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func loadLocalIdentity(_ profile: URL) async throws -> LocalIdentity {
+        let agent = try bundledAgent()
+        var data = try? await run(executable: agent, arguments: ["local-identity"])
+        if data == nil {
+            _ = try await runInstaller(arguments: [profile.path])
+            data = try await run(executable: agent, arguments: ["local-identity"])
+        }
+        guard let data else { throw DeskError.response("本机尚未完成安装登记。") }
+        let identity = try JSONDecoder().decode(LocalIdentity.self, from: data)
+        let expected = try JSONDecoder().decode(DeskEnrollmentProfile.self, from: Data(contentsOf: profile)).server
+        let slashes = CharacterSet(charactersIn: "/")
+        guard identity.server.trimmingCharacters(in: slashes) == expected.trimmingCharacters(in: slashes) else {
+            throw DeskError.response("这台 Mac 已登记到其他管理服务。")
+        }
+        return identity
+    }
+
+    private static func existingServer() async throws -> String? {
+        let output = try await run(executable: bundledAgent(), arguments: ["registered-server"])
+        let server = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (try? DeskAPI(server: server)) == nil ? nil : server
+    }
+
+    private static func runInstaller(arguments: [String]) async throws -> String {
+        guard let script = Bundle.main.url(forResource: "install-agent", withExtension: "sh") else {
+            throw DeskError.response("当前构建缺少安装脚本，请打开打包后的应用。")
+        }
+        let agent = try bundledAgent()
+        let output = try await run(executable: URL(fileURLWithPath: "/bin/bash"), arguments: [script.path] + arguments,
+                                   environment: ["DESK_AGENT_BINARY": agent.path])
+        let message = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        return message.isEmpty ? "设备已注册。" : message
+    }
+
+    private static func bundledAgent() throws -> URL {
+        guard let agent = Bundle.main.url(forResource: "desk-agent", withExtension: nil) else {
+            throw DeskError.response("当前构建缺少代理，请打开打包后的应用。")
+        }
+        return agent
+    }
+
+    private static func run(executable: URL, arguments: [String], environment: [String: String] = [:]) async throws -> Data {
+        let process = Process()
+        let pipe = Pipe()
+        process.executableURL = executable
+        process.arguments = arguments
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DESK_") }
+            .merging(environment) { _, new in new }
+        process.standardOutput = pipe
+        process.standardError = pipe
+        return try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { child in
+                let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                if child.terminationStatus == 0 {
+                    continuation.resume(returning: data)
+                } else {
+                    let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                    continuation.resume(throwing: DeskError.response(message.isEmpty ? "操作失败，请重试。" : message))
+                }
+            }
+            do {
+                try process.run()
+            } catch {
+                continuation.resume(throwing: error)
+            }
+        }
+    }
+}

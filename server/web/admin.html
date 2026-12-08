@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Desk Remote 管理后台</title>
+  <link rel="icon" href="/admin/desk-remote-mark.png" type="image/png">
+  <link rel="stylesheet" href="/admin/style.css">
+  <script type="module" src="/admin/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="shell bar">
+      <a class="brand" href="/admin"><img src="/admin/desk-remote-mark.png" width="34" height="34" alt=""><span>Desk Remote</span></a>
+      <nav id="navigation" aria-label="管理导航" hidden>
+        <a class="active" href="#devices">设备管理</a>
+        <a href="#controllers">控制端</a>
+      </nav>
+      <button id="sign-out" class="quiet end" hidden>退出</button>
+    </div>
+  </header>
+  <main class="shell">
+    <form id="sign-in" class="surface login">
+      <h1>登录管理后台</h1>
+      <label for="admin-key">管理员密钥</label>
+      <input id="admin-key" type="password" autocomplete="current-password" required>
+      <button class="primary">登录</button>
+    </form>
+    <p id="message" class="message" aria-live="polite" hidden></p>
+    <div id="console" hidden>
+      <section id="devices">
+        <div class="section-heading">
+          <div>
+            <h1>设备管理</h1>
+            <p>查看已登记设备的连接状态、组网地址和最近心跳。</p>
+          </div>
+          <div class="actions">
+            <button id="refresh" class="secondary">刷新</button>
+            <button id="invite" class="secondary">下载 Mac 注册配置</button>
+            <button id="deployment-profile" class="primary">下载跨平台登记配置</button>
+          </div>
+        </div>
+        <dl class="fleet-summary" aria-label="设备状态总览">
+          <div><dt>已登记</dt><dd id="fleet-total">—</dd></div>
+          <div><dt>可接收连接</dt><dd id="fleet-ready">—</dd></div>
+          <div><dt>需要关注</dt><dd id="fleet-attention">—</dd></div>
+        </dl>
+        <div class="table-heading">
+          <p id="counts" class="counts"></p>
+          <input id="device-search" type="search" aria-label="搜索设备" placeholder="搜索设备、ID 或地址">
+        </div>
+        <form id="device-approval-form" class="approval">
+          <label for="device-approval-code">Mac 注册申请</label>
+          <input id="device-approval-code" placeholder="Mac 显示的八位审批码" maxlength="8" required>
+          <button class="secondary">查看注册申请</button>
+        </form>
+        <div id="device-approval-details" class="credential" hidden>
+          <span id="device-approval-name"></span>
+          <button id="device-approval-button" class="primary">批准注册</button>
+        </div>
+        <div class="surface scroll">
+          <table>
+            <thead><tr><th>设备</th><th>设备码</th><th>状态</th><th>私网地址</th><th>最近心跳</th><th>操作</th></tr></thead>
+            <tbody id="device-rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <section id="controllers">
+        <h2>控制端</h2>
+        <p>创建控制端并分配可访问的设备。</p>
+        <div class="surface controller-panel">
+          <form id="create-controller" class="create">
+            <label for="controller-name">新建控制端</label>
+            <input id="controller-name" placeholder="例如：运维工作站" maxlength="100" required>
+            <button class="primary">创建控制端</button>
+          </form>
+          <form id="controller-approval-form" class="create">
+            <label for="controller-approval-code">客户端申请</label>
+            <input id="controller-approval-code" placeholder="客户端显示的八位审批码" maxlength="8" required>
+            <button class="secondary">查看申请</button>
+          </form>
+          <div id="controller-approval-details" class="credential" hidden>
+            <span id="controller-approval-name"></span>
+            <button id="controller-approval-button" class="primary">批准创建</button>
+          </div>
+          <div id="controller-credential" class="credential" hidden>
+            <label for="controller-key">控制端密钥 · 只显示这一次</label>
+            <div class="actions">
+              <input id="controller-key" type="text" readonly>
+              <button id="copy-key" class="secondary">复制</button>
+              <button id="download-controller" class="secondary">下载控制端配置</button>
+              <button id="close-key" class="quiet">关闭</button>
+            </div>
+          </div>
+          <div class="surface scroll">
+            <table>
+              <thead><tr><th>控制端</th><th>可控制的设备</th><th>操作</th></tr></thead>
+              <tbody id="controller-rows"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </div>
+    <dialog id="device-details">
+      <h2 id="detail-title"></h2>
+      <dl id="detail-fields"></dl>
+      <p>生成新密码会替换旧密码，并结束由旧密码开启的连接。</p>
+      <div id="connection-password-result" class="credential" hidden>
+        <label for="connection-password">连接密码 · 只显示这一次</label>
+        <div class="actions">
+          <input id="connection-password" type="text" readonly>
+          <button id="copy-connection-password" class="secondary" type="button">复制密码</button>
+        </div>
+      </div>
+      <p id="password-message" aria-live="polite" hidden></p>
+      <div class="actions">
+        <button id="generate-connection-password" class="secondary" type="button">生成连接密码</button>
+        <form method="dialog"><button class="primary">关闭</button></form>
+      </div>
+    </dialog>
+  </main>
+</body>
+</html>
