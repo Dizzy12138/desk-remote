@@ -5,6 +5,7 @@ import { all, isUniqueViolation, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { endSessions } from '../services/sessions.mjs';
 import { hash, token, uuidPattern } from '../util.mjs';
+import { insertUser, issueSetupToken, normalizeEmail } from './users.mjs';
 
 const orgParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: '^[a-z0-9-]{1,64}$' } } };
 const slugPattern = '^[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?$';
@@ -44,12 +45,17 @@ export default async function platformRoutes(app) {
           slug: { type: 'string', pattern: slugPattern },
           plan: { type: 'string', minLength: 1, maxLength: 40 },
           deviceLimit: { type: ['integer', 'null'], minimum: 0 },
+          owner: {
+            type: 'object', required: ['email', 'name'], additionalProperties: false,
+            properties: { email: { type: 'string', pattern: '^[^\\s@]{1,64}@[^\\s@]{1,190}\\.[^\\s@]{2,}$' },
+              name: { type: 'string', minLength: 1, maxLength: 100 } },
+          },
         },
       },
     },
   }, async request => {
     const context = await platformContext(app, request);
-    const { name, slug, plan = 'standard', deviceLimit = null } = request.body;
+    const { name, slug, plan = 'standard', deviceLimit = null, owner } = request.body;
     if (!name.trim()) throw issue(400, 'INVALID_REQUEST', '请输入有效的组织名称');
     const id = randomUUID();
     try {
@@ -58,9 +64,15 @@ export default async function platformRoutes(app) {
           INSERT INTO organizations (id, name, slug, plan, device_limit, created_at) VALUES ($1, $2, $3, $4, $5, $6)
         `, [id, name.trim(), slug, plan, deviceLimit, now()]);
         const credential = await issueToken(client, id, 'Initial owner token');
+        let firstOwner;
+        if (owner) {
+          const ownerId = await insertUser(client, { orgId: id, email: normalizeEmail(owner.email), name: owner.name.trim(),
+            role: 'owner' }, now());
+          firstOwner = { id: ownerId, ...await issueSetupToken(client, ownerId, now()) };
+        }
         await audit(client, now(), { ...adminActor(context, request), orgId: id, action: 'organization.create',
           targetType: 'organization', targetId: id, detail: { name: name.trim(), slug, plan, deviceLimit } });
-        return { id, name: name.trim(), slug, token: credential.token };
+        return { id, name: name.trim(), slug, token: credential.token, owner: firstOwner };
       });
     } catch (error) {
       if (isUniqueViolation(error)) throw issue(409, 'ORGANIZATION_EXISTS', '组织标识已被使用');

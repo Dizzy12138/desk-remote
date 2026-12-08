@@ -16,6 +16,11 @@ export const durations = Object.freeze({
   deployment: 24 * 60 * 60_000,
   admission: 280_000,
   attemptWindow: 60_000,
+  sessionIdle: 30 * 60_000,
+  sessionAbsolute: 12 * 60 * 60_000,
+  userSetup: 72 * 60 * 60_000,
+  oidcState: 10 * 60_000,
+  loginLock: 15 * 60_000,
 });
 
 export function validToken(value) {

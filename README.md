@@ -44,6 +44,9 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 | `DESK_LOG_LEVEL` | `info`（默认 JSON 日志）、`debug`、`silent` 等 |
 | `DESK_DEFAULT_ORG_NAME` | 默认组织名称 |
 | `DESK_LAN_TLS_BIND` / `_CERT` / `_KEY` / `_PORT` | 局域网试点的可选 HTTPS 监听 |
+| `DESK_DATA_KEY` | 加密两步验证密钥和 SSO Client Secret 的密钥（建议 32 字节以上随机值，生产必填并单独备份）；未设置时由 `DESK_ADMIN_KEY` 派生 |
+| `DESK_PUBLIC_URL` | 对外访问地址，如 `https://desk.example.cn`，用于生成单点登录回调地址 |
+| `DESK_OIDC_ALLOW_PRIVATE` | 设为 `true` 允许内网身份提供方（仅私有化部署；托管环境要求公网 HTTPS，防止 SSRF） |
 
 > 0.7.0 起服务端改用 PostgreSQL，旧版 `local/desk.sqlite` 数据不会自动迁移，试点设备需重新登记。
 
@@ -54,8 +57,31 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 ```sh
 curl -sX POST https://desk.example.org/v1/platform/organizations \
   -H "authorization: Bearer $DESK_ADMIN_KEY" -H 'content-type: application/json' \
-  -d '{"name":"Acme","slug":"acme","deviceLimit":50}'
+  -d '{"name":"Acme","slug":"acme","deviceLimit":50,"owner":{"email":"it@acme.com","name":"张三"}}'
 ```
+
+返回中的 `owner.setupToken` 只显示一次，把 `https://desk.example.org/admin#setup=<setupToken>` 发给该所有者设置密码（72 小时有效）。之后组织成员都用「组织标识 + 邮箱 + 密码」或企业单点登录进入同一个网页后台。
+
+### 人员、角色与登录
+
+| 角色 | 权限 |
+| --- | --- |
+| 所有者 owner | 全部，包括管理其他所有者和单点登录配置 |
+| 管理员 admin | 人员、组织设置、设备与授权 |
+| 运维员 operator | 设备、控制端、分组与授权、审批；人员只读 |
+| 审计员 auditor | 全部只读，含会话与审计 |
+| 成员 member | 不能进入管理功能；可以把自己的控制端 App 绑定到自己名下 |
+
+- 管理员在「人员」中邀请成员，系统生成一次性设置密码链接（不发送邮件，由管理员转交）。
+- 登录失败 10 次锁定 15 分钟；会话空闲 30 分钟或 12 小时后失效；网页请求带 CSRF 校验。
+- 两步验证（TOTP，兼容常见验证器 App）可个人开启，组织也可在设置中强制要求。
+- 单点登录：组织所有者在「组织设置」填写标准 OpenID Connect 的 Issuer、Client ID 和 Client Secret，并在身份提供方登记回调地址 `/v1/auth/oidc/callback`。支持 Azure AD / Entra ID、Okta、Google、Keycloak、Authing 等；飞书、钉钉、企业微信可经 Authing 等平台接入。可限制邮箱域名，并选择首次登录是否自动创建账号。
+
+### 控制端跟人走
+
+控制端 App 仍用原来的「创建控制端密钥」流程：App 打开网页后台并带入审批码，员工用自己的账号登录后选择「添加为我的个人控制端」。此后该控制端的权限来自这个人：授权给他本人或他所在用户组的设备都会出现在列表里；暂停或删除这个人，他名下所有电脑上的控制端立即失效。员工可在「我的账号」里退出某台电脑。原有的共享（机器）控制端继续可用。
+
+授权在「分组与授权」中配置：把**人员、用户组或控制端**授权给**设备或设备分组**。调整分组成员或撤销授权时，失去权限的进行中会话会被立即结束。
 
 组织可在 `PATCH /v1/admin/organization` 中关闭 `allowExternalAssistance`，禁止其他组织的控制端用临时协助密码连接本组织设备。长期连接密码只在本组织内有效。会话历史与审计分别见 `GET /v1/admin/sessions`、`GET /v1/admin/audit`，网页后台「活动记录」页展示最近记录。完整接口见 [`server/openapi.json`](server/openapi.json)（运行时也可访问 `/openapi.json`）。错误响应统一为 `{"code": "...", "message": "..."}`，客户端应按 `code` 判断。
 

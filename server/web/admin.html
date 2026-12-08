@@ -13,23 +13,66 @@
     <div class="shell bar">
       <a class="brand" href="/admin"><img src="/admin/desk-remote-mark.png" width="34" height="34" alt=""><span>Desk Remote</span></a>
       <nav id="navigation" aria-label="管理导航" hidden>
-        <a class="active" href="#devices">设备管理</a>
-        <a href="#controllers">控制端</a>
-        <a href="#activity">活动记录</a>
+        <a class="active" href="#devices" data-view="devices">设备管理</a>
+        <a href="#controllers" data-view="controllers">控制端</a>
+        <a href="#people" data-view="people">人员</a>
+        <a href="#access" data-view="access">分组与授权</a>
+        <a href="#activity" data-view="activity">活动记录</a>
+        <a href="#settings" data-view="settings">组织设置</a>
+        <a href="#account" data-view="account">我的账号</a>
       </nav>
-      <button id="sign-out" class="quiet end" hidden>退出</button>
+      <div id="user-box" class="user-box end" hidden>
+        <span id="identity" class="identity"></span>
+        <button id="sign-out" class="quiet">退出</button>
+      </div>
     </div>
   </header>
   <main class="shell">
-    <form id="sign-in" class="surface login">
-      <h1>登录管理后台</h1>
-      <label for="admin-key">管理员密钥</label>
-      <input id="admin-key" type="password" autocomplete="current-password" required>
-      <button class="primary">登录</button>
+    <div id="sign-in-view" class="login-wrap" hidden>
+      <form id="sign-in" class="surface login">
+        <h1>登录管理后台</h1>
+        <label for="login-org">组织标识</label>
+        <input id="login-org" autocomplete="organization" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="例如：acme" required>
+        <p id="login-org-name" class="hint" hidden></p>
+        <button id="sso-button" type="button" class="secondary" hidden>使用企业单点登录</button>
+        <label for="login-email">邮箱</label>
+        <input id="login-email" type="email" autocomplete="username" maxlength="254" required>
+        <label for="login-password">密码</label>
+        <input id="login-password" type="password" autocomplete="current-password" required>
+        <div id="login-totp-field" class="field" hidden>
+          <label for="login-totp">两步验证码</label>
+          <input id="login-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="验证器应用中的 6 位数字">
+        </div>
+        <button class="primary">登录</button>
+      </form>
+      <details id="key-login" class="surface login key-login">
+        <summary>使用访问密钥登录</summary>
+        <form id="key-sign-in" class="field">
+          <label for="admin-key">访问密钥</label>
+          <input id="admin-key" type="password" autocomplete="off" required>
+          <p class="hint">供平台运维人员和组织 API 令牌使用。</p>
+          <button class="primary">登录</button>
+        </form>
+      </details>
+    </div>
+    <form id="setup-view" class="surface login" hidden>
+      <h1>设置登录密码</h1>
+      <p id="setup-intro"></p>
+      <label for="setup-password">新密码</label>
+      <input id="setup-password" type="password" autocomplete="new-password" minlength="10" required>
+      <label for="setup-confirm">确认新密码</label>
+      <input id="setup-confirm" type="password" autocomplete="new-password" minlength="10" required>
+      <p class="hint">至少 10 个字符。</p>
+      <button class="primary">设置密码</button>
     </form>
+    <section id="enroll-view" class="surface login" hidden>
+      <h1>启用两步验证</h1>
+      <p>你的组织要求所有成员启用两步验证。请用验证器应用（如 Google Authenticator、Microsoft Authenticator）扫描二维码，然后输入 6 位验证码。</p>
+      <div id="enroll-slot"></div>
+    </section>
     <p id="message" class="message" aria-live="polite" hidden></p>
     <div id="console" hidden>
-      <section id="devices">
+      <section id="devices" class="view" data-view="devices">
         <div class="section-heading">
           <div>
             <h1>设备管理</h1>
@@ -66,9 +109,9 @@
           </table>
         </div>
       </section>
-      <section id="controllers">
+      <section id="controllers" class="view" data-view="controllers">
         <h2>控制端</h2>
-        <p>创建控制端并分配可访问的设备。</p>
+        <p>创建控制端并分配可访问的设备。按人员或分组授权请到「分组与授权」。</p>
         <div class="surface controller-panel">
           <form id="create-controller" class="create">
             <label for="controller-name">新建控制端</label>
@@ -95,13 +138,97 @@
           </div>
           <div class="surface scroll">
             <table>
-              <thead><tr><th>控制端</th><th>可控制的设备</th><th>操作</th></tr></thead>
+              <thead><tr><th>控制端</th><th>直接分配的设备</th><th>操作</th></tr></thead>
               <tbody id="controller-rows"></tbody>
             </table>
           </div>
         </div>
       </section>
-      <section id="activity">
+      <section id="people" class="view" data-view="people">
+        <h2>人员</h2>
+        <p>为成员创建账号、分配角色并管理登录方式。</p>
+        <div class="surface controller-panel">
+          <form id="invite-user" class="create">
+            <label for="invite-email">添加成员</label>
+            <input id="invite-email" type="email" placeholder="邮箱" maxlength="254" required>
+            <input id="invite-name" placeholder="姓名" maxlength="100" aria-label="姓名" required>
+            <select id="invite-role" aria-label="角色"></select>
+            <button class="primary">创建账号</button>
+          </form>
+          <div id="setup-link-box" class="credential" hidden>
+            <label for="setup-link-url">设置密码链接 · 只显示这一次</label>
+            <div class="actions">
+              <input id="setup-link-url" type="text" readonly>
+              <button id="copy-setup-link" class="secondary">复制</button>
+              <button id="close-setup-link" class="quiet">关闭</button>
+            </div>
+            <p id="setup-link-expiry" class="hint"></p>
+          </div>
+          <div class="surface scroll">
+            <table>
+              <thead><tr><th>姓名</th><th>邮箱</th><th>角色</th><th>状态</th><th>两步验证</th><th>登录方式</th><th>最近登录</th><th>操作</th></tr></thead>
+              <tbody id="user-rows"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+      <section id="access" class="view" data-view="access">
+        <h2>分组与授权</h2>
+        <p>把设备和人员分组，再授权用户、用户组或控制端访问设备或设备分组。</p>
+        <h3>授权</h3>
+        <div class="surface controller-panel">
+          <form id="create-grant" class="create">
+            <select id="grant-subject-type" aria-label="授权对象类型">
+              <option value="user">用户</option>
+              <option value="user_group">用户组</option>
+              <option value="controller">控制端</option>
+            </select>
+            <select id="grant-subject" aria-label="授权对象" required></select>
+            <span class="joiner">可控制</span>
+            <select id="grant-target-type" aria-label="设备类型">
+              <option value="device">设备</option>
+              <option value="device_group">设备分组</option>
+            </select>
+            <select id="grant-target" aria-label="可控制的设备" required></select>
+            <button class="primary">添加授权</button>
+          </form>
+          <div class="surface scroll">
+            <table>
+              <thead><tr><th>授权对象</th><th>可控制</th><th>创建时间</th><th>操作</th></tr></thead>
+              <tbody id="grant-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <h3>设备分组</h3>
+        <div class="surface controller-panel">
+          <form id="create-device-group" class="create">
+            <label for="device-group-name">新建设备分组</label>
+            <input id="device-group-name" placeholder="例如：财务部 Mac" maxlength="100" required>
+            <button class="primary">创建分组</button>
+          </form>
+          <div class="surface scroll">
+            <table>
+              <thead><tr><th>分组</th><th>成员设备</th><th>操作</th></tr></thead>
+              <tbody id="device-group-rows"></tbody>
+            </table>
+          </div>
+        </div>
+        <h3>用户组</h3>
+        <div class="surface controller-panel">
+          <form id="create-user-group" class="create">
+            <label for="user-group-name">新建用户组</label>
+            <input id="user-group-name" placeholder="例如：IT 支持" maxlength="100" required>
+            <button class="primary">创建用户组</button>
+          </form>
+          <div class="surface scroll">
+            <table>
+              <thead><tr><th>用户组</th><th>成员</th><th>操作</th></tr></thead>
+              <tbody id="user-group-rows"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+      <section id="activity" class="view" data-view="activity">
         <h2>活动记录</h2>
         <p>最近的远程会话与管理操作。跨组织协助会同时记录在双方组织。</p>
         <h3>远程会话</h3>
@@ -119,11 +246,118 @@
           </table>
         </div>
       </section>
+      <section id="settings" class="view" data-view="settings">
+        <h2>组织设置</h2>
+        <p>组织名称、安全要求和单点登录。</p>
+        <form id="organization-form" class="surface form-panel">
+          <dl class="facts">
+            <div><dt>组织标识</dt><dd id="org-slug">—</dd></div>
+            <div><dt>套餐</dt><dd id="org-plan">—</dd></div>
+            <div><dt>设备用量</dt><dd id="org-usage">—</dd></div>
+          </dl>
+          <fieldset id="org-fields">
+            <label for="org-name">组织名称</label>
+            <input id="org-name" maxlength="100" required>
+            <label class="check"><input id="org-external" type="checkbox">允许其他组织临时协助</label>
+            <label class="check"><input id="org-require-totp" type="checkbox">要求所有成员启用两步验证</label>
+            <div class="actions"><button class="primary">保存设置</button></div>
+          </fieldset>
+        </form>
+        <h3>单点登录（OIDC）</h3>
+        <div class="surface form-panel">
+          <div class="credential">
+            <label for="sso-redirect">回调地址</label>
+            <div class="actions">
+              <input id="sso-redirect" type="text" readonly>
+              <button id="copy-sso-redirect" class="secondary">复制</button>
+            </div>
+            <p class="hint">在身份提供方登记此回调地址。</p>
+          </div>
+          <form id="sso-form">
+            <fieldset id="sso-fields">
+              <label class="check"><input id="sso-enabled" type="checkbox">启用单点登录</label>
+              <label for="sso-issuer">Issuer URL</label>
+              <input id="sso-issuer" type="url" placeholder="https://login.example.com" maxlength="300" required>
+              <label for="sso-client-id">Client ID</label>
+              <input id="sso-client-id" maxlength="300" required>
+              <label for="sso-client-secret">Client Secret</label>
+              <input id="sso-client-secret" type="password" autocomplete="new-password" maxlength="1000">
+              <label for="sso-domains">允许的邮箱域名</label>
+              <input id="sso-domains" placeholder="example.com, example.cn（留空则不限制）">
+              <label for="sso-auto-role">首次登录自动创建账号</label>
+              <select id="sso-auto-role">
+                <option value="">不自动创建</option>
+                <option value="member">成员</option>
+                <option value="auditor">审计员</option>
+                <option value="operator">运维员</option>
+              </select>
+              <p id="sso-updated" class="hint" hidden></p>
+              <div class="actions">
+                <button id="sso-save" class="primary">保存单点登录</button>
+                <button id="sso-delete" type="button" class="secondary">删除配置</button>
+              </div>
+            </fieldset>
+          </form>
+          <p id="sso-readonly" class="hint" hidden>只有组织所有者可以修改单点登录配置。</p>
+          <p class="hint">支持标准 OpenID Connect：Azure AD / Entra ID、Okta、Google、Keycloak、Authing 等。飞书、钉钉、企业微信可通过 Authing 等身份平台接入。</p>
+        </div>
+      </section>
+      <section id="account" class="view" data-view="account">
+        <h2>我的账号</h2>
+        <dl id="profile-fields" class="facts surface form-panel"></dl>
+        <h3>我的控制端</h3>
+        <p>批准为个人控制端的客户端会显示在这里，它的访问权限跟随你的授权。</p>
+        <div class="surface scroll">
+          <table>
+            <thead><tr><th>控制端</th><th>添加时间</th><th>操作</th></tr></thead>
+            <tbody id="my-controller-rows"></tbody>
+          </table>
+        </div>
+        <h3>我可控制的设备</h3>
+        <div class="surface scroll">
+          <table>
+            <thead><tr><th>设备</th><th>设备码</th></tr></thead>
+            <tbody id="my-device-rows"></tbody>
+          </table>
+        </div>
+        <div id="password-panel">
+          <h3>修改密码</h3>
+          <form id="password-form" class="surface form-panel">
+            <label for="current-password">当前密码</label>
+            <input id="current-password" type="password" autocomplete="current-password" required>
+            <label for="new-password">新密码</label>
+            <input id="new-password" type="password" autocomplete="new-password" minlength="10" required>
+            <label for="confirm-password">确认新密码</label>
+            <input id="confirm-password" type="password" autocomplete="new-password" minlength="10" required>
+            <div class="actions"><button class="primary">修改密码</button></div>
+          </form>
+        </div>
+        <h3>两步验证</h3>
+        <div id="account-totp" class="surface form-panel"></div>
+      </section>
+      <section id="approve" class="view" data-view="approve">
+        <h2>批准控制端</h2>
+        <p>确认审批码与客户端上显示的一致，然后选择添加方式。</p>
+        <div class="surface controller-panel">
+          <form id="approve-form" class="create">
+            <label for="approve-code">审批码</label>
+            <input id="approve-code" placeholder="客户端显示的八位审批码" maxlength="8" required>
+            <button class="secondary">查看申请</button>
+          </form>
+          <div id="approve-details" class="credential" hidden>
+            <p id="approve-name"></p>
+            <div class="actions">
+              <button id="approve-personal" class="primary">添加为我的个人控制端</button>
+              <button id="approve-shared" class="secondary">添加为共享控制端</button>
+            </div>
+          </div>
+        </div>
+      </section>
     </div>
     <dialog id="device-details">
       <h2 id="detail-title"></h2>
       <dl id="detail-fields"></dl>
-      <p>生成新密码会替换旧密码，并结束由旧密码开启的连接。</p>
+      <p id="password-hint">生成新密码会替换旧密码，并结束由旧密码开启的连接。</p>
       <div id="connection-password-result" class="credential" hidden>
         <label for="connection-password">连接密码 · 只显示这一次</label>
         <div class="actions">

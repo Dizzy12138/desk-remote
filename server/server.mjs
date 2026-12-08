@@ -41,7 +41,11 @@ async function main(environment) {
     logger: environment.DESK_LOG_LEVEL === 'silent' ? false : { level: environment.DESK_LOG_LEVEL ?? 'info' },
     trustProxy: trustProxy(environment.DESK_TRUST_PROXY),
     defaultOrgName: environment.DESK_DEFAULT_ORG_NAME ?? 'Default',
+    dataKey: environment.DESK_DATA_KEY || null,
+    publicUrl: environment.DESK_PUBLIC_URL || null,
+    oidcAllowPrivate: environment.DESK_OIDC_ALLOW_PRIVATE === 'true',
   });
+  if (!environment.DESK_DATA_KEY) app.log.warn('DESK_DATA_KEY 未设置：两步验证密钥和 SSO 密钥将用 DESK_ADMIN_KEY 派生的密钥加密，更换管理员密钥会使其失效');
   const port = Number(environment.DESK_PORT ?? '8787');
   const host = environment.DESK_BIND ?? '127.0.0.1';
   await app.listen({ port, host });

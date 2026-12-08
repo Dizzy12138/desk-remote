@@ -5,13 +5,17 @@ import { all, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
 import { deviceStatus, deviceStatusDetail, deviceStatusReason, insertDevice } from '../services/devices.mjs';
+import { dropGrantsFor, revokeStaleLeases } from '../services/access.mjs';
 import { endSessions } from '../services/sessions.mjs';
 import { approvalCodePattern, durations, hash, token, uuidPattern, validName } from '../util.mjs';
 import { rotateConnectionPassword } from './host.mjs';
 
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
 const nameBody = { type: 'object', required: ['name'], properties: { name: { type: 'string', minLength: 1, maxLength: 100 } } };
-const codeBody = { type: 'object', required: ['code'], properties: { code: { type: 'string' } } };
+const codeBody = {
+  type: 'object', required: ['code'],
+  properties: { code: { type: 'string' }, userID: { type: 'string', pattern: uuidPattern } },
+};
 // Keyset pagination: `before` is the opaque `next` cursor returned by the previous page.
 const auditQuery = {
   type: 'object',
@@ -35,6 +39,7 @@ export default async function adminRoutes(app) {
     const { orgId } = await adminContext(app, request);
     return one(db, `
       SELECT id, name, slug, plan, device_limit AS "deviceLimit", allow_external_assistance AS "allowExternalAssistance",
+             require_totp AS "requireTotp",
              (SELECT COUNT(*)::int FROM devices WHERE org_id = $1) AS "deviceCount"
       FROM organizations WHERE id = $1
     `, [orgId]);
@@ -46,18 +51,23 @@ export default async function adminRoutes(app) {
       tags, summary: 'Update organization settings',
       body: {
         type: 'object', minProperties: 1, additionalProperties: false,
-        properties: { name: { type: 'string', minLength: 1, maxLength: 100 }, allowExternalAssistance: { type: 'boolean' } },
+        properties: {
+          name: { type: 'string', minLength: 1, maxLength: 100 },
+          allowExternalAssistance: { type: 'boolean' },
+          requireTotp: { type: 'boolean' },
+        },
       },
     },
   }, async request => {
-    const context = await adminContext(app, request);
-    const { name, allowExternalAssistance } = request.body;
+    const context = await adminContext(app, request, 'settings');
+    const { name, allowExternalAssistance, requireTotp } = request.body;
     if (name !== undefined && !validName(name)) throw issue(400, 'INVALID_REQUEST', '请输入有效的组织名称');
     await transaction(db, async client => {
       await client.query(`
         UPDATE organizations SET name = COALESCE($2, name),
-          allow_external_assistance = COALESCE($3, allow_external_assistance) WHERE id = $1
-      `, [context.orgId, name?.trim() ?? null, allowExternalAssistance ?? null]);
+          allow_external_assistance = COALESCE($3, allow_external_assistance),
+          require_totp = COALESCE($4, require_totp) WHERE id = $1
+      `, [context.orgId, name?.trim() ?? null, allowExternalAssistance ?? null, requireTotp ?? null]);
       await audit(client, now(), { ...adminActor(context, request), action: 'organization.update',
         targetType: 'organization', targetId: context.orgId, detail: request.body });
     });
@@ -65,7 +75,7 @@ export default async function adminRoutes(app) {
   });
 
   app.post('/v1/invitations', { schema: { tags, summary: 'One-time device invitation (1 hour)' } }, async request => {
-    const context = await adminContext(app, request);
+    const context = await adminContext(app, request, 'manage');
     const invitation = token();
     const expires = now() + durations.invitation;
     await db.query('INSERT INTO invitations (code, org_id, expires) VALUES ($1, $2, $3)', [hash(invitation), context.orgId, expires]);
@@ -80,7 +90,7 @@ export default async function adminRoutes(app) {
       body: { type: 'object', required: ['limit'], properties: { limit: { type: 'integer', minimum: 1, maximum: 1000 } } },
     },
   }, async request => {
-    const context = await adminContext(app, request);
+    const context = await adminContext(app, request, 'manage');
     const { limit } = request.body;
     const invitation = token();
     const expires = now() + durations.deployment;
@@ -98,7 +108,7 @@ export default async function adminRoutes(app) {
         params: { type: 'object', properties: { action: { type: 'string', enum: ['inspect', 'approve'] } } },
       },
     }, async request => {
-      const context = await adminContext(app, request);
+      const context = await adminContext(app, request, request.params.action === 'approve' ? 'manage' : 'read');
       const { code } = request.body;
       if (!approvalCodePattern.test(code)) throw issue(400, 'INVALID_REQUEST', '请核对八位审批码');
       return kind === 'device'
@@ -110,7 +120,7 @@ export default async function adminRoutes(app) {
   app.post('/v1/admin/controller-invitations', {
     config: { invalidMessage: '请输入有效的控制端名称' }, schema: { tags, summary: 'Controller invitation', body: nameBody },
   }, async request => {
-    const context = await adminContext(app, request);
+    const context = await adminContext(app, request, 'manage');
     const { name } = request.body;
     if (!validName(name)) throw issue(400, 'INVALID_REQUEST', '请输入有效的控制端名称');
     const id = randomUUID();
@@ -156,8 +166,10 @@ export default async function adminRoutes(app) {
         if (!assigned.has(controller_id)) assigned.set(controller_id, []);
         assigned.get(controller_id).push(device_id);
       }
-      const controllers = (await all(db, 'SELECT id, name, disabled FROM controllers WHERE org_id = $1 ORDER BY lower(name)', [orgId]))
-        .map(({ id, name, disabled }) => ({ id, name, disabled, deviceIDs: assigned.get(id) ?? [] }));
+      const controllers = (await all(db, `
+        SELECT c.id, c.name, c.disabled, c.user_id AS "userID", u.name AS "userName"
+        FROM controllers c LEFT JOIN users u ON u.id = c.user_id WHERE c.org_id = $1 ORDER BY lower(c.name)
+      `, [orgId])).map(controller => ({ ...controller, deviceIDs: assigned.get(controller.id) ?? [] }));
       // Pending self-service requests are not yet bound to an organization; only the platform view counts them.
       const pendingDevices = orgId === app.desk.defaultOrgId ? (await one(db, `
         SELECT COUNT(*)::int AS count FROM device_requests r WHERE r.expires > $1
@@ -169,7 +181,7 @@ export default async function adminRoutes(app) {
   app.post('/v1/admin/controllers', {
     config: { invalidMessage: '请输入有效的控制端名称' }, schema: { tags, summary: 'Create a controller key', body: nameBody },
   }, async request => {
-    const context = await adminContext(app, request);
+    const context = await adminContext(app, request, 'manage');
     const { name } = request.body;
     if (!validName(name)) throw issue(400, 'INVALID_REQUEST', '请输入有效的控制端名称');
     const id = randomUUID();
@@ -193,7 +205,7 @@ export default async function adminRoutes(app) {
       },
     },
   }, async request => {
-    const context = await adminContext(app, request);
+    const context = await adminContext(app, request, 'manage');
     const { id } = request.params;
     const { deviceIDs, disabled } = request.body;
     if (disabled === undefined && deviceIDs === undefined) throw issue(400, 'INVALID_REQUEST', '需要提供控制端状态或设备分配');
@@ -211,13 +223,9 @@ export default async function adminRoutes(app) {
       if (unique) {
         await client.query('DELETE FROM assignments WHERE controller_id = $1', [id]);
         await client.query('INSERT INTO assignments (controller_id, device_id) SELECT $1, unnest($2::text[])', [id, unique]);
-        await client.query(`
-          DELETE FROM leases WHERE controller_id = $1 AND NOT temporary
-            AND device_id NOT IN (SELECT device_id FROM assignments WHERE controller_id = $1)
-        `, [id]);
       }
       if (disabled) await client.query('DELETE FROM leases WHERE controller_id = $1', [id]);
-      await endSessions(client, now(), disabled ? 'controller-disabled' : 'access-revoked');
+      await revokeStaleLeases(client, now(), disabled ? 'controller-disabled' : 'access-revoked');
       await audit(client, now(), { ...adminActor(context, request), action: 'controller.update',
         targetType: 'controller', targetId: id, detail: { disabled, deviceIDs: unique } });
     });
@@ -228,12 +236,13 @@ export default async function adminRoutes(app) {
   app.delete('/v1/admin/controllers/:id', {
     schema: { tags, summary: 'Delete a controller and revoke its sessions', params: idParams },
   }, async request => {
-    const context = await adminContext(app, request);
+    const context = await adminContext(app, request, 'manage');
     const { id } = request.params;
     const removed = await transaction(db, async client => {
       const controller = await one(client, 'DELETE FROM controllers WHERE id = $1 AND org_id = $2 RETURNING name',
         [id, context.orgId]);
       if (!controller) throw issue(404, 'CONTROLLER_NOT_FOUND', '控制端不存在');
+      await dropGrantsFor(client, 'controller', id);
       await endSessions(client, now(), 'controller-deleted');
       await audit(client, now(), { ...adminActor(context, request), action: 'controller.delete',
         targetType: 'controller', targetId: id, detail: { name: controller.name } });
@@ -252,7 +261,7 @@ export default async function adminRoutes(app) {
       body: { type: 'object', required: ['disabled'], properties: { disabled: { type: 'boolean' } } },
     },
   }, async request => {
-    const context = await adminContext(app, request);
+    const context = await adminContext(app, request, 'manage');
     const { id } = request.params;
     const { disabled } = request.body;
     await transaction(db, async client => {
@@ -277,13 +286,15 @@ export default async function adminRoutes(app) {
   app.delete('/v1/admin/devices/:id', {
     schema: { tags, summary: 'Delete a device, its deployed controller identity and its network node', params: idParams },
   }, async request => {
-    const context = await adminContext(app, request);
+    const context = await adminContext(app, request, 'manage');
     const { id } = request.params;
     await transaction(db, async client => {
       const deployed = await one(client, 'SELECT 1 FROM deployment_devices WHERE device_id = $1', [id]);
       const device = await one(client, 'DELETE FROM devices WHERE id = $1 AND org_id = $2 RETURNING name', [id, context.orgId]);
       if (!device) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
       if (deployed) await client.query('DELETE FROM controllers WHERE id = $1 AND org_id = $2', [id, context.orgId]);
+      await dropGrantsFor(client, 'device', id);
+      if (deployed) await dropGrantsFor(client, 'controller', id);
       await client.query('DELETE FROM network_admissions WHERE tag = $1', [nodeTag('host', id)]);
       await endSessions(client, now(), 'device-deleted');
       await audit(client, now(), { ...adminActor(context, request), action: 'device.delete',
@@ -297,7 +308,7 @@ export default async function adminRoutes(app) {
   app.post('/v1/admin/devices/:id/connection-password', {
     schema: { tags, summary: 'Rotate a device connection password', params: idParams },
   }, async request => {
-    const context = await adminContext(app, request);
+    const context = await adminContext(app, request, 'manage');
     return rotateConnectionPassword(app, request, request.params.id, context.orgId, adminActor(context, request));
   });
 
@@ -374,12 +385,17 @@ async function reviewControllerRequest(app, request, context, code, action) {
     if (pending.controller_id && pending.org_id !== context.orgId) throw issue(404, 'REQUEST_NOT_FOUND', '申请不存在或已过期');
     if (action === 'inspect') return { name: pending.name, approved: Boolean(pending.controller_id) };
     if (pending.controller_id) return { id: pending.controller_id, name: pending.name };
+    const { userID = null } = request.body;
+    if (userID && !await one(client, 'SELECT 1 FROM users WHERE id = $1 AND org_id = $2', [userID, context.orgId])) {
+      throw issue(400, 'INVALID_REQUEST', '用户不存在');
+    }
     const id = randomUUID();
-    await client.query('INSERT INTO controllers (id, org_id, name, credential, created_at) VALUES ($1, $2, $3, $4, $5)',
-      [id, context.orgId, pending.name, pending.credential, now()]);
+    await client.query(`
+      INSERT INTO controllers (id, org_id, user_id, name, credential, created_at) VALUES ($1, $2, $3, $4, $5, $6)
+    `, [id, context.orgId, userID, pending.name, pending.credential, now()]);
     await client.query('UPDATE controller_requests SET controller_id = $1 WHERE code = $2', [id, code]);
     await audit(client, now(), { ...adminActor(context, request), action: 'controller.approve',
-      targetType: 'controller', targetId: id, detail: { name: pending.name } });
+      targetType: 'controller', targetId: id, detail: { name: pending.name, userID } });
     return { id, name: pending.name };
   });
 }

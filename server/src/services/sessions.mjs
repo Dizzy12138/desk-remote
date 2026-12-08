@@ -61,8 +61,11 @@ export async function startSession(app, { controller, device, method, ip }) {
     const currentPassword = assistance ? current?.assistance_password : current?.connection_password;
     if (!current || current.disabled || (temporary && currentPassword !== device.password) ||
         (assistance && current.assistance_expires <= now()) ||
-        !await one(db, 'SELECT 1 FROM controllers WHERE id = $1 AND NOT disabled', [controller.id]) ||
-        (!temporary && !await one(db, 'SELECT 1 FROM assignments WHERE controller_id = $1 AND device_id = $2',
+        !await one(db, `
+          SELECT 1 FROM controllers c LEFT JOIN users u ON u.id = c.user_id
+          WHERE c.id = $1 AND NOT c.disabled AND (c.user_id IS NULL OR NOT u.disabled)
+        `, [controller.id]) ||
+        (!temporary && !await one(db, 'SELECT 1 FROM effective_assignments WHERE controller_id = $1 AND device_id = $2',
           [controller.id, device.id]))) {
       throw revoked();
     }

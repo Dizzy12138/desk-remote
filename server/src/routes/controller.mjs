@@ -45,7 +45,7 @@ export default async function controllerRoutes(app) {
       const rows = await all(db, `
         SELECT d.id, d.access_code AS code, d.name, d.address, d.last_seen AS "lastSeen", d.ready,
                d.health_reason AS "healthReason", l.expires AS "leaseExpiry"
-        FROM assignments a JOIN devices d ON d.id = a.device_id LEFT JOIN leases l ON l.device_id = d.id
+        FROM effective_assignments a JOIN devices d ON d.id = a.device_id LEFT JOIN leases l ON l.device_id = d.id
         WHERE a.controller_id = $1 AND d.org_id = $2 AND NOT d.disabled AND d.id <> a.controller_id
         ORDER BY lower(d.name), d.id
       `, [controller.id, controller.orgId]);
@@ -65,7 +65,7 @@ export default async function controllerRoutes(app) {
   }, async request => {
     const controller = await controllerContext(app, request);
     const device = await one(db, `
-      SELECT ${deviceColumns} FROM assignments a JOIN devices d ON d.id = a.device_id
+      SELECT ${deviceColumns} FROM effective_assignments a JOIN devices d ON d.id = a.device_id
       WHERE d.id = $1 AND a.controller_id = $2 AND d.org_id = $3 AND NOT d.disabled AND d.id <> a.controller_id
     `, [request.params.id, controller.id, controller.orgId]);
     if (!device) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
