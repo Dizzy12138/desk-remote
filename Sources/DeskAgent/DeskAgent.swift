@@ -216,7 +216,8 @@ enum DeskAgent {
 
     private static func requestRegistration(server: String) async throws -> DeskDeviceRegistration {
         let management = try DeskAPI(server: server)
-        var state = (FileManager.default.fileExists(atPath: stateFile.path) ? (try? load()) : nil) ?? (try makeState(server: server))
+        let loaded = FileManager.default.fileExists(atPath: stateFile.path) ? (try? load()) : nil
+        var state = try loaded ?? makeState(server: server)
         if !serverMatches(server, state: state) {
             guard !state.isRegistered, state.pendingInvitation == nil,
                   (try? await registrationStatus(state))?.state != .approved else {
@@ -321,7 +322,8 @@ enum DeskAgent {
         guard flock(lock, LOCK_EX) == 0 else { throw DeskError.response("无法锁定本机注册配置。") }
 
         let canRebind = allowRebind && (DeskManagedPolicy.current().server?.isEmpty ?? true)
-        var state = (FileManager.default.fileExists(atPath: stateFile.path) ? (try? load()) : nil) ?? (try makeState(server: profile.server))
+        let loaded = FileManager.default.fileExists(atPath: stateFile.path) ? (try? load()) : nil
+        var state = try loaded ?? makeState(server: profile.server)
         if !serverMatches(profile.server, state: state) {
             if canRebind {
                 state = try makeState(server: profile.server)
