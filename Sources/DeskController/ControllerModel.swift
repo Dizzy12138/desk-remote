@@ -133,8 +133,8 @@ final class ControllerModel {
         let hostName = String((Host.current().localizedName ?? "Mac").prefix(100))
         let result: DeskDirectAuthResult
         if register {
-            guard let password, !password.isEmpty else {
-                throw DeskError.response("请设置至少 10 位的登录密码。")
+            guard let password, password.count >= 8 else {
+                throw DeskError.response("请设置至少 8 位的登录密码。")
             }
             result = try await api.directRegister(
                 account: account,

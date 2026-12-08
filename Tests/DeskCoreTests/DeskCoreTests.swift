@@ -1,5 +1,6 @@
 import DeskCore
 import Foundation
+import Security
 import Testing
 
 @Test func restrictsStreamingToPrivateIPv4() throws {
@@ -67,6 +68,21 @@ import Testing
 @Test func validatesBuiltInDefaultServerAndDecodesDirectAuth() throws {
     _ = try DeskAPI(server: DeskAPI.defaultServer)
     #expect(DeskAPI.pinnedBootstrapCertSHA256.count == 64)
+    #expect(DeskAPI.pinnedBootstrapPublicKeySHA256.count == 64)
+
+    let certBase64 = "MIIEHDCCAwSgAwIBAgIUE+FqyMnkNk564uqG+qkVQ4zLd5UwDQYJKoZIhvcNAQELBQAwMDEUMBIGA1UECgwLRGVzayBSZW1vdGUxGDAWBgNVBAMMDzE4My4xOTUuMjUxLjE3NDAeFw0yNjEyMDgxMTA0NTJaFw0yODAxMDkxMTA0NTJaMDAxFDASBgNVBAoMC0Rlc2sgUmVtb3RlMRgwFgYDVQQDDA8xODMuMTk1LjI1MS4xNzQwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCvxtIclbxt4A9DiiV/PJkRet6yTZHkaDVsUvm4UPVrvYcevUQBvF1e6QDQil537PuP4DGn16tUhMAZQiOyzmN3eRfmJmnBQzEEM+gMOOcLEirhbPN1+DLUyg4DJALvbDojnxNC0YiA+weVkFz5wMcRmcf7XOXNpe3G6f1FVRRbZISwhqk/ereHp7dsVTCWQH8hkIJkoukpQZsM4q5dm/KoYSygf6FfH6maRwH7gmvotknlTVY4zcGLWxS2omDz06V6aAvnOe1ttPJRaqk7inXq5YCY7j77/0t+Z5pB6M0XAs64TRtVawNO7xuGUYzLwXbp9oBxWV9t9+2VBd0pTyYJAgMBAAGjggEsMIIBKDAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIFoDATBgNVHSUEDDAKBggrBgEFBQcDATAdBgNVHQ4EFgQU6QtRxfe9dsbpTP4Bu+bQz24tSjMwVQYDVR0jBE4wTKE0pDIwMDEUMBIGA1UECgwLRGVzayBSZW1vdGUxGDAWBgNVBAMMDzE4My4xOTUuMjUxLjE3NIIUE+FqyMnkNk564uqG+qkVQ4zLd5UwfQYDVR0RBHYwdIcEt8P7rocECgACDIIVcmVtb3RlLmFpZmFuc3VwZXIuY29tghcqLnJlbW90ZS5haWZhbnN1cGVyLmNvbYIabWVzaC5yZW1vdGUuYWlmYW5zdXBlci5jb22CGmRlcnAucmVtb3RlLmFpZmFuc3VwZXIuY29tMA0GCSqGSIb3DQEBCwUAA4IBAQChsL46ObvPyr/cty311hpLb3fwAHV/da9ytYY6PdCBLiRGDfEqhSae1wgT8fSqCIRwL3GH8VYeaWXnytwnsiTXazZPm5hkAvX2hFgyN2RiK93dSgGxNOrUBXV9l+0GDc3pervMoPjpOZaEiG/33beWTvD0IODDeN6WcvLHG7hnB/YWvbHXrKhONMe32DcjKhzR1jUJiPyUOsR5lUIbh9n52lWxMy7hK6XpAt0Sd7GvYi+iX3+INz22NLKBapjhKUKtFdWiWnTzs+m0b2WPYhtx5vFnZJWnm81ShmGqQRaST/BG6DTJQSH1YLQEM28H/+EZnZNOI9X/0/Ko2e/k9t99"
+    let der = try #require(Data(base64Encoded: certBase64))
+    let leaf = try #require(SecCertificateCreateWithData(nil, der as CFData))
+    let policy = SecPolicyCreateSSL(true, "183.195.251.174" as CFString)
+    var rawTrust: SecTrust?
+    #expect(SecTrustCreateWithCertificates(([leaf] as NSArray) as CFArray, policy, &rawTrust) == errSecSuccess)
+    let trust = try #require(rawTrust)
+    #expect(SecTrustSetAnchorCertificates(trust, ([leaf] as NSArray) as CFArray) == errSecSuccess)
+    #expect(SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess)
+    var trustError: CFError?
+    let trusted = SecTrustEvaluateWithError(trust, &trustError)
+    #expect(trusted, "SecTrust failed: \(String(describing: trustError))")
+
     let sample = """
     {
       "restricted": false,

@@ -29,9 +29,9 @@ export async function verifyPassword(password, stored) {
 export const dummyPasswordHash = await hashPassword(randomBytes(16).toString('hex'));
 
 export function passwordProblem(password) {
-  if (typeof password !== 'string' || password.length < 10) return '密码至少 10 个字符';
+  if (typeof password !== 'string' || password.length < 8) return '密码至少 8 个字符';
   if (password.length > 200) return '密码过长';
-  if (new Set(password).size < 5) return '密码过于简单';
+  if (new Set(password).size < 4) return '密码过于简单';
   return null;
 }
 

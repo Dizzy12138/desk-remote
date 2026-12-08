@@ -181,7 +181,7 @@ export default async function directAuthRoutes(app) {
   });
 
   app.post('/v1/auth/direct/register', {
-    config: { rateLimit: directAuthLimit, invalidMessage: '请输入有效的手机号或邮箱，以及至少 10 位的登录密码' },
+    config: { rateLimit: directAuthLimit, invalidMessage: '请输入有效的手机号或邮箱，以及至少 8 位的登录密码' },
     schema: {
       tags,
       summary: 'One-step email or phone registration (auto-creates personal workspace and optionally binds native client)',
@@ -192,7 +192,7 @@ export default async function directAuthRoutes(app) {
         additionalProperties: false,
         properties: {
           account: { type: 'string', minLength: 3, maxLength: 254 },
-          password: { type: 'string', minLength: 10, maxLength: 200 },
+          password: { type: 'string', minLength: 8, maxLength: 200 },
           name: { type: 'string', maxLength: 100 },
           smsCode: codeProperty,
           controllerName: { type: 'string', minLength: 1, maxLength: 100 },
