@@ -23,10 +23,12 @@ export function createPolicyPublisher({ db, network, now, log }) {
       const controllers = (await all(client, 'SELECT id FROM controllers')).map(({ id }) => controllerTag(id));
       const hosts = (await all(client, 'SELECT id FROM devices')).map(({ id }) => nodeTag('host', id));
       const assignments = await all(client, `
-        SELECT c.id AS controller, d.id AS device FROM assignments a
+        SELECT c.id AS controller, d.id AS device FROM effective_assignments a
         JOIN controllers c ON c.id = a.controller_id JOIN devices d ON d.id = a.device_id
         JOIN organizations co ON co.id = c.org_id JOIN organizations dor ON dor.id = d.org_id
+        LEFT JOIN users u ON u.id = c.user_id
         WHERE NOT c.disabled AND NOT d.disabled AND NOT co.disabled AND NOT dor.disabled AND c.id <> d.id
+          AND (c.user_id IS NULL OR NOT u.disabled)
         UNION
         SELECT l.controller_id, l.device_id FROM leases l
         JOIN controllers c ON c.id = l.controller_id JOIN devices d ON d.id = l.device_id

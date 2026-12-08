@@ -1,17 +1,25 @@
 import { readFile } from 'node:fs/promises';
 import Fastify from 'fastify';
+import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
 import swagger from '@fastify/swagger';
+import { createSecretBox } from './crypto.mjs';
 import { createPool, migrate } from './db.mjs';
 import { DeskError, Errors } from './errors.mjs';
 import { createPolicyPublisher } from './services/policy.mjs';
 import { sweepSessions } from './services/sessions.mjs';
-import { hash, validToken } from './util.mjs';
+import { createOidcClient } from './providers/oidc.mjs';
+import { durations, hash, validToken } from './util.mjs';
+import accountRoutes from './routes/account.mjs';
 import adminRoutes from './routes/admin.mjs';
 import controllerRoutes from './routes/controller.mjs';
+import groupRoutes from './routes/groups.mjs';
 import hostRoutes from './routes/host.mjs';
+import meRoutes from './routes/me.mjs';
+import oidcRoutes from './routes/oidc.mjs';
 import platformRoutes from './routes/platform.mjs';
 import registrationRoutes from './routes/registration.mjs';
+import userRoutes from './routes/users.mjs';
 
 export const DEFAULT_ORG_ID = 'default';
 
@@ -24,7 +32,7 @@ const adminFiles = new Map([
 ]);
 const adminHeaders = {
   'cache-control': 'no-store',
-  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+  'content-security-policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
 };
@@ -37,9 +45,14 @@ const adminHeaders = {
  * @param options.now          clock in epoch milliseconds (tests inject a fake clock)
  * @param options.logger       Fastify logger option
  * @param options.trustProxy   Fastify trustProxy option (set behind a reverse proxy so request.ip is the client)
+ * @param options.dataKey      key material for encrypting secrets at rest (DESK_DATA_KEY); defaults to the admin key
+ * @param options.publicUrl    external base URL, used for single sign-on redirects (DESK_PUBLIC_URL)
+ * @param options.oidcAllowPrivate  allow identity providers on private networks (on-prem only)
+ * @param options.oidcFetch    fetch implementation for identity provider calls (tests)
  */
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, now = Date.now,
-  logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000 }) {
+  logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
+  publicUrl = null, oidcAllowPrivate = false, oidcFetch = fetch, productName = 'Desk Remote' }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
   const db = pool ?? createPool(databaseUrl);
   const ownsPool = !pool;
@@ -59,6 +72,10 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     db, network, now,
     adminHash: Buffer.from(hash(adminKey), 'hex'),
     defaultOrgId: DEFAULT_ORG_ID,
+    durations, productName, oidcAllowPrivate,
+    publicUrl: publicUrl?.replace(/\/$/, '') ?? null,
+    secrets: createSecretBox(dataKey ?? adminKey),
+    oidc: createOidcClient({ allowPrivate: oidcAllowPrivate, fetchImpl: oidcFetch }),
     publishPolicy: createPolicyPublisher({ db, network, now, log: app.log }),
   });
 
@@ -69,6 +86,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
       security: [{ bearer: [] }],
     },
   });
+  await app.register(cookie);
   await app.register(rateLimit, {
     global: false,
     errorResponseBuilder: () => Errors.rateLimited(),
@@ -111,6 +129,11 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   });
   app.get('/openapi.json', { schema: { hide: true } }, async () => app.swagger());
 
+  await app.register(accountRoutes);
+  await app.register(oidcRoutes);
+  await app.register(meRoutes);
+  await app.register(userRoutes);
+  await app.register(groupRoutes);
   await app.register(hostRoutes);
   await app.register(registrationRoutes);
   await app.register(controllerRoutes);
@@ -120,6 +143,11 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   const sweep = setInterval(() => {
     sweepSessions(db, now())
       .then(changed => (changed ? app.desk.publishPolicy() : undefined))
+      .then(() => db.query(`
+        WITH a AS (DELETE FROM web_sessions WHERE expires_at <= $1 OR last_seen_at <= $1 - $2),
+             b AS (DELETE FROM oidc_states WHERE expires <= $1)
+        DELETE FROM user_setup_tokens WHERE expires <= $1
+      `, [now(), durations.sessionIdle]))
       .catch(error => app.log.warn({ err: error }, 'session sweep failed'));
   }, sweepInterval);
   sweep.unref();

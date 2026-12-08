@@ -1,0 +1,93 @@
+import { randomUUID } from 'node:crypto';
+import { userContext } from '../auth.mjs';
+import { audit } from '../audit.mjs';
+import { all, one, transaction } from '../db.mjs';
+import { issue } from '../errors.mjs';
+import { nodeTag } from '../providers/headscale.mjs';
+import { dropGrantsFor } from '../services/access.mjs';
+import { endSessions } from '../services/sessions.mjs';
+import { approvalCodePattern, uuidPattern } from '../util.mjs';
+
+/**
+ * Routes for any signed-in person, including members without console access.
+ * A controller app requests registration and shows an approval code; the person signs in on the web and approves it,
+ * which makes the controller theirs: its access follows their grants and ends when they are suspended or removed.
+ */
+export default async function meRoutes(app) {
+  const { db, now } = app.desk;
+  const tags = ['me'];
+
+  app.get('/v1/me/controllers', { schema: { tags, summary: 'My controllers' } }, async request => {
+    const context = await userContext(app, request);
+    return all(db, `
+      SELECT id, name, disabled, created_at AS "createdAt" FROM controllers WHERE user_id = $1 ORDER BY created_at DESC
+    `, [context.userId]);
+  });
+
+  app.get('/v1/me/devices', { schema: { tags, summary: 'Devices I may control through my grants' } }, async request => {
+    const context = await userContext(app, request);
+    return all(db, `
+      SELECT DISTINCT d.id, d.name, d.access_code AS code FROM grants g
+      LEFT JOIN device_group_members m ON g.target_type = 'device_group' AND m.group_id = g.target_id
+      JOIN devices d ON d.id = CASE WHEN g.target_type = 'device' THEN g.target_id ELSE m.device_id END
+      WHERE g.org_id = $1 AND d.org_id = $1 AND NOT d.disabled AND (
+        (g.subject_type = 'user' AND g.subject_id = $2) OR
+        (g.subject_type = 'user_group' AND g.subject_id IN (SELECT group_id FROM user_group_members WHERE user_id = $2)))
+      ORDER BY d.name
+    `, [context.orgId, context.userId]);
+  });
+
+  app.post('/v1/me/controller-requests/:action', {
+    config: { invalidMessage: '请核对八位审批码' },
+    schema: {
+      tags, summary: 'Inspect or approve a controller request as my own controller',
+      params: { type: 'object', properties: { action: { type: 'string', enum: ['inspect', 'approve'] } } },
+      body: { type: 'object', required: ['code'], properties: { code: { type: 'string' } } },
+    },
+  }, async request => {
+    const context = await userContext(app, request);
+    const { code } = request.body;
+    if (!approvalCodePattern.test(code)) throw issue(400, 'INVALID_REQUEST', '请核对八位审批码');
+    return transaction(db, async client => {
+      const pending = await one(client, `
+        SELECT r.credential, r.name, r.controller_id, c.user_id FROM controller_requests r
+        LEFT JOIN controllers c ON c.id = r.controller_id WHERE r.code = $1 AND r.expires > $2 FOR UPDATE OF r
+      `, [code, now()]);
+      if (!pending || (pending.controller_id && pending.user_id !== context.userId)) {
+        throw issue(404, 'REQUEST_NOT_FOUND', '申请不存在或已过期');
+      }
+      if (request.params.action === 'inspect') return { name: pending.name, approved: Boolean(pending.controller_id) };
+      if (pending.controller_id) return { id: pending.controller_id, name: pending.name };
+      const id = randomUUID();
+      await client.query(`
+        INSERT INTO controllers (id, org_id, user_id, name, credential, created_at) VALUES ($1, $2, $3, $4, $5, $6)
+      `, [id, context.orgId, context.userId, pending.name, pending.credential, now()]);
+      await client.query('UPDATE controller_requests SET controller_id = $1 WHERE code = $2', [id, code]);
+      await audit(client, now(), { orgId: context.orgId, actorType: 'user', actorId: context.userId,
+        action: 'controller.approve-own', targetType: 'controller', targetId: id, ip: request.ip, detail: { name: pending.name } });
+      return { id, name: pending.name };
+    });
+  });
+
+  app.delete('/v1/me/controllers/:id', {
+    schema: {
+      tags, summary: 'Sign out one of my controllers',
+      params: { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } },
+    },
+  }, async request => {
+    const context = await userContext(app, request);
+    const { id } = request.params;
+    await transaction(db, async client => {
+      const removed = await one(client, 'DELETE FROM controllers WHERE id = $1 AND user_id = $2 RETURNING name', [id, context.userId]);
+      if (!removed) throw issue(404, 'CONTROLLER_NOT_FOUND', '控制端不存在');
+      await dropGrantsFor(client, 'controller', id);
+      await endSessions(client, now(), 'controller-deleted');
+      await audit(client, now(), { orgId: context.orgId, actorType: 'user', actorId: context.userId,
+        action: 'controller.delete-own', targetType: 'controller', targetId: id, ip: request.ip, detail: { name: removed.name } });
+    });
+    await app.desk.publishPolicy();
+    await app.desk.network?.removeNodes?.(nodeTag('controller', id))
+      .catch(error => app.log.warn({ err: error }, 'failed to remove network node'));
+    return { ok: true };
+  });
+}
