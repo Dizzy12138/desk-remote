@@ -311,6 +311,21 @@ final class MobileModel {
 
     // MARK: Background
 
+    /// Asks the server to hold the session for 10 minutes *before* handing the screen to Moonlight, so the hold
+    /// is in place even if iOS suspends us before `didEnterBackground` can send it. Waits at most 3 s.
+    func openMoonlight() async {
+        if let lease = session?.lease, let api {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { try? await api.renew(lease, holdSeconds: 600) }
+                group.addTask { try? await Task.sleep(for: .seconds(3)) }
+                await group.next()
+                group.cancelAll()
+            }
+        }
+        ExternalApps.open(ExternalApps.moonlight, fallback: ExternalApps.moonlightStore)
+    }
+
+
     /// iOS suspends the app soon after Moonlight comes to the front; ask for the extra background time so the
     /// lease keeps renewing as long as the system allows (and holds the lease for 10 minutes server-side).
     func didEnterBackground() {

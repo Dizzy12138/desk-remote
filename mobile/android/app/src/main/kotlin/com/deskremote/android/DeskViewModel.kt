@@ -38,6 +38,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -427,6 +428,23 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelWaiting() = endSession()
+
+    /**
+     * Holds the lease for 10 minutes *before* switching to Moonlight (waiting at most 3 s), so the hold is in
+     * place even if Android stops the app before [holdSessionInBackground] runs; then calls [launch].
+     */
+    fun holdThenLaunch(launch: () -> Unit) {
+        val lease = session?.lease
+        val client = api
+        if (lease == null || client == null) {
+            launch()
+            return
+        }
+        viewModelScope.launch {
+            withTimeoutOrNull(3_000) { runCatching { io { client.renew(lease, holdSeconds = 600) } } }
+            launch()
+        }
+    }
 
     /** Called when the app goes to the background (usually behind Moonlight): hold the lease for 10 minutes. */
     fun holdSessionInBackground() {

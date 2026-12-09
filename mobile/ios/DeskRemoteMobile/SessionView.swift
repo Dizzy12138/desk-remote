@@ -23,7 +23,7 @@ struct SessionView: View {
                         Text("打开 Moonlight，点右上角「+」添加电脑，输入上面的地址。添加后点该电脑开始配对，Moonlight 会显示一个 4 位 PIN。")
                             .font(.footnote).foregroundStyle(.secondary)
                         Button {
-                            ExternalApps.open(ExternalApps.moonlight, fallback: ExternalApps.moonlightStore)
+                            Task { await model.openMoonlight() }
                         } label: {
                             Label(ExternalApps.isInstalled(ExternalApps.moonlight) ? "打开 Moonlight" : "安装 Moonlight",
                                   systemImage: "play.rectangle")
@@ -132,7 +132,7 @@ struct SessionView: View {
                     .font(.footnote).foregroundStyle(.secondary)
             }
             Button {
-                ExternalApps.open(ExternalApps.moonlight, fallback: ExternalApps.moonlightStore)
+                Task { await model.openMoonlight() }
             } label: {
                 Label("打开 Moonlight 开始远控", systemImage: "play.circle.fill").font(.headline)
             }

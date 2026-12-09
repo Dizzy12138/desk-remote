@@ -301,7 +301,7 @@ private fun SessionScreen(model: DeskViewModel) {
             Text(stringResource(R.string.session_moonlight_body))
             session.address?.let { CopyRow(stringResource(R.string.session_host_address), it) }
             val installed = ExternalApps.isInstalled(context, ExternalApps.MOONLIGHT)
-            Button(onClick = { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) }) {
+            Button(onClick = { model.holdThenLaunch { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) } }) {
                 Text(stringResource(if (installed) R.string.session_open_moonlight else R.string.session_install_moonlight))
             }
         }
@@ -336,7 +336,7 @@ private fun SessionScreen(model: DeskViewModel) {
                 Text("${stringResource(R.string.session_path)}：${path.label}$latency", style = MaterialTheme.typography.bodySmall)
             }
             if (model.profileChanged) Text(stringResource(R.string.session_path_changed), color = MaterialTheme.colorScheme.error)
-            Button(onClick = { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) }) {
+            Button(onClick = { model.holdThenLaunch { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) } }) {
                 Text(stringResource(R.string.session_launch_moonlight))
             }
         }
