@@ -17,6 +17,14 @@ fi
 
 umask 077
 mkdir -p "$support_dir" "$launch_dir"
+# The support folder holds agent.json / controller.json with device and controller secrets:
+# repair permissions that older builds or restores may have loosened.
+chmod 700 "$support_dir"
+for secret_file in "$support_dir/agent.json" "$support_dir/controller.json"; do
+    if [[ -f "$secret_file" && ! -L "$secret_file" ]]; then
+        chmod 600 "$secret_file"
+    fi
+done
 # Copy to a new inode so an existing LaunchAgent can keep serving during the update.
 binary_changed=0
 if ! cmp -s "$source_binary" "$destination"; then

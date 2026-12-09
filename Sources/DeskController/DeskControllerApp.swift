@@ -129,6 +129,57 @@ private struct HostMenuBarView: View {
     }
 }
 
+/// An enrollment link that arrived via `deskremote://enroll` and is waiting for the user's explicit approval.
+private struct PendingEnrollment: Sendable {
+    let link: DeskEnrollmentLink
+    /// The management server this Mac is already configured for, when it differs from the link's server.
+    let conflictingServer: String?
+
+    var serverHost: String {
+        guard let components = URLComponents(string: link.server), let host = components.host else { return link.server }
+        if let port = components.port { return "\(host):\(port)" }
+        return host
+    }
+
+    var modeDescription: String {
+        switch link.mode {
+        case .controller: "登记为控制端（可用该服务的账号远程控制其他设备）"
+        case .deploy: "部署为被控设备（该服务的管理员可远程控制这台 Mac）"
+        case .invite: "登记为被控设备（该服务的管理员可远程控制这台 Mac）"
+        }
+    }
+
+    var title: String {
+        conflictingServer == nil ? "确认登记这台 Mac？" : "警告：此链接将更换管理服务"
+    }
+
+    var confirmLabel: String {
+        conflictingServer == nil ? "确认登记" : "仍然更换并登记"
+    }
+
+    var confirmRole: ButtonRole? {
+        conflictingServer == nil ? nil : .destructive
+    }
+
+    var message: String {
+        var lines = [
+            "一个外部链接请求登记这台 Mac。",
+            "管理服务：\(serverHost)",
+            "完整地址：\(link.server)",
+            "登记方式：\(modeDescription)",
+            "组织：链接未提供，请在确认前核实来源。",
+        ]
+        if let conflictingServer {
+            lines.append("")
+            lines.append("这台 Mac 当前已配置管理服务 \(conflictingServer)。继续操作会改为由上述服务管理，原服务的配置可能被替换。如果你没有主动打开此链接，请点击“取消”。")
+        } else {
+            lines.append("")
+            lines.append("只有在你信任该服务并主动打开此链接时才继续。")
+        }
+        return lines.joined(separator: "\n")
+    }
+}
+
 private struct ControllerView: View {
     private enum Panel: String, Identifiable {
         case settings, setup, password, assistance
@@ -151,6 +202,8 @@ private struct ControllerView: View {
     @State private var generating = false
     @State private var passwordError: String?
     @State private var selectedDisplay = 0
+    @State private var pendingEnrollment: PendingEnrollment?
+    @State private var confirmingEnrollment = false
 
     private var deploymentProfile: URL? {
         guard Bundle.main.object(forInfoDictionaryKey: "DeskUnifiedEnrollment") as? Bool == true else { return nil }
@@ -177,20 +230,50 @@ private struct ControllerView: View {
         }
     }
 
+    /// URL arrival never acts by itself: it only parses the link and asks the user to confirm it.
     private func handleIncomingURL(_ url: URL) async {
         guard !registering else { return }
         model.sessionError = nil
         statusBanner = nil
+        let link: DeskEnrollmentLink
         do {
-            let link = try DeskEnrollmentLink(url: url)
-            if link.mode == .controller {
-                await model.redeemControllerLink(link)
-                statusBanner = "控制端登记已完成。"
-                return
-            }
-            registering = true
-            defer { registering = false }
-            let message = try await HostSetupView.enrollWithURL(url.absoluteString)
+            link = try DeskEnrollmentLink(url: url)
+        } catch {
+            model.sessionError = error.localizedDescription
+            return
+        }
+        let existing: String?
+        if link.mode == .controller {
+            existing = model.settings?.server ?? ControllerSettings.load()?.server
+        } else if let known = hostMonitor.hostServer {
+            existing = known
+        } else {
+            existing = try? await HostSetupView.existingServer()
+        }
+        let slashes = CharacterSet(charactersIn: "/")
+        let conflicting = existing.flatMap { (current: String) -> String? in
+            current.trimmingCharacters(in: slashes) == link.server.trimmingCharacters(in: slashes) ? nil : current
+        }
+        pendingEnrollment = PendingEnrollment(link: link, conflictingServer: conflicting)
+        confirmingEnrollment = true
+        NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    private func performConfirmedEnrollment(_ pending: PendingEnrollment) async {
+        guard !registering else { return }
+        model.sessionError = nil
+        statusBanner = nil
+        let link = pending.link
+        if link.mode == .controller {
+            await model.redeemControllerLink(link)
+            if model.sessionError == nil { statusBanner = "控制端登记已完成。" }
+            return
+        }
+        registering = true
+        defer { registering = false }
+        do {
+            // Re-serialise from the parsed link so only server/ticket/mode reach the installer.
+            let message = try await HostSetupView.enrollWithURL(link.url.absoluteString)
             hostMonitor.hostServer = link.server
             await hostMonitor.reload()
             await model.checkUpdate(serverHint: link.server)
@@ -263,6 +346,21 @@ private struct ControllerView: View {
         .tint(Self.accent)
         .onOpenURL { url in
             Task { await handleIncomingURL(url) }
+        }
+        .alert(
+            pendingEnrollment?.title ?? "确认登记这台 Mac？",
+            isPresented: $confirmingEnrollment,
+            presenting: pendingEnrollment
+        ) { pending in
+            Button(pending.confirmLabel, role: pending.confirmRole) {
+                pendingEnrollment = nil
+                Task { await performConfirmedEnrollment(pending) }
+            }
+            Button("取消", role: .cancel) {
+                pendingEnrollment = nil
+            }
+        } message: { pending in
+            Text(pending.message)
         }
         .sheet(item: $panel, onDismiss: {
             generatedPassword = nil

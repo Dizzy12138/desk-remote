@@ -2,6 +2,10 @@ import DeskCore
 import Foundation
 import SwiftUI
 
+/// The operator key lives in a 0600 file inside a 0700 directory rather than the Keychain: the legacy
+/// Keychain prompts for the login password after every ad-hoc rebuild (see b094841), and the
+/// data-protection Keychain requires a provisioned keychain-access-group entitlement that ad-hoc
+/// signed builds do not have. Permissions are re-checked on every load and save.
 struct ControllerSettings: Codable, Equatable {
     let server: String
     let key: String
@@ -10,11 +14,19 @@ struct ControllerSettings: Codable, Equatable {
         URL.applicationSupportDirectory.appending(path: "DeskRemote/controller.json")
     }
 
+    private static func enforceStoragePermissions() {
+        LocalSecretStorage.restrictPermissions(atPath: storeFile.deletingLastPathComponent().path, mode: 0o700)
+        if FileManager.default.fileExists(atPath: storeFile.path) {
+            LocalSecretStorage.restrictPermissions(atPath: storeFile.path, mode: 0o600)
+        }
+    }
+
     static func load() -> Self? {
         let environment = ProcessInfo.processInfo.environment
         if let server = environment["DESK_SERVER"], let key = environment["DESK_OPERATOR_KEY"] {
             return Self(server: server, key: key)
         }
+        enforceStoragePermissions()
         guard let data = try? Data(contentsOf: storeFile),
               let saved = try? JSONDecoder().decode(Self.self, from: data),
               !saved.server.isEmpty, !saved.key.isEmpty else {
@@ -33,6 +45,7 @@ struct ControllerSettings: Codable, Equatable {
         let encoded = try JSONEncoder().encode(self)
         try encoded.write(to: Self.storeFile, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: Self.storeFile.path)
+        Self.enforceStoragePermissions()
         UserDefaults.standard.set(server, forKey: "server")
     }
 
@@ -169,7 +182,8 @@ final class ControllerModel {
 
         let authedAPI = try DeskAPI(server: nextSettings.server, key: nextSettings.key)
         if (try? await authedAPI.usesManagedNetwork()) == true {
-            _ = try? await HostSetupView.hostCommand(["bind-controller-host", nextSettings.server, nextSettings.key])
+            _ = try? await HostSetupView.hostCommand(["bind-controller-host", nextSettings.server],
+                                                     input: Data(nextSettings.key.utf8))
             _ = try? await ManagedNetwork.connect(api: authedAPI, role: .controller)
         }
         return (result, boundServer)
@@ -324,7 +338,8 @@ final class ControllerModel {
             let api = try DeskAPI(server: settings.server, key: settings.key)
             if try await api.usesManagedNetwork() {
                 connectionStage = "建立组网通道"
-                _ = try? await HostSetupView.hostCommand(["bind-controller-host", settings.server, settings.key])
+                _ = try? await HostSetupView.hostCommand(["bind-controller-host", settings.server],
+                                                         input: Data(settings.key.utf8))
                 _ = try await ManagedNetwork.connect(api: api, role: .controller)
             }
             connectionStage = "验证设备访问权限"

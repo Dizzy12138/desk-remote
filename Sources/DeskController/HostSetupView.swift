@@ -263,8 +263,9 @@ struct HostSetupView: View {
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    static func hostCommand(_ arguments: [String]) async throws -> String {
-        let data = try await run(executable: bundledAgent(), arguments: arguments)
+    /// `input` is fed to the agent's stdin (used for secrets such as the controller key, which must not appear in argv).
+    static func hostCommand(_ arguments: [String], input: Data? = nil) async throws -> String {
+        let data = try await run(executable: bundledAgent(), arguments: arguments, input: input)
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -282,10 +283,10 @@ struct HostSetupView: View {
 
     static func loadLocalIdentity(_ profile: URL) async throws -> LocalIdentity {
         let agent = try bundledAgent()
-        var data = try? await run(executable: agent, arguments: ["local-identity"])
+        var data = try? await run(executable: agent, arguments: ["local-identity", "--show-secret"])
         if data == nil {
             _ = try await runInstaller(arguments: [profile.path])
-            data = try await run(executable: agent, arguments: ["local-identity"])
+            data = try await run(executable: agent, arguments: ["local-identity", "--show-secret"])
         }
         guard let data else { throw DeskError.response("本机尚未完成安装登记。") }
         let identity = try JSONDecoder().decode(LocalIdentity.self, from: data)
@@ -321,30 +322,60 @@ struct HostSetupView: View {
         return agent
     }
 
-    private static func run(executable: URL, arguments: [String], environment: [String: String] = [:]) async throws -> Data {
+    /// Runs a child process to completion. Output goes to a private temporary file instead of a Pipe so a
+    /// chatty child can never fill the ~64 KB pipe buffer and deadlock while we wait for it to exit.
+    private static func run(executable: URL, arguments: [String], environment: [String: String] = [:],
+                            input: Data? = nil) async throws -> Data {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory.appending(path: "desk-run-\(UUID().uuidString)")
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false,
+                                    attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: directory) }
+        let outputURL = directory.appending(path: "output")
+        guard manager.createFile(atPath: outputURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw DeskError.response("无法创建进程输出文件。")
+        }
+        let output = try FileHandle(forWritingTo: outputURL)
+        defer { try? output.close() }
+
+        // Stdin also comes from a file: writing to a Pipe would raise SIGPIPE if the child exits early.
+        let standardInput: FileHandle
+        if let input {
+            let inputURL = directory.appending(path: "input")
+            guard manager.createFile(atPath: inputURL.path, contents: input, attributes: [.posixPermissions: 0o600]) else {
+                throw DeskError.response("无法创建进程输入文件。")
+            }
+            standardInput = try FileHandle(forReadingFrom: inputURL)
+        } else {
+            standardInput = FileHandle.nullDevice
+        }
+        defer { if input != nil { try? standardInput.close() } }
+
         let process = Process()
-        let pipe = Pipe()
         process.executableURL = executable
         process.arguments = arguments
         process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DESK_") }
             .merging(environment) { _, new in new }
-        process.standardOutput = pipe
-        process.standardError = pipe
-        return try await withCheckedThrowingContinuation { continuation in
+        process.standardInput = standardInput
+        process.standardOutput = output
+        process.standardError = output
+        let status: Int32 = try await withCheckedThrowingContinuation { continuation in
             process.terminationHandler = { child in
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                if child.terminationStatus == 0 {
-                    continuation.resume(returning: data)
-                } else {
-                    let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                    continuation.resume(throwing: DeskError.response(message.isEmpty ? "操作失败，请重试。" : message))
-                }
+                continuation.resume(returning: child.terminationStatus)
             }
             do {
                 try process.run()
             } catch {
+                process.terminationHandler = nil
                 continuation.resume(throwing: error)
             }
         }
+
+        let reader = try FileHandle(forReadingFrom: outputURL)
+        defer { try? reader.close() }
+        let data = try reader.readToEnd() ?? Data()
+        if status == 0 { return data }
+        let message = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        throw DeskError.response(message.isEmpty ? "操作失败，请重试。" : message)
     }
 }

@@ -119,3 +119,27 @@ public enum ManagedNetwork {
         enum CodingKeys: String, CodingKey { case rawTags = "Tags", rawAddresses = "TailscaleIPs" }
     }
 }
+
+/// Hardening helpers for the 0600 local state files (agent.json / controller.json) that hold device
+/// credentials and operator keys. They are deliberately file based: the legacy Keychain prompts after
+/// every ad-hoc rebuild, and the data-protection Keychain needs a provisioned keychain-access-group.
+public enum LocalSecretStorage {
+    /// Tightens permission bits on `path` if it is owned by the current user. Symlinks and paths owned by
+    /// anyone else are left untouched. Returns true when the path ends up with exactly `mode`.
+    @discardableResult
+    public static func restrictPermissions(atPath path: String, mode: mode_t) -> Bool {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return false }
+        let fileType = info.st_mode & mode_t(0o170000)
+        guard fileType != mode_t(0o120000), info.st_uid == geteuid() else { return false }
+        if info.st_mode & mode_t(0o7777) == mode { return true }
+        return chmod(path, mode) == 0
+    }
+
+    /// A display-safe rendering of a secret: never reveals more than its last four characters.
+    public static func masked(_ secret: String) -> String {
+        let bullets = String(repeating: "•", count: 8)
+        guard secret.count > 12 else { return bullets }
+        return bullets + String(secret.suffix(4))
+    }
+}

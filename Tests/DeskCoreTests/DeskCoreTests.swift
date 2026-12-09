@@ -97,3 +97,33 @@ import Testing
     #expect(decoded.controller?.key == "secret-key")
     #expect(decoded.hostEnrollment?.ticket == "t1")
 }
+
+@Test func masksLocalSecretsForDisplay() {
+    let key = "0123456789abcdef0123456789abcdef"
+    let masked = LocalSecretStorage.masked(key)
+    #expect(masked.hasSuffix("cdef"))
+    #expect(!masked.contains("0123456789"))
+    #expect(LocalSecretStorage.masked("short") == String(repeating: "•", count: 8))
+    #expect(LocalSecretStorage.masked("") == String(repeating: "•", count: 8))
+}
+
+@Test func tightensLocalSecretFilePermissions() throws {
+    let manager = FileManager.default
+    let directory = manager.temporaryDirectory.appending(path: "desk-perm-\(UUID().uuidString)")
+    try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o755])
+    defer { try? manager.removeItem(at: directory) }
+    let file = directory.appending(path: "agent.json")
+    #expect(manager.createFile(atPath: file.path, contents: Data("{}".utf8), attributes: [.posixPermissions: 0o644]))
+
+    #expect(LocalSecretStorage.restrictPermissions(atPath: file.path, mode: 0o600))
+    #expect(LocalSecretStorage.restrictPermissions(atPath: directory.path, mode: 0o700))
+    let fileMode = try #require(manager.attributesOfItem(atPath: file.path)[.posixPermissions] as? NSNumber)
+    let directoryMode = try #require(manager.attributesOfItem(atPath: directory.path)[.posixPermissions] as? NSNumber)
+    #expect(fileMode.intValue & 0o777 == 0o600)
+    #expect(directoryMode.intValue & 0o777 == 0o700)
+
+    let link = directory.appending(path: "link.json")
+    try manager.createSymbolicLink(at: link, withDestinationURL: file)
+    #expect(!LocalSecretStorage.restrictPermissions(atPath: link.path, mode: 0o644))
+    #expect(!LocalSecretStorage.restrictPermissions(atPath: directory.appending(path: "missing").path, mode: 0o600))
+}

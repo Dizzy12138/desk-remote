@@ -77,10 +77,14 @@ enum DeskAgent {
     private static var captureRetryFile: URL { stateFile.deletingLastPathComponent().appending(path: "retry-capture") }
     private static var disconnectStreamFile: URL { stateFile.deletingLastPathComponent().appending(path: "disconnect-stream") }
     private static var keychainPrefix: String { stateFile.standardizedFileURL.path }
+    // Secrets stay in the 0600 state file by default (see LocalSecretStorage); the legacy Keychain is opt-in
+    // because it prompts for the login password whenever an ad-hoc signed agent binary is rebuilt.
     private static var useKeychain: Bool { environment["DESK_AGENT_USE_KEYCHAIN"] == "1" }
+    private static var usesDefaultStateLocation: Bool { environment["DESK_AGENT_STATE"] == nil }
 
     static func main() async {
         umask(0o077)
+        enforceStoragePermissions()
         do {
             let arguments = Array(CommandLine.arguments.dropFirst())
             switch arguments.first {
@@ -94,13 +98,21 @@ enum DeskAgent {
                     print(state.server)
                 }
             case "local-identity":
+                guard arguments.count == 1 || (arguments.count == 2 && arguments[1] == "--show-secret") else {
+                    throw DeskError.response("用法：desk-agent local-identity [--show-secret]")
+                }
+                let showSecret = arguments.count == 2
                 let state = try load()
                 guard state.deploymentRegistered == true, let id = state.id else {
                     throw DeskError.response("本机尚未完成安装登记。")
                 }
                 var payload: [String: String] = ["id": id, "server": state.server]
                 if let key = state.controllerKey, state.hostOnlyDeployment != true {
-                    payload["key"] = key
+                    if showSecret {
+                        payload["key"] = key
+                    } else {
+                        payload["keyHint"] = LocalSecretStorage.masked(key)
+                    }
                 }
                 FileHandle.standardOutput.write(try JSONEncoder().encode(payload))
             case "device-code", "device-health", "connection-password", "assistance-password":
@@ -130,12 +142,16 @@ enum DeskAgent {
                     try? Data().write(to: disconnectStreamFile, options: .atomic)
                 }
             case "bind-controller-host":
-                guard arguments.count == 3 else { throw DeskError.response("缺少控制端地址或凭据。") }
+                // The controller key is read from stdin so it never appears in argv (visible via `ps`).
+                guard arguments.count == 2 else {
+                    throw DeskError.response("用法：desk-agent bind-controller-host <控制端地址>（凭据经标准输入传入）")
+                }
                 let state = try load()
                 guard state.isRegistered, serverMatches(arguments[1], state: state) else {
                     throw DeskError.response("本机尚未登记到同一管理服务。")
                 }
-                let controllerAPI = try DeskAPI(server: arguments[1], key: arguments[2])
+                let controllerKey = try readSecretFromStandardInput(prompt: "控制端凭据: ")
+                let controllerAPI = try DeskAPI(server: arguments[1], key: controllerKey)
                 _ = try await controllerAPI.bindControllerHost(deviceCredential: state.credential)
             case "registration-status":
                 try writeRegistration(await registrationStatus(load()))
@@ -194,7 +210,7 @@ enum DeskAgent {
                     try await monitor(state: state, api: api)
                 }
             default:
-                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <配置.json> | setup-url [--rebind] <链接> | setup-managed | enroll | run | once")
+                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <配置.json> | setup-url [--rebind] <链接> | setup-managed | enroll | run | once | local-identity [--show-secret] | bind-controller-host <控制端地址>")
             }
         } catch {
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
@@ -448,6 +464,9 @@ enum DeskAgent {
         private var latestJob: PairingJob?
         private var requestedDisplayIndex: Int?
         private var waiter: CheckedContinuation<Void, Never>?
+        private var waiterTimeout: Task<Void, Never>?
+        private var waiterGeneration: UInt64 = 0
+        private var pendingPush = false
 
         func setConnected(_ value: Bool) {
             connected = value
@@ -460,8 +479,12 @@ enum DeskAgent {
         func push(job: PairingJob?, displayIndex: Int?) {
             if let job { latestJob = job }
             if let displayIndex { requestedDisplayIndex = displayIndex }
-            waiter?.resume()
-            waiter = nil
+            if waiter != nil {
+                resumeWaiter()
+            } else {
+                // Nobody is waiting yet (the main loop is busy); make the next waitNext return at once.
+                pendingPush = true
+            }
         }
 
         func takeJob() -> PairingJob? {
@@ -476,26 +499,39 @@ enum DeskAgent {
             return idx
         }
 
+        /// Suspends until a push arrives or `maxDelay` elapses, whichever comes first.
+        /// Only the single main loop calls this; the continuation is resumed exactly once by `resumeWaiter`.
         func waitNext(maxDelay: Duration) async {
-            await withTaskGroup(of: Void.self) { group in
-                group.addTask {
-                    try? await Task.sleep(for: maxDelay)
-                }
-                group.addTask {
-                    await self.awaitPush()
-                }
-                _ = await group.next()
-                group.cancelAll()
+            if pendingPush {
+                pendingPush = false
+                return
             }
-            waiter?.resume()
-            waiter = nil
+            // Defensive: never leave an earlier continuation hanging if waitNext were ever re-entered.
+            resumeWaiter()
+            waiterGeneration &+= 1
+            let generation = waiterGeneration
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                waiter = continuation
+                waiterTimeout = Task.detached { [self] in
+                    try? await Task.sleep(for: maxDelay)
+                    await self.timeoutFired(generation: generation)
+                }
+            }
+            pendingPush = false
         }
 
-        private func awaitPush() async {
-            waiter?.resume()
-            await withCheckedContinuation { continuation in
-                waiter = continuation
-            }
+        private func timeoutFired(generation: UInt64) {
+            // A timer belonging to an earlier wait must not cut a newer wait short.
+            guard generation == waiterGeneration else { return }
+            resumeWaiter()
+        }
+
+        private func resumeWaiter() {
+            waiterTimeout?.cancel()
+            waiterTimeout = nil
+            guard let continuation = waiter else { return }
+            waiter = nil
+            continuation.resume()
         }
     }
 
@@ -694,6 +730,35 @@ enum DeskAgent {
         )
         try JSONEncoder().encode(disk).write(to: stateFile, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateFile.path)
+        enforceStoragePermissions()
+    }
+
+    /// Re-applies 0700 on the default state directory and 0600 on the state file, repairing permissions
+    /// that were loosened by older builds, restores or manual edits. A custom DESK_AGENT_STATE location
+    /// only has its file tightened, so an override such as ~/agent.json never chmods the home folder.
+    private static func enforceStoragePermissions() {
+        if usesDefaultStateLocation {
+            LocalSecretStorage.restrictPermissions(atPath: stateFile.deletingLastPathComponent().path, mode: 0o700)
+        }
+        if FileManager.default.fileExists(atPath: stateFile.path) {
+            LocalSecretStorage.restrictPermissions(atPath: stateFile.path, mode: 0o600)
+        }
+    }
+
+    private static func readSecretFromStandardInput(prompt: String) throws -> String {
+        let raw: String
+        if isatty(STDIN_FILENO) == 1 {
+            guard let input = getpass(prompt) else { throw DeskError.response("缺少控制端凭据。") }
+            raw = String(cString: input)
+        } else {
+            guard let data = try FileHandle.standardInput.read(upToCount: 4_097), data.count <= 4_096 else {
+                throw DeskError.response("缺少控制端凭据。")
+            }
+            raw = String(decoding: data, as: UTF8.self)
+        }
+        let secret = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !secret.isEmpty else { throw DeskError.response("缺少控制端凭据。") }
+        return secret
     }
 
     private static func generateCredential() throws -> String {
