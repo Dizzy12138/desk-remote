@@ -98,7 +98,8 @@ export async function startSession(app, { controller, device, method, displayInd
       max_file_transfer_mb: device.maxFileTransferMb,
     }
     : await one(db, `
-      SELECT require_host_consent, network_shard, allow_clipboard, allow_file_transfer, max_file_transfer_mb
+      SELECT require_host_consent, network_shard, allow_clipboard, allow_file_transfer, max_file_transfer_mb,
+             allow_privacy_screen, allow_remote_lock
       FROM organizations WHERE id = $1
     `, [device.org_id]);
   const requireConsent = Boolean(orgPolicy?.require_host_consent) || method === 'external-assistance';
@@ -107,6 +108,9 @@ export async function startSession(app, { controller, device, method, displayInd
     clipboard: Boolean(orgPolicy?.allow_clipboard ?? true),
     fileTransfer: Boolean(orgPolicy?.allow_file_transfer ?? true),
     maxFileTransferMb: orgPolicy?.max_file_transfer_mb ?? 50,
+    privacyScreen: Boolean(orgPolicy?.allow_privacy_screen ?? true),
+    remoteLock: Boolean(orgPolicy?.allow_remote_lock ?? true),
+    resumableUpload: true,
   };
   const displays = Array.isArray(device.displays) ? device.displays : [];
   const stream = negotiateStream({ displays, displayIndex, media: device.media, quality, ...app.desk.streamLimits });
@@ -335,7 +339,8 @@ export async function inspectControllerSession(app, { controllerId, leaseId, qua
     SELECT l.id, l.device_id, l.state, l.expires, l.display_index AS "displayIndex",
            d.address, d.displays, d.media, p.pin,
            o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
-           o.max_file_transfer_mb AS "maxFileTransferMb"
+           o.max_file_transfer_mb AS "maxFileTransferMb", o.allow_privacy_screen AS "allowPrivacyScreen",
+           o.allow_remote_lock AS "allowRemoteLock", l.controls, l.stream_path AS "streamPath"
     FROM leases l
     JOIN devices d ON d.id = l.device_id
     JOIN organizations o ON o.id = d.org_id
@@ -347,6 +352,9 @@ export async function inspectControllerSession(app, { controllerId, leaseId, qua
       clipboard: Boolean(row.allowClipboard),
       fileTransfer: Boolean(row.allowFileTransfer),
       maxFileTransferMb: row.maxFileTransferMb ?? 50,
+      privacyScreen: Boolean(row.allowPrivacyScreen ?? true),
+      remoteLock: Boolean(row.allowRemoteLock ?? true),
+      resumableUpload: true,
     };
     const displays = Array.isArray(row.displays) ? row.displays : [];
     const stream = negotiateStream({
@@ -362,6 +370,9 @@ export async function inspectControllerSession(app, { controllerId, leaseId, qua
       lease: row.id, state: 'active', address: row.address,
       ...(row.pin ? { pin: row.pin } : {}), deviceID: row.device_id,
       displayIndex: row.displayIndex ?? 0, displays, capabilities, stream,
+      controls: { privacyScreen: Boolean(row.controls?.privacyScreen), blockInput: Boolean(row.controls?.blockInput),
+        lockOnEnd: Boolean(row.controls?.lockOnEnd) },
+      streamPath: row.streamPath ?? null,
     };
   }
   if (row && row.expires <= timestamp) {

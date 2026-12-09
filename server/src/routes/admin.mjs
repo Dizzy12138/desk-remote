@@ -50,7 +50,8 @@ export default async function adminRoutes(app) {
       SELECT id, name, slug, plan, device_limit AS "deviceLimit", allow_external_assistance AS "allowExternalAssistance",
              require_totp AS "requireTotp", require_host_consent AS "requireHostConsent",
              allow_clipboard AS "allowClipboard", allow_file_transfer AS "allowFileTransfer",
-             max_file_transfer_mb AS "maxFileTransferMb",
+             max_file_transfer_mb AS "maxFileTransferMb", allow_privacy_screen AS "allowPrivacyScreen",
+             allow_remote_lock AS "allowRemoteLock",
              (SELECT COUNT(*)::int FROM devices WHERE org_id = $1) AS "deviceCount"
       FROM organizations WHERE id = $1
     `, [context.orgId]);
@@ -70,7 +71,9 @@ export default async function adminRoutes(app) {
           requireHostConsent: { type: 'boolean' },
           allowClipboard: { type: 'boolean' },
           allowFileTransfer: { type: 'boolean' },
-          maxFileTransferMb: { type: 'integer', minimum: 1, maximum: 500 },
+          maxFileTransferMb: { type: 'integer', minimum: 1, maximum: 102_400 },
+          allowPrivacyScreen: { type: 'boolean' },
+          allowRemoteLock: { type: 'boolean' },
         },
       },
     },
@@ -78,7 +81,7 @@ export default async function adminRoutes(app) {
     const context = await adminContext(app, request, 'settings');
     const {
       name, allowExternalAssistance, requireTotp, requireHostConsent,
-      allowClipboard, allowFileTransfer, maxFileTransferMb,
+      allowClipboard, allowFileTransfer, maxFileTransferMb, allowPrivacyScreen, allowRemoteLock,
     } = request.body;
     if (name !== undefined && !validName(name)) throw issue(400, 'INVALID_REQUEST', '请输入有效的组织名称');
     await transaction(db, async client => {
@@ -89,12 +92,15 @@ export default async function adminRoutes(app) {
           require_host_consent = COALESCE($5, require_host_consent),
           allow_clipboard = COALESCE($6, allow_clipboard),
           allow_file_transfer = COALESCE($7, allow_file_transfer),
-          max_file_transfer_mb = COALESCE($8, max_file_transfer_mb)
+          max_file_transfer_mb = COALESCE($8, max_file_transfer_mb),
+          allow_privacy_screen = COALESCE($9, allow_privacy_screen),
+          allow_remote_lock = COALESCE($10, allow_remote_lock)
         WHERE id = $1
       `, [
         context.orgId, name?.trim() ?? null, allowExternalAssistance ?? null,
         requireTotp ?? null, requireHostConsent ?? null,
         allowClipboard ?? null, allowFileTransfer ?? null, maxFileTransferMb ?? null,
+        allowPrivacyScreen ?? null, allowRemoteLock ?? null,
       ]);
       await audit(client, now(), { ...adminActor(context, request), action: 'organization.update',
         targetType: 'organization', targetId: context.orgId, detail: request.body });

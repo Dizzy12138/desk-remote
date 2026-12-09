@@ -158,6 +158,9 @@ test('unattended host flag, multi-display inventory, and live mid-session displa
       clipboard: true,
       fileTransfer: true,
       maxFileTransferMb: 50,
+      privacyScreen: true,
+      remoteLock: true,
+      resumableUpload: true,
     });
 
     const startedPush = await hostSse.next();

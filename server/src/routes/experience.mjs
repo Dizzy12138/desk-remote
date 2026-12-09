@@ -1,12 +1,20 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readdir, rm } from 'node:fs/promises';
+import { mkdir, open, readdir, rm, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { bearer, controllerContext, userContext } from '../auth.mjs';
 import { audit } from '../audit.mjs';
 import { all, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
+import { inspectControllerSession } from '../services/sessions.mjs';
+import { qualityTiers } from '../services/stream.mjs';
 import { hash, token, uuidPattern } from '../util.mjs';
+
+/** Returns the full, explicit set of session controls. */
+export function normalizeControls(raw) {
+  const value = raw && typeof raw === 'object' ? raw : {};
+  return { privacyScreen: Boolean(value.privacyScreen), blockInput: Boolean(value.blockInput), lockOnEnd: Boolean(value.lockOnEnd) };
+}
 
 const sessionParams = {
   type: 'object',
@@ -64,6 +72,51 @@ export async function sweepSessionFiles(db, spoolDir) {
   }
 }
 
+const uploadParams = {
+  type: 'object',
+  required: ['id', 'uploadId'],
+  properties: {
+    id: { type: 'string', pattern: uuidPattern },
+    uploadId: { type: 'string', pattern: uuidPattern },
+  },
+};
+
+/** Largest chunk accepted by one resumable-upload request. */
+export const uploadChunkLimit = 67_108_864;
+const writerLeaseMs = 120_000;
+
+/**
+ * Parses a single `bytes=` range against a resource of `size` bytes.
+ * Returns null when no (or an unsupported multi-) range was asked for, 'invalid' when unsatisfiable.
+ */
+export function parseRange(header, size) {
+  if (typeof header !== 'string' || !header.startsWith('bytes=') || header.includes(',')) return null;
+  const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+  if (!match || (!match[1] && !match[2])) return 'invalid';
+  let start;
+  let end;
+  if (!match[1]) {
+    const suffix = Number(match[2]);
+    if (!suffix) return 'invalid';
+    start = Math.max(0, size - suffix);
+    end = size - 1;
+  } else {
+    start = Number(match[1]);
+    end = match[2] ? Math.min(Number(match[2]), size - 1) : size - 1;
+  }
+  if (!Number.isSafeInteger(start) || start >= size || end < start) return 'invalid';
+  return { start, end };
+}
+
+async function hashFile(path) {
+  const hasher = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hasher.update(chunk);
+  return hasher.digest('hex');
+}
+
+/** Session controls a controller may request on the host. */
+const controlKeys = ['privacyScreen', 'blockInput', 'lockOnEnd'];
+
 /**
  * Resolves either the active controller OR the controlled host participating in active lease `leaseId`.
  * Rejects any unrelated device/controller token with 403/404.
@@ -80,7 +133,8 @@ async function sessionParticipant(app, request, leaseId) {
            d.org_id, d.credential AS device_credential, d.disabled AS device_disabled,
            c.credential AS controller_credential, c.disabled AS controller_disabled, c.user_id,
            u.disabled AS user_disabled,
-           o.disabled AS org_disabled, o.allow_clipboard, o.allow_file_transfer, o.max_file_transfer_mb
+           o.disabled AS org_disabled, o.allow_clipboard, o.allow_file_transfer, o.max_file_transfer_mb,
+           o.allow_privacy_screen, o.allow_remote_lock, l.controls
     FROM leases l
     JOIN devices d ON d.id = l.device_id
     JOIN controllers c ON c.id = l.controller_id
@@ -126,6 +180,34 @@ async function sessionParticipant(app, request, leaseId) {
  */
 export default async function experienceRoutes(app) {
   const { db, now, bus, fileSpoolDir } = app.desk;
+
+  /** Registers a fully received, verified file and notifies the other session participant. */
+  async function recordTransfer(participant, request, { fileId, fileName, byteSize, sha256, targetPath }) {
+    const timestamp = now();
+    await db.query(`
+      INSERT INTO session_files (id, lease_id, direction, file_name, byte_size, sha256, storage_path, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    `, [fileId, request.params.id, participant.direction, fileName, byteSize, sha256, targetPath, timestamp]);
+
+    await audit(db, timestamp, {
+      orgId: participant.lease.org_id,
+      actorType: participant.actorType,
+      actorId: participant.actorId,
+      action: 'session.file-transfer',
+      targetType: 'session',
+      targetId: request.params.id,
+      ip: request.ip,
+      detail: { fileId, fileName, byteSize, sha256, direction: participant.direction },
+    });
+
+    const event = { type: 'file-transferred', fileId, name: fileName, size: byteSize, sha256, direction: participant.direction };
+    if (participant.role === 'controller') {
+      await bus?.emit(`host:${participant.lease.device_id}`, { ...event, lease: request.params.id });
+    } else {
+      await bus?.emit(`lease:${request.params.id}`, event);
+    }
+    return { id: fileId, name: fileName, size: byteSize, sha256, direction: participant.direction, createdAt: timestamp };
+  }
 
   app.post('/v1/me/mobile-controller', {
     schema: {
@@ -319,18 +401,296 @@ export default async function experienceRoutes(app) {
     `, [request.params.fileId, request.params.id]);
     if (!file) throw issue(404, 'FILE_NOT_FOUND', '传输文件不存在或随会话结束已清理');
 
+    const range = parseRange(request.headers.range, file.byte_size);
+    if (range === 'invalid') {
+      return reply.code(416).header('content-range', `bytes */${file.byte_size}`).send();
+    }
     reply
       .header('content-type', 'application/octet-stream')
-      .header('content-length', String(file.byte_size))
+      .header('accept-ranges', 'bytes')
       .header('x-desk-sha256', file.sha256)
       .header('x-desk-file-name', encodeURIComponent(file.file_name))
       .header('content-disposition', `attachment; filename*=UTF-8''${encodeURIComponent(file.file_name)}`);
+    if (range) {
+      reply
+        .code(206)
+        .header('content-range', `bytes ${range.start}-${range.end}/${file.byte_size}`)
+        .header('content-length', String(range.end - range.start + 1));
+      return reply.send(createReadStream(file.storage_path, { start: range.start, end: range.end }));
+    }
+    reply.header('content-length', String(file.byte_size));
     return reply.send(createReadStream(file.storage_path));
+  });
+
+  app.put('/v1/sessions/:id/controls', {
+    config: { invalidMessage: '请提供有效的会话控制选项' },
+    schema: {
+      tags: ['controller'],
+      summary: 'Toggle host privacy screen, local input blocking and lock-on-disconnect for an active session',
+      params: sessionParams,
+      body: {
+        type: 'object',
+        minProperties: 1,
+        additionalProperties: false,
+        properties: Object.fromEntries(controlKeys.map(key => [key, { type: 'boolean' }])),
+      },
+    },
+  }, async request => {
+    const participant = await sessionParticipant(app, request, request.params.id);
+    if (participant.role !== 'controller') throw issue(403, 'SESSION_FORBIDDEN', '仅控制端可以修改会话控制选项');
+    const { lease } = participant;
+    if ((request.body.privacyScreen || request.body.blockInput) && !lease.allow_privacy_screen) {
+      throw issue(403, 'PRIVACY_SCREEN_DISABLED', '组织安全策略未开放隐私屏与本地输入屏蔽');
+    }
+    if (request.body.lockOnEnd && !lease.allow_remote_lock) {
+      throw issue(403, 'REMOTE_LOCK_DISABLED', '组织安全策略未开放远程锁屏');
+    }
+    const timestamp = now();
+    const updated = await one(db, `
+      UPDATE leases SET controls = controls || $2::jsonb
+      WHERE id = $1 AND state = 'active' AND expires > $3
+      RETURNING controls
+    `, [request.params.id, JSON.stringify(request.body), timestamp]);
+    if (!updated) throw issue(409, 'SESSION_EXPIRED', '远控会话未激活或已结束');
+    await audit(db, timestamp, {
+      orgId: lease.org_id, actorType: 'controller', actorId: lease.controller_id, action: 'session.controls',
+      targetType: 'session', targetId: request.params.id, ip: request.ip, detail: request.body,
+    });
+    const controls = normalizeControls(updated.controls);
+    await bus?.emit(`host:${lease.device_id}`, { type: 'controls-changed', lease: request.params.id, controls });
+    return { ok: true, controls };
+  });
+
+  app.post('/v1/sessions/:id/lock', {
+    schema: { tags: ['controller'], summary: 'Lock the host workstation immediately', params: sessionParams },
+  }, async request => {
+    const participant = await sessionParticipant(app, request, request.params.id);
+    if (participant.role !== 'controller') throw issue(403, 'SESSION_FORBIDDEN', '仅控制端可以远程锁屏');
+    if (!participant.lease.allow_remote_lock) throw issue(403, 'REMOTE_LOCK_DISABLED', '组织安全策略未开放远程锁屏');
+    const timestamp = now();
+    await audit(db, timestamp, {
+      orgId: participant.lease.org_id, actorType: 'controller', actorId: participant.lease.controller_id,
+      action: 'session.lock', targetType: 'session', targetId: request.params.id, ip: request.ip,
+    });
+    await bus?.emit(`host:${participant.lease.device_id}`, { type: 'lock-requested', lease: request.params.id });
+    return { ok: true };
+  });
+
+  app.put('/v1/sessions/:id/pairing-pin', {
+    config: { invalidMessage: '请输入 Moonlight 显示的 4 位配对 PIN' },
+    schema: {
+      tags: ['controller'],
+      summary: 'Submit the PIN shown by a mobile Moonlight client so the host accepts its pairing',
+      params: sessionParams,
+      body: {
+        type: 'object', required: ['pin'], additionalProperties: false,
+        properties: { pin: { type: 'string', pattern: '^\\d{4}$' } },
+      },
+    },
+  }, async request => {
+    const controller = await controllerContext(app, request);
+    const timestamp = now();
+    const job = await one(db, `
+      UPDATE pairing_jobs p SET pin = $3, expires = GREATEST(p.expires, $4)
+      FROM leases l
+      WHERE l.id = $1 AND l.controller_id = $2 AND l.state = 'active' AND l.expires > $5
+        AND p.lease = l.id AND p.device_id = l.device_id
+      RETURNING p.device_id
+    `, [request.params.id, controller.id, request.body.pin, timestamp + 120_000, timestamp]);
+    if (!job) throw issue(409, 'PAIRING_NOT_PENDING', '当前会话没有待完成的配对，请重新发起连接');
+    await bus?.emit(`host:${job.device_id}`, { type: 'pairing-pin', lease: request.params.id });
+    return { ok: true };
+  });
+
+  app.post('/v1/sessions/:id/stream', {
+    config: { invalidMessage: '请提供有效的传输路径和画质档位' },
+    schema: {
+      tags: ['controller'],
+      summary: 'Report the measured mesh path and running profile; returns the profile recommended for it',
+      params: sessionParams,
+      body: {
+        type: 'object', required: ['path'], additionalProperties: false,
+        properties: {
+          path: { type: 'string', enum: ['direct', 'relay', 'local'] },
+          tier: { type: 'string', enum: qualityTiers },
+          latencyMs: { type: 'number', minimum: 0, maximum: 60_000 },
+          quality: { type: 'string', enum: qualityTiers },
+        },
+      },
+    },
+  }, async request => {
+    const controller = await controllerContext(app, request);
+    const { path, tier = null, quality = 'auto' } = request.body;
+    const previous = await one(db, `
+      SELECT l.stream_path, d.org_id FROM leases l JOIN devices d ON d.id = l.device_id
+      WHERE l.id = $1 AND l.controller_id = $2 AND l.state = 'active' AND l.expires > $3
+    `, [request.params.id, controller.id, now()]);
+    if (!previous) throw issue(409, 'SESSION_EXPIRED', '远控会话未激活或已结束');
+    await db.query('UPDATE leases SET stream_path = $2, stream_tier = COALESCE($3, stream_tier) WHERE id = $1',
+      [request.params.id, path, tier]);
+    if (previous.stream_path && previous.stream_path !== path) {
+      await audit(db, now(), {
+        orgId: previous.org_id, actorType: 'controller', actorId: controller.id, action: 'session.path-changed',
+        targetType: 'session', targetId: request.params.id, ip: request.ip,
+        detail: { from: previous.stream_path, to: path, latencyMs: request.body.latencyMs ?? null },
+      });
+    }
+    const session = await inspectControllerSession(app, { controllerId: controller.id, leaseId: request.params.id, quality });
+    const profile = path === 'relay' ? session.stream.relay : session.stream.direct;
+    return { ok: true, path, profile, stream: session.stream };
   });
 
   await app.register(async function binaryUploadScope(scoped) {
     scoped.addContentTypeParser('application/octet-stream', (req, payload, done) => {
       done(null, payload);
+    });
+
+    scoped.post('/v1/sessions/:id/uploads', {
+      config: { invalidMessage: '请提供文件名、大小和 SHA-256' },
+      schema: {
+        tags: ['experience'],
+        summary: 'Create a resumable upload for a large file (resume with HEAD/PUT)',
+        params: sessionParams,
+        body: {
+          type: 'object', required: ['name', 'size', 'sha256'], additionalProperties: false,
+          properties: {
+            name: { type: 'string', minLength: 1, maxLength: 1024 },
+            size: { type: 'integer', minimum: 1 },
+            sha256: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },
+          },
+        },
+      },
+    }, async request => {
+      const participant = await sessionParticipant(app, request, request.params.id);
+      if (!participant.lease.allow_file_transfer) {
+        throw issue(403, 'FILE_TRANSFER_DISABLED', '组织安全策略已禁止远控文件传输');
+      }
+      const fileName = sanitizeTransferFileName(encodeURIComponent(request.body.name));
+      const maxBytes = participant.lease.max_file_transfer_mb * 1024 * 1024;
+      if (request.body.size > maxBytes) {
+        throw issue(413, 'FILE_TOO_LARGE', `文件大小超过组织策略上限（${participant.lease.max_file_transfer_mb} MB）`);
+      }
+      const leaseDir = join(fileSpoolDir, request.params.id);
+      await mkdir(leaseDir, { recursive: true });
+      const uploadId = randomUUID();
+      const storagePath = join(leaseDir, `${uploadId}.part`);
+      await (await open(storagePath, 'w', 0o600)).close();
+      const timestamp = now();
+      await db.query(`
+        INSERT INTO session_uploads (id, lease_id, direction, actor_type, actor_id, file_name, byte_size, sha256,
+                                     storage_path, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+      `, [uploadId, request.params.id, participant.direction, participant.actorType, participant.actorId, fileName,
+        request.body.size, request.body.sha256.toLowerCase(), storagePath, timestamp]);
+      return { id: uploadId, name: fileName, size: request.body.size, offset: 0, chunkLimit: uploadChunkLimit };
+    });
+
+    async function ownUpload(request) {
+      const participant = await sessionParticipant(app, request, request.params.id);
+      if (!participant.lease.allow_file_transfer) {
+        throw issue(403, 'FILE_TRANSFER_DISABLED', '组织安全策略已禁止远控文件传输');
+      }
+      const upload = await one(db, `
+        SELECT id, file_name, byte_size, sha256, received, storage_path, actor_type, actor_id
+        FROM session_uploads WHERE id = $1 AND lease_id = $2
+      `, [request.params.uploadId, request.params.id]);
+      if (!upload || upload.actor_type !== participant.actorType || upload.actor_id !== participant.actorId) {
+        throw issue(404, 'UPLOAD_NOT_FOUND', '上传任务不存在或已随会话结束清理');
+      }
+      return { participant, upload };
+    }
+
+    scoped.get('/v1/sessions/:id/uploads/:uploadId', {
+      schema: { tags: ['experience'], summary: 'Bytes already received for a resumable upload', params: uploadParams },
+    }, async request => {
+      const { upload } = await ownUpload(request);
+      return { id: upload.id, name: upload.file_name, size: upload.byte_size, offset: upload.received, chunkLimit: uploadChunkLimit };
+    });
+
+    scoped.put('/v1/sessions/:id/uploads/:uploadId', {
+      bodyLimit: uploadChunkLimit,
+      schema: {
+        tags: ['experience'],
+        summary: 'Append a chunk at X-Desk-Offset; the last chunk verifies SHA-256 and publishes the file',
+        params: uploadParams,
+      },
+    }, async (request, reply) => {
+      const { participant, upload } = await ownUpload(request);
+      const offset = Number(request.headers['x-desk-offset']);
+      if (!Number.isSafeInteger(offset) || offset < 0) {
+        throw issue(400, 'INVALID_REQUEST', '请在 X-Desk-Offset 中提供当前续传偏移量');
+      }
+      const stream = request.body;
+      if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') {
+        throw issue(400, 'INVALID_REQUEST', '请使用 application/octet-stream 上传分片');
+      }
+      const writer = randomUUID();
+      const timestamp = now();
+      // Only one writer per upload, and only at the offset the server already holds.
+      const claimed = await one(db, `
+        UPDATE session_uploads SET writer = $3, writer_until = $4
+        WHERE id = $1 AND received = $2 AND (writer IS NULL OR writer_until < $5)
+        RETURNING received
+      `, [upload.id, offset, writer, timestamp + writerLeaseMs, timestamp]);
+      if (!claimed) {
+        const current = await one(db, 'SELECT received FROM session_uploads WHERE id = $1', [upload.id]);
+        reply.code(409);
+        return { code: 'UPLOAD_OFFSET_MISMATCH', message: '续传偏移量不一致，请按 offset 继续', offset: current?.received ?? 0 };
+      }
+
+      let written = 0;
+      let failure = null;
+      const handle = await open(upload.storage_path, 'r+');
+      try {
+        // Drop bytes past the committed offset left by an interrupted earlier attempt.
+        await handle.truncate(offset);
+        for await (const chunk of stream) {
+          if (offset + written + chunk.length > upload.byte_size) {
+            throw issue(413, 'UPLOAD_OVERFLOW', '上传内容超过声明的文件大小');
+          }
+          await handle.write(chunk, 0, chunk.length, offset + written);
+          written += chunk.length;
+        }
+      } catch (error) {
+        failure = error;
+      } finally {
+        await handle.close().catch(() => {});
+      }
+      const received = offset + written;
+      await db.query(`
+        UPDATE session_uploads SET received = $3, writer = NULL, writer_until = NULL, updated_at = $4
+        WHERE id = $1 AND writer = $2
+      `, [upload.id, writer, received, now()]);
+      if (failure) throw failure;
+
+      if (received < upload.byte_size) {
+        return { id: upload.id, offset: received, size: upload.byte_size, complete: false };
+      }
+      const size = (await stat(upload.storage_path)).size;
+      const sha256 = await hashFile(upload.storage_path);
+      if (size !== upload.byte_size || sha256 !== upload.sha256) {
+        await rm(upload.storage_path, { force: true }).catch(() => {});
+        await db.query('DELETE FROM session_uploads WHERE id = $1', [upload.id]);
+        throw issue(400, 'FILE_CHECKSUM_MISMATCH', '文件 SHA-256 校验不一致，请重新上传');
+      }
+      const finished = await one(db, 'DELETE FROM session_uploads WHERE id = $1 RETURNING id', [upload.id]);
+      if (!finished) throw issue(409, 'UPLOAD_NOT_FOUND', '上传任务已完成');
+      const targetPath = join(fileSpoolDir, request.params.id, `${upload.id}.bin`);
+      const { rename } = await import('node:fs/promises');
+      await rename(upload.storage_path, targetPath);
+      const file = await recordTransfer(participant, request, {
+        fileId: upload.id, fileName: upload.file_name, byteSize: size, sha256, targetPath,
+      });
+      return { ...file, offset: size, complete: true };
+    });
+
+    scoped.delete('/v1/sessions/:id/uploads/:uploadId', {
+      schema: { tags: ['experience'], summary: 'Abandon a resumable upload', params: uploadParams },
+    }, async request => {
+      const { upload } = await ownUpload(request);
+      await db.query('DELETE FROM session_uploads WHERE id = $1', [upload.id]);
+      await rm(upload.storage_path, { force: true }).catch(() => {});
+      return { ok: true };
     });
 
     scoped.post('/v1/sessions/:id/files', {
@@ -408,45 +768,7 @@ export default async function experienceRoutes(app) {
         throw issue(400, 'FILE_CHECKSUM_MISMATCH', '文件 SHA-256 校验不一致，已拒绝保存');
       }
 
-      const timestamp = now();
-      await db.query(`
-        INSERT INTO session_files (id, lease_id, direction, file_name, byte_size, sha256, storage_path, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      `, [fileId, request.params.id, participant.direction, fileName, byteSize, sha256, targetPath, timestamp]);
-
-      await audit(db, timestamp, {
-        orgId: participant.lease.org_id,
-        actorType: participant.actorType,
-        actorId: participant.actorId,
-        action: 'session.file-transfer',
-        targetType: 'session',
-        targetId: request.params.id,
-        ip: request.ip,
-        detail: { fileId, fileName, byteSize, sha256, direction: participant.direction },
-      });
-
-      if (participant.role === 'controller') {
-        await bus?.emit(`host:${participant.lease.device_id}`, {
-          type: 'file-transferred',
-          lease: request.params.id,
-          fileId,
-          name: fileName,
-          size: byteSize,
-          sha256,
-          direction: participant.direction,
-        });
-      } else {
-        await bus?.emit(`lease:${request.params.id}`, {
-          type: 'file-transferred',
-          fileId,
-          name: fileName,
-          size: byteSize,
-          sha256,
-          direction: participant.direction,
-        });
-      }
-
-      return { id: fileId, name: fileName, size: byteSize, sha256, direction: participant.direction, createdAt: timestamp };
+      return recordTransfer(participant, request, { fileId, fileName, byteSize, sha256, targetPath });
     });
   });
 }

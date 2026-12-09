@@ -1,3 +1,4 @@
+import { normalizeControls } from './experience.mjs';
 import { bearer, controllerContext, hostContext } from '../auth.mjs';
 import { audit } from '../audit.mjs';
 import { one, transaction } from '../db.mjs';
@@ -235,7 +236,7 @@ export async function loadLocalDeviceSnapshot(app, host) {
   const lease = await one(db, `
     SELECT id, state, method, controller_name AS "controllerName", controller_org_id AS "controllerOrgId",
            controller_org_name AS "controllerOrgName", expires, started_at AS "startedAt",
-           display_index AS "displayIndex"
+           display_index AS "displayIndex", controls
     FROM leases WHERE device_id = $1 AND expires > $2
   `, [host.id, timestamp]);
   const status = deviceStatus(device, timestamp);
@@ -252,7 +253,7 @@ export async function loadLocalDeviceSnapshot(app, host) {
     healthReason: status === 'unavailable' ? device.healthReason : null,
     pendingSession: lease?.state === 'pending' ? { ...summary, expires: lease.expires } : null,
     activeSession: lease?.state === 'active'
-      ? { ...summary, startedAt: lease.startedAt, displayIndex: lease.displayIndex ?? 0 }
+      ? { ...summary, startedAt: lease.startedAt, displayIndex: lease.displayIndex ?? 0, controls: normalizeControls(lease.controls) }
       : null,
   };
 }
