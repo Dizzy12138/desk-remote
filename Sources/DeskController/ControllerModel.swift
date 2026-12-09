@@ -56,6 +56,16 @@ struct ControllerSettings: Codable, Equatable {
     }
 }
 
+/// Progress of a file being sent to the remote host (resumable upload).
+struct FileTransferStatus: Equatable, Identifiable {
+    let id: UUID
+    let name: String
+    var sent: Int
+    var total: Int
+
+    var fraction: Double { total > 0 ? min(1, Double(sent) / Double(total)) : 0 }
+}
+
 @MainActor
 @Observable
 final class ControllerModel {
@@ -77,9 +87,18 @@ final class ControllerModel {
     private(set) var waitingConsentLease: String?
     private(set) var connectionStage: String?
     private(set) var updateStatus: DeskUpdateStatus?
+    /// Privacy screen / input blocking / lock-on-end of the current session.
+    private(set) var activeControls = DeskSessionControls.off
+    private(set) var controlsBusy = false
+    private(set) var transfer: FileTransferStatus?
     var sessionError: String?
 
     @ObservationIgnored private var player: Process?
+    @ObservationIgnored private var adaptation: Task<Void, Never>?
+    @ObservationIgnored private var playerExecutable: URL?
+    @ObservationIgnored private var activeAddress: String?
+    @ObservationIgnored private var activeNegotiation: DeskStreamNegotiation?
+    @ObservationIgnored private var endRequested = false
     @ObservationIgnored private var renewal: Task<Void, Never>?
     @ObservationIgnored private var lastClipboardSequence = 0
 
@@ -309,8 +328,63 @@ final class ControllerModel {
 
     func sendFileToRemote(_ fileURL: URL) async throws -> DeskTransferredFile {
         guard let lease = activeLease, let settings else { throw DeskError.response("当前没有激活的远控会话。") }
+        guard transfer == nil else { throw DeskError.response("正在发送其他文件，请稍候。") }
         let api = try DeskAPI(server: settings.server, key: settings.key)
-        return try await api.uploadSessionFile(lease: lease, fileURL: fileURL)
+        guard activeCapabilities?.resumableUpload == true else {
+            return try await api.uploadSessionFile(lease: lease, fileURL: fileURL)
+        }
+        let id = UUID()
+        let name = fileURL.lastPathComponent
+        transfer = FileTransferStatus(id: id, name: name, sent: 0, total: 0)
+        defer { if transfer?.id == id { transfer = nil } }
+        return try await api.uploadSessionFileResumable(lease: lease, fileURL: fileURL) { [weak self] sent, total in
+            Task { @MainActor in
+                guard let self, self.transfer?.id == id else { return }
+                self.transfer = FileTransferStatus(id: id, name: name, sent: sent, total: total)
+            }
+        }
+    }
+
+    /// Sends files one after another (drag-and-drop onto the window); returns the names that arrived.
+    func sendFilesToRemote(_ urls: [URL]) async -> [String] {
+        var sent: [String] = []
+        for url in urls where url.isFileURL {
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), !isDirectory.boolValue else {
+                sessionError = "暂不支持发送文件夹：\(url.lastPathComponent)"
+                continue
+            }
+            do {
+                sent.append(try await sendFileToRemote(url).name)
+            } catch {
+                sessionError = "发送「\(url.lastPathComponent)」失败：\(error.localizedDescription)"
+            }
+        }
+        return sent
+    }
+
+    func updateControls(privacyScreen: Bool? = nil, blockInput: Bool? = nil, lockOnEnd: Bool? = nil) async {
+        guard let lease = activeLease, let settings, !controlsBusy else { return }
+        controlsBusy = true
+        defer { controlsBusy = false }
+        do {
+            let api = try DeskAPI(server: settings.server, key: settings.key)
+            let updated = try await api.setSessionControls(lease: lease, privacyScreen: privacyScreen,
+                                                           blockInput: blockInput, lockOnEnd: lockOnEnd)
+            if activeLease == lease { activeControls = updated }
+        } catch {
+            sessionError = error.localizedDescription
+        }
+    }
+
+    func lockRemoteNow() async {
+        guard let lease = activeLease, let settings else { return }
+        do {
+            let api = try DeskAPI(server: settings.server, key: settings.key)
+            try await api.lockHost(lease: lease)
+        } catch {
+            sessionError = error.localizedDescription
+        }
     }
 
     func downloadLatestRemoteFile(into directory: URL) async throws -> URL? {
@@ -364,22 +438,17 @@ final class ControllerModel {
                 }
                 connectionStage = "正在检测网络路径"
                 let path = await ManagedNetwork.probePath(to: address)
-                let profile = quality.profile(negotiated: session.stream, direct: path.direct)
+                let profile = quality.capped(quality.profile(negotiated: session.stream, direct: path.direct),
+                                             direct: path.direct)
                 activePath = path
                 activeProfile = profile
                 connectionStage = "正在打开远程画面（\(profile.height)p\(profile.fps) · \(profile.codec.uppercased()) · \(path.summary)）"
-                let process = Process()
-                process.executableURL = executable
-                process.arguments = try StreamQuality.arguments(address: address, profile: profile)
-                process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DESK_") }
-                process.terminationHandler = { [weak self] finished in
-                    let failed = finished.terminationReason == .exit && finished.terminationStatus != 0
-                    Task { @MainActor in
-                        await self?.finished(api: api, lease: session.lease, failed: failed)
-                    }
-                }
-                try process.run()
-                player = process
+                endRequested = false
+                try launchPlayer(executable: executable, address: address, profile: profile, api: api, lease: session.lease)
+                playerExecutable = executable
+                activeAddress = address
+                activeNegotiation = session.stream
+                activeControls = session.controls ?? .off
                 lastClipboardSequence = 0
                 activeDevice = session.deviceID ?? deviceID
                 activeLease = session.lease
@@ -387,6 +456,7 @@ final class ControllerModel {
                 selectedDisplayIndex = session.displayIndex ?? 0
                 activeCapabilities = session.capabilities
                 keepAlive(api: api, lease: session.lease)
+                startAdaptation(api: api, lease: session.lease, address: address, initialPath: path, quality: quality)
             } catch {
                 try? await api.release(session.lease)
                 throw error
@@ -440,7 +510,105 @@ final class ControllerModel {
         if waitingConsentLease != nil {
             waitingConsentLease = nil
         }
+        if activeLease != nil { endRequested = true }
         if let player, player.isRunning { player.terminate() }
+    }
+
+    private func launchPlayer(executable: URL, address: String, profile: DeskStreamProfile, api: DeskAPI,
+                              lease: String) throws {
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = try StreamQuality.arguments(address: address, profile: profile)
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DESK_") }
+        process.terminationHandler = { [weak self] finished in
+            let failed = finished.terminationReason == .exit && finished.terminationStatus != 0
+            let identifier = ObjectIdentifier(finished)
+            Task { @MainActor in
+                await self?.playerExited(identifier, api: api, lease: lease, failed: failed)
+            }
+        }
+        try process.run()
+        player = process
+    }
+
+    /// Only the current Moonlight process ends the session; one replaced by a profile switch is ignored.
+    private func playerExited(_ identifier: ObjectIdentifier, api: DeskAPI, lease: String, failed: Bool) async {
+        guard let player, ObjectIdentifier(player) == identifier else { return }
+        await finished(api: api, lease: lease, failed: failed)
+    }
+
+    /// Mid-session adaptation: reports the initial path, then probes every 15 s off the main actor. A different
+    /// path class must show up in two consecutive probes before it is reported; Moonlight is restarted only when
+    /// the recommended profile (never above a fixed quality the user chose) differs from the running one.
+    private func startAdaptation(api: DeskAPI, lease: String, address: String, initialPath: DeskNetworkPath,
+                                 quality: StreamQuality) {
+        adaptation?.cancel()
+        adaptation = Task { [weak self] in
+            var hysteresis = DeskPathHysteresis(current: initialPath.pathClass)
+            if let initial = initialPath.pathClass {
+                await self?.reportPath(initial, probe: initialPath, api: api, lease: lease, quality: quality)
+            }
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                let probe = await ManagedNetwork.probePath(to: address)
+                guard !Task.isCancelled else { return }
+                if let changed = hysteresis.observe(probe.pathClass) {
+                    await self?.reportPath(changed, probe: probe, api: api, lease: lease, quality: quality)
+                } else if probe.pathClass != nil, probe.pathClass == hysteresis.current {
+                    self?.refreshPathDisplay(probe, lease: lease)
+                }
+            }
+        }
+    }
+
+    private func refreshPathDisplay(_ probe: DeskNetworkPath, lease: String) {
+        guard activeLease == lease else { return }
+        activePath = probe
+    }
+
+    private func reportPath(_ path: DeskStreamPathClass, probe: DeskNetworkPath, api: DeskAPI, lease: String,
+                            quality: StreamQuality) async {
+        guard activeLease == lease else { return }
+        activePath = probe
+        let direct = path != .relay
+        let recommended: DeskStreamProfile
+        do {
+            recommended = try await api.reportStreamPath(lease: lease, path: path, tier: activeProfile?.tier,
+                                                         latencyMs: probe.latencyMs, quality: quality)
+        } catch {
+            // Servers without path reporting: use the ladder negotiated when the session started.
+            recommended = quality.profile(negotiated: activeNegotiation, direct: direct)
+        }
+        let target = quality.capped(recommended, direct: direct)
+        guard activeLease == lease, target != activeProfile else { return }
+        await relaunchPlayer(with: target, api: api, lease: lease)
+    }
+
+    private func relaunchPlayer(with profile: DeskStreamProfile, api: DeskAPI, lease: String) async {
+        guard let executable = playerExecutable, let address = activeAddress, activeLease == lease,
+              !endRequested else { return }
+        connectionStage = "网络路径已变化，正在按 \(profile.summary) 重新打开远程画面"
+        defer { connectionStage = nil }
+        let previous = player
+        player = nil
+        if let previous, previous.isRunning {
+            previous.terminate()
+            for _ in 0..<30 where previous.isRunning {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+        guard activeLease == lease else { return }
+        if endRequested {
+            await finished(api: api, lease: lease, failed: false)
+            return
+        }
+        do {
+            try launchPlayer(executable: executable, address: address, profile: profile, api: api, lease: lease)
+            activeProfile = profile
+        } catch {
+            sessionError = "无法重新打开远程画面：\(error.localizedDescription)"
+            await finished(api: api, lease: lease, failed: true)
+        }
     }
 
     private func keepAlive(api: DeskAPI, lease: String) {
@@ -460,8 +628,16 @@ final class ControllerModel {
     }
 
     private func finished(api: DeskAPI, lease: String, failed: Bool) async {
+        guard activeLease == nil || activeLease == lease else { return }
         renewal?.cancel()
         renewal = nil
+        adaptation?.cancel()
+        adaptation = nil
+        playerExecutable = nil
+        activeAddress = nil
+        activeNegotiation = nil
+        activeControls = .off
+        endRequested = false
         if failed && sessionError == nil {
             sessionError = "远控画面已退出。请检查被控设备状态后重试。"
         }

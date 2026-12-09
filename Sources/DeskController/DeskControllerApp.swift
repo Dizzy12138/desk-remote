@@ -204,6 +204,7 @@ private struct ControllerView: View {
     @State private var selectedDisplay = 0
     @State private var pendingEnrollment: PendingEnrollment?
     @State private var confirmingEnrollment = false
+    @State private var dropTargeted = false
 
     private var deploymentProfile: URL? {
         guard Bundle.main.object(forInfoDictionaryKey: "DeskUnifiedEnrollment") as? Bool == true else { return nil }
@@ -344,6 +345,33 @@ private struct ControllerView: View {
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .tint(Self.accent)
+        .overlay {
+            if dropTargeted && model.activeLease != nil {
+                RoundedRectangle(cornerRadius: 14)
+                    .strokeBorder(Self.accent, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
+                    .background(Self.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                    .overlay {
+                        Label("松开即可发送到远端（支持断点续传）", systemImage: "arrow.up.doc")
+                            .font(.title3.weight(.semibold))
+                            .foregroundStyle(Self.accent)
+                    }
+                    .padding(8)
+                    .allowsHitTesting(false)
+            }
+        }
+        .dropDestination(for: URL.self) { urls, _ in
+            guard model.activeLease != nil, model.activeCapabilities?.fileTransfer != false, !urls.isEmpty else {
+                if model.activeLease == nil { model.sessionError = "请先连接远端设备，再拖入文件发送。" }
+                return false
+            }
+            Task {
+                let sent = await model.sendFilesToRemote(urls)
+                if !sent.isEmpty { statusBanner = "已发送：\(sent.joined(separator: "、"))（SHA-256 已校验）。" }
+            }
+            return true
+        } isTargeted: { targeted in
+            dropTargeted = targeted
+        }
         .onOpenURL { url in
             Task { await handleIncomingURL(url) }
         }
@@ -574,7 +602,17 @@ private struct ControllerView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if let transfer = model.transfer {
+                ProgressView(value: transfer.fraction) {
+                    Text("发送 \(transfer.name)").lineLimit(1)
+                } currentValueLabel: {
+                    Text("\(Int(transfer.fraction * 100))%")
+                }
+                .frame(width: 160)
+                .font(.caption)
+            }
             Spacer()
+            sessionControlsMenu
             if model.activeCapabilities?.clipboard != false {
                 Button("发送剪贴板") {
                     guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
@@ -634,6 +672,44 @@ private struct ControllerView: View {
         .controlSize(.small)
         .padding(12)
         .background(Self.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    /// 隐私屏 / 屏蔽对方键鼠 / 断开后锁屏 / 立即锁屏, shown only when the organization allows them.
+    @ViewBuilder
+    private var sessionControlsMenu: some View {
+        let capabilities = model.activeCapabilities
+        if capabilities?.privacyScreen == true || capabilities?.remoteLock == true {
+            Menu {
+                if capabilities?.privacyScreen == true {
+                    Toggle("隐私屏（对方显示器黑屏）", isOn: Binding(
+                        get: { model.activeControls.privacyScreen },
+                        set: { value in Task { await model.updateControls(privacyScreen: value) } }
+                    ))
+                    Toggle("屏蔽对方键鼠", isOn: Binding(
+                        get: { model.activeControls.blockInput },
+                        set: { value in Task { await model.updateControls(blockInput: value) } }
+                    ))
+                }
+                if capabilities?.remoteLock == true {
+                    Toggle("断开后锁屏", isOn: Binding(
+                        get: { model.activeControls.lockOnEnd },
+                        set: { value in Task { await model.updateControls(lockOnEnd: value) } }
+                    ))
+                    Divider()
+                    Button("立即锁屏") {
+                        Task {
+                            await model.lockRemoteNow()
+                            if model.sessionError == nil { statusBanner = "已请求对方电脑立即锁屏。" }
+                        }
+                    }
+                }
+            } label: {
+                Label("会话控制", systemImage: model.activeControls.privacyScreen || model.activeControls.blockInput
+                      ? "eye.slash.fill" : "lock.shield")
+            }
+            .fixedSize()
+            .disabled(model.controlsBusy)
+        }
     }
 
     private func infoBanner(_ text: String) -> some View {

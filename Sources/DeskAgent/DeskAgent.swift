@@ -200,6 +200,11 @@ enum DeskAgent {
             case "enroll":
                 let state = try await register(server: environment["DESK_SERVER"], invitation: environment["DESK_INVITATION"])
                 print(state.id.map { "设备 ID：\($0)" } ?? "此 Mac 已注册。")
+            case "session-guard":
+                // Child process started by `run` while privacy screen / input blocking is on (HostSessionGuard.swift).
+                let privacy = arguments.contains("--privacy")
+                let blockInput = arguments.contains("--block-input")
+                await MainActor.run { SessionGuardHelper.run(privacy: privacy, blockInput: blockInput) }
             case "run", "once":
                 let state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先完成设备注册。") }
@@ -546,16 +551,30 @@ enum DeskAgent {
             }
         } else if payload.type == "file-transferred", payload.direction == "controller-to-host",
                   let fileId = payload.fileId {
-            let rawName = (payload.name ?? "received.bin").replacingOccurrences(of: "/", with: "_")
+            var rawName = (payload.name ?? "received.bin").replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: ":", with: "_")
+            if rawName.isEmpty || rawName.hasPrefix(".") { rawName = "received-\(rawName)" }
             let downloads = URL.homeDirectory.appending(path: "Downloads/DeskRemote")
-            let target = downloads.appending(path: rawName)
-            try? await api.downloadSessionFile(lease: lease, fileId: fileId, destination: target)
+            let target = DeskTransferPlan.uniqueDestination(downloads.appending(path: rawName)) {
+                FileManager.default.fileExists(atPath: $0.path)
+            }
+            let name = rawName
+            // Resumable: `.part` + Range after network drops, SHA-256 verified before the final rename. Runs in
+            // its own task so a large file never holds up later host events (controls, lock, end of session).
+            Task {
+                do {
+                    try await api.downloadSessionFileResumable(lease: lease, fileId: fileId, destination: target)
+                } catch {
+                    FileHandle.standardError.write(Data("接收文件「\(name)」失败：\(error.localizedDescription)\n".utf8))
+                }
+            }
         }
     }
 
     private static func monitorManaged(api: DeskAPI) async throws {
         let sunshine = ManagedSunshine(directory: stateFile.deletingLastPathComponent().appending(path: "Sunshine"))
         let inbox = HostPushInbox()
+        let sessionControls = HostSessionControls()
         let eventWatcher = Task {
             var backoff = 1
             while !Task.isCancelled {
@@ -567,6 +586,11 @@ enum DeskAgent {
                         onEvent: { payload in
                             let display = payload.displayIndex ?? payload.localDevice.activeSession?.displayIndex
                             await inbox.push(job: payload.pairingJob, displayIndex: display)
+                            await sessionControls.observe(activeSession: payload.localDevice.activeSession,
+                                                          eventLease: payload.lease, eventControls: payload.controls)
+                            if payload.type == "lock-requested" {
+                                await sessionControls.lockRequested()
+                            }
                             await handleHostDataChannelEvent(payload, api: api)
                         }
                     )
@@ -583,7 +607,21 @@ enum DeskAgent {
         var address: String?
         var nextHeartbeat = ContinuousClock.now
         var lastError: String?
+        // A pairing job is retried until Sunshine accepts it (Moonlight may start pairing after the job arrives),
+        // for at most two minutes; a new PIN for the same lease replaces it (mobile Moonlight picks its own PIN).
+        var retainedJob: PairingJob?
+        var retainedSince = ContinuousClock.now
         while !Task.isCancelled {
+            if await inbox.isConnected() {
+                await sessionControls.noteContact()
+            } else if await sessionControls.hasActiveSession {
+                // Event stream down: follow the session by polling so the overlay never outlives it.
+                if let device = try? await api.localDevice() {
+                    await sessionControls.observe(activeSession: device.activeSession, eventLease: nil, eventControls: nil)
+                }
+                await sessionControls.expireIfStale(after: .seconds(60))
+            }
+            await sessionControls.maintain()
             if (try? FileManager.default.removeItem(at: disconnectStreamFile)) != nil {
                 await sunshine.stop()
                 nextHeartbeat = .now
@@ -625,11 +663,18 @@ enum DeskAgent {
                 catch DeskError.unauthorized(let message) { throw DeskError.unauthorized(message) }
                 catch { /* Retry the heartbeat on the next interval. */ }
             }
-            if address != nil, sunshine.running {
-                if let pushed = await inbox.takeJob() {
-                    try? await sunshine.handle(pushed)
-                } else if !(await inbox.isConnected()), let polled = try? await api.pendingPairing() {
-                    try? await sunshine.handle(polled)
+            if let pushed = await inbox.takeJob() {
+                if retainedJob?.lease != pushed.lease || retainedJob?.pin != pushed.pin { retainedSince = .now }
+                retainedJob = pushed
+            } else if !(await inbox.isConnected()), let polled = try? await api.pendingPairing() {
+                if retainedJob?.lease != polled.lease || retainedJob?.pin != polled.pin { retainedSince = .now }
+                retainedJob = polled
+            }
+            if let job = retainedJob {
+                if ContinuousClock.now - retainedSince > .seconds(120) {
+                    retainedJob = nil
+                } else if address != nil, sunshine.running, (try? await sunshine.handle(job)) == true {
+                    retainedJob = nil
                 }
             }
             await inbox.waitNext(maxDelay: .seconds(2))

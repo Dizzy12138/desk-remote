@@ -14,7 +14,8 @@ final class ManagedSunshine {
 
     private let directory: URL
     private var process: Process?
-    private var lastPairedLease: String?
+    /// Lease and PIN of the last accepted pairing: a mobile Moonlight may pair again with a new PIN in the same lease.
+    private var lastPairedKey: String?
     private var startupLogOffset: UInt64 = 0
     private var captureIssue: DeskHostIssue? = .starting
     /// Hardware encoders the running Sunshine reported (h264, hevc, av1), sent with heartbeats.
@@ -134,9 +135,15 @@ final class ManagedSunshine {
         return await DeskAPI.sunshineReady() ? nil : .stream
     }
 
-    func handle(_ job: PairingJob) async throws {
-        guard running, lastPairedLease != job.lease, isTailnetIPv4(job.source),
-              job.pin.utf8.count == 4, job.pin.utf8.allSatisfy({ (48...57).contains($0) }) else { return }
+    /// Accepts the pending Sunshine pairing from `job.source` with `job.pin`. Returns true when this lease+PIN is
+    /// paired (now or earlier) or can never be (invalid job), false while Sunshine has no matching request yet.
+    @discardableResult
+    func handle(_ job: PairingJob) async throws -> Bool {
+        let key = "\(job.lease):\(job.pin)"
+        guard isTailnetIPv4(job.source), job.pin.utf8.count == 4,
+              job.pin.utf8.allSatisfy({ (48...57).contains($0) }) else { return true }
+        guard lastPairedKey != key else { return true }
+        guard running else { return false }
         let certificate = try String(contentsOf: file("cert.pem"), encoding: .utf8)
         let pem = certificate.split(whereSeparator: \.isNewline).filter { !$0.hasPrefix("-----") }.joined()
         guard let certData = Data(base64Encoded: pem) else { throw DeskError.response("本机串流证书无效。") }
@@ -154,7 +161,7 @@ final class ManagedSunshine {
         }
         let pending = try JSONDecoder().decode(Pairings.self, from: data).pairings
             .filter { $0.address == job.source || $0.address == "::ffff:\(job.source)" }
-        guard pending.count == 1, let selected = pending.first else { return }
+        guard pending.count == 1, let selected = pending.first else { return false }
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode([
@@ -163,8 +170,10 @@ final class ManagedSunshine {
         let (result, answer) = try await connection.data(for: request)
         if (answer as? HTTPURLResponse)?.statusCode == 200,
            (try? JSONDecoder().decode(PairResult.self, from: result))?.status == true {
-            lastPairedLease = job.lease
+            lastPairedKey = key
+            return true
         }
+        return false
     }
 
     private func file(_ name: String) -> URL { directory.appending(path: name) }
