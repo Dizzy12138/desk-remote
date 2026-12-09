@@ -70,6 +70,9 @@ final class ControllerModel {
     private(set) var activeDisplays: [DeskDisplayInfo] = []
     private(set) var selectedDisplayIndex: Int = 0
     private(set) var activeCapabilities: DeskSessionCapabilities?
+    /// Network path (direct or relayed) and stream profile of the current session, shown in the session toolbar.
+    private(set) var activePath: DeskNetworkPath?
+    private(set) var activeProfile: DeskStreamProfile?
     private(set) var busy = false
     private(set) var waitingConsentLease: String?
     private(set) var connectionStage: String?
@@ -268,13 +271,13 @@ final class ControllerModel {
 
     func connect(_ device: DeskDevice, quality: StreamQuality) async {
         await startConnection(quality: quality, deviceID: device.id) { api in
-            try await api.acquire(deviceID: device.id)
+            try await api.acquire(deviceID: device.id, quality: quality)
         }
     }
 
     func connect(code: String, password: String, quality: StreamQuality) async {
         await startConnection(quality: quality) { api in
-            try await api.acquire(code: code, password: password)
+            try await api.acquire(code: code, password: password, quality: quality)
         }
     }
 
@@ -359,10 +362,15 @@ final class ControllerModel {
                     try await pair(executable: executable, address: address, pin: pin)
                     try await api.completePairing(lease: session.lease)
                 }
-                connectionStage = "正在打开远程画面"
+                connectionStage = "正在检测网络路径"
+                let path = await ManagedNetwork.probePath(to: address)
+                let profile = quality.profile(negotiated: session.stream, direct: path.direct)
+                activePath = path
+                activeProfile = profile
+                connectionStage = "正在打开远程画面（\(profile.height)p\(profile.fps) · \(profile.codec.uppercased()) · \(path.summary)）"
                 let process = Process()
                 process.executableURL = executable
-                process.arguments = try quality.arguments(address: address)
+                process.arguments = try StreamQuality.arguments(address: address, profile: profile)
                 process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DESK_") }
                 process.terminationHandler = { [weak self] finished in
                     let failed = finished.terminationReason == .exit && finished.terminationStatus != 0
@@ -464,6 +472,8 @@ final class ControllerModel {
         activeDisplays = []
         selectedDisplayIndex = 0
         activeCapabilities = nil
+        activePath = nil
+        activeProfile = nil
         await refresh()
     }
 

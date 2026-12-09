@@ -618,7 +618,8 @@ enum DeskAgent {
                         address: address,
                         issue: issue,
                         unattended: geteuid() == 0,
-                        displays: enumerateDisplays()
+                        displays: enumerateDisplays(),
+                        encoders: sunshine.encoders
                     )
                 }
                 catch DeskError.unauthorized(let message) { throw DeskError.unauthorized(message) }

@@ -5,6 +5,7 @@ import { all, one } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { deviceStatus, deviceStatusDetail, deviceStatusReason } from '../services/devices.mjs';
 import { endSessions, inspectControllerSession, startSession } from '../services/sessions.mjs';
+import { qualityTiers } from '../services/stream.mjs';
 import { durations, hash, uuidPattern } from '../util.mjs';
 import { enforceMinClientVersion } from './client.mjs';
 
@@ -15,7 +16,7 @@ const idParams = { type: 'object', required: ['id'], properties: { id: { type: '
 
 const deviceColumns = `
   d.id, d.org_id, d.name, d.address, d.last_seen AS "lastSeen", d.ready, d.health_reason AS "healthReason",
-  d.unattended, d.displays
+  d.unattended, d.displays, d.media
 `;
 
 /** Records a failed attempt for each subject and reports whether any subject is over its limit. */
@@ -74,6 +75,7 @@ export default async function controllerRoutes(app) {
         additionalProperties: false,
         properties: {
           displayIndex: { type: 'integer', minimum: 0, maximum: 15 },
+          quality: { type: 'string', enum: qualityTiers },
         },
       },
     },
@@ -93,6 +95,7 @@ export default async function controllerRoutes(app) {
       device,
       method: 'assigned',
       displayIndex: request.body?.displayIndex ?? 0,
+      quality: request.body?.quality ?? 'auto',
       ip: request.ip,
     });
   });
@@ -107,6 +110,7 @@ export default async function controllerRoutes(app) {
           code: { type: 'string', pattern: '^[1-9]\\d{8}$' },
           password: { type: 'string', pattern: '^[A-Za-z0-9_-]{12}$' },
           displayIndex: { type: 'integer', minimum: 0, maximum: 15 },
+          quality: { type: 'string', enum: qualityTiers },
         },
       },
     },
@@ -114,7 +118,7 @@ export default async function controllerRoutes(app) {
     enforceMinClientVersion(app, request);
     const controller = await controllerContext(app, request);
     if (!app.desk.network) throw issue(409, 'NETWORK_NOT_CONFIGURED', '设备码连接需要管理服务启用自动组网');
-    const { code, password, displayIndex = 0 } = request.body;
+    const { code, password, displayIndex = 0, quality = 'auto' } = request.body;
     const timestamp = now();
     if (await blocked(db, timestamp, controller.id, code)) throw issue(429, 'RATE_LIMITED', '连接尝试过多，请稍后重试');
     const device = await one(db, `
@@ -144,7 +148,7 @@ export default async function controllerRoutes(app) {
     }
     const method = assistance ? (external ? 'external-assistance' : 'assistance') : 'password';
     const target = assistance ? { ...device, password: device.assistancePassword } : device;
-    const result = await startSession(app, { controller, device: target, method, displayIndex, ip: request.ip });
+    const result = await startSession(app, { controller, device: target, method, displayIndex, quality, ip: request.ip });
     if (external) {
       // Cross-organization assistance is recorded on both sides.
       for (const orgId of [device.org_id, controller.orgId]) {

@@ -47,6 +47,10 @@ async function main(environment) {
     mailWebhookToken: environment.DESK_MAIL_WEBHOOK_TOKEN || null,
     mailFrom: environment.DESK_MAIL_FROM || null,
     sms: smsFromEnvironment(environment),
+    streamLimits: {
+      relayMaxTier: environment.DESK_RELAY_MAX_TIER || '1080p60',
+      relayMaxKbps: Number(environment.DESK_RELAY_MAX_KBPS || '12000'),
+    },
     smsAllowedPrefixes: (environment.DESK_SMS_ALLOWED_PREFIXES || '+86').split(',').map(item => item.trim()).filter(Boolean),
     allowSelfSignup: environment.DESK_ALLOW_SELF_SIGNUP !== 'false',
     baseDomain: environment.DESK_BASE_DOMAIN || null,

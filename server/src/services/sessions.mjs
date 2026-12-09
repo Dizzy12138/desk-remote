@@ -6,6 +6,7 @@ import { nodeTag } from '../providers/headscale.mjs';
 import { durations, pairingPin } from '../util.mjs';
 import { assertCanStartSession } from './billing.mjs';
 import { deviceStatus, networkTag, unavailable } from './devices.mjs';
+import { negotiateStream } from './stream.mjs';
 
 const revoked = () => issue(403, 'ACCESS_REVOKED', '该设备的访问权限已撤销');
 
@@ -80,7 +81,7 @@ export async function sweepSessions(db, timestamp, bus = null) {
  * @param device      row with id, org_id, name, address, lastSeen, ready, healthReason and, for password methods, password
  * @param method      'assigned' | 'password' | 'assistance' | 'external-assistance'
  */
-export async function startSession(app, { controller, device, method, displayIndex = 0, ip }) {
+export async function startSession(app, { controller, device, method, displayIndex = 0, quality = 'auto', ip }) {
   const { db, network, now, publishPolicy, bus } = app.desk;
   const temporary = method !== 'assigned';
   const assistance = method === 'assistance' || method === 'external-assistance';
@@ -108,6 +109,7 @@ export async function startSession(app, { controller, device, method, displayInd
     maxFileTransferMb: orgPolicy?.max_file_transfer_mb ?? 50,
   };
   const displays = Array.isArray(device.displays) ? device.displays : [];
+  const stream = negotiateStream({ displays, displayIndex, media: device.media, quality, ...app.desk.streamLimits });
 
   let source = null;
   if (network) {
@@ -202,11 +204,11 @@ export async function startSession(app, { controller, device, method, displayInd
 
   if (requireConsent) {
     await notify(bus, `host:${device.id}`, { type: 'consent-requested', lease });
-    return { lease, state: 'pending', expires, deviceID: device.id, displayIndex, displays, capabilities };
+    return { lease, state: 'pending', expires, deviceID: device.id, displayIndex, displays, capabilities, stream };
   }
   if (!source) {
     await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
-    return { lease, state: 'active', address: device.address, displayIndex, displays, capabilities };
+    return { lease, state: 'active', address: device.address, displayIndex, displays, capabilities, stream };
   }
   const pin = pairingPin();
   await db.query(`
@@ -215,7 +217,7 @@ export async function startSession(app, { controller, device, method, displayInd
       expires = excluded.expires
   `, [device.id, lease, pin, source, expires]);
   await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
-  return { lease, state: 'active', address: device.address, pin, deviceID: device.id, displayIndex, displays, capabilities };
+  return { lease, state: 'active', address: device.address, pin, deviceID: device.id, displayIndex, displays, capabilities, stream };
 }
 
 /** Host user approves or rejects a pending incoming connection on the controlled machine. */
@@ -326,12 +328,12 @@ export async function disconnectHostSession(app, { deviceId, orgId, networkShard
 }
 
 /** Controller polls the state of a session that is waiting for host confirmation. */
-export async function inspectControllerSession(app, { controllerId, leaseId }) {
+export async function inspectControllerSession(app, { controllerId, leaseId, quality = 'auto' }) {
   const { db, now } = app.desk;
   const timestamp = now();
   const row = await one(db, `
     SELECT l.id, l.device_id, l.state, l.expires, l.display_index AS "displayIndex",
-           d.address, d.displays, p.pin,
+           d.address, d.displays, d.media, p.pin,
            o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
            o.max_file_transfer_mb AS "maxFileTransferMb"
     FROM leases l
@@ -347,16 +349,19 @@ export async function inspectControllerSession(app, { controllerId, leaseId }) {
       maxFileTransferMb: row.maxFileTransferMb ?? 50,
     };
     const displays = Array.isArray(row.displays) ? row.displays : [];
+    const stream = negotiateStream({
+      displays, displayIndex: row.displayIndex ?? 0, media: row.media, quality, ...app.desk.streamLimits,
+    });
     if (row.state === 'pending') {
       return {
         lease: row.id, state: 'pending', expires: row.expires, deviceID: row.device_id,
-        displayIndex: row.displayIndex ?? 0, displays, capabilities,
+        displayIndex: row.displayIndex ?? 0, displays, capabilities, stream,
       };
     }
     return {
       lease: row.id, state: 'active', address: row.address,
       ...(row.pin ? { pin: row.pin } : {}), deviceID: row.device_id,
-      displayIndex: row.displayIndex ?? 0, displays, capabilities,
+      displayIndex: row.displayIndex ?? 0, displays, capabilities, stream,
     };
   }
   if (row && row.expires <= timestamp) {

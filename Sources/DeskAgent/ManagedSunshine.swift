@@ -17,6 +17,8 @@ final class ManagedSunshine {
     private var lastPairedLease: String?
     private var startupLogOffset: UInt64 = 0
     private var captureIssue: DeskHostIssue? = .starting
+    /// Hardware encoders the running Sunshine reported (h264, hevc, av1), sent with heartbeats.
+    private(set) var encoders: [String] = []
     private(set) var currentDisplayIndex: Int = 0
 
     init(directory: URL) {
@@ -75,6 +77,7 @@ final class ManagedSunshine {
         startupLogOffset = (try? file("sunshine.log").resourceValues(forKeys: [.fileSizeKey]).fileSize)
             .flatMap(UInt64.init(exactly:)) ?? 0
         captureIssue = .starting
+        encoders = []
         let host = Process()
         host.executableURL = binary
         host.arguments = [config.path]
@@ -112,6 +115,11 @@ final class ManagedSunshine {
                             captureIssue = .capturePermission
                         } else if line.contains("Found H.264 encoder:") {
                             captureIssue = nil
+                            if !encoders.contains("h264") { encoders.append("h264") }
+                        } else if line.contains("Found HEVC encoder:") {
+                            if !encoders.contains("hevc") { encoders.append("hevc") }
+                        } else if line.contains("Found AV1 encoder:") {
+                            if !encoders.contains("av1") { encoders.append("av1") }
                         } else if captureIssue != .capturePermission &&
                                   (line.contains("Unable to find display or encoder") || line.contains("Video failed to find working encoder")) {
                             captureIssue = .capture

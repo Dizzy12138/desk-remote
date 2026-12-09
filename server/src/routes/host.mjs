@@ -156,6 +156,14 @@ export default async function hostRoutes(app) {
           platform: { type: ['string', 'null'], enum: ['macos', 'windows', null] },
           clientVersion: { type: ['string', 'null'], maxLength: 40 },
           unattended: { type: 'boolean' },
+          media: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              encoders: { type: 'array', maxItems: 3, uniqueItems: true, items: { type: 'string', enum: ['h264', 'hevc', 'av1'] } },
+              maxFps: { type: 'integer', minimum: 30, maximum: 240 },
+            },
+          },
           displays: {
             type: 'array',
             maxItems: 16,
@@ -178,7 +186,7 @@ export default async function hostRoutes(app) {
   }, async request => {
     const credential = bearer(request);
     if (!credential) throw issue(401, 'DEVICE_UNAUTHORIZED', '设备密钥无效');
-    const { ready, address, healthReason, platform, unattended, displays } = request.body;
+    const { ready, address, healthReason, platform, unattended, displays, media } = request.body;
     const rawVersion = request.body.clientVersion ?? request.headers['x-desk-client-version'] ?? null;
     const clientVersion = typeof rawVersion === 'string' && validSemver(rawVersion.trim()) ? rawVersion.trim() : null;
     if ((request.body.clientVersion != null && !validSemver(request.body.clientVersion)) ||
@@ -191,7 +199,8 @@ export default async function hostRoutes(app) {
     const result = await db.query(`
       UPDATE devices d SET last_seen = $1, ready = $2, address = COALESCE($3, d.address), health_reason = $4,
         platform = COALESCE($5, d.platform), client_version = COALESCE($6, d.client_version),
-        unattended = COALESCE($7, d.unattended), displays = COALESCE($8::jsonb, d.displays)
+        unattended = COALESCE($7, d.unattended), displays = COALESCE($8::jsonb, d.displays),
+        media = COALESCE($10::jsonb, d.media)
       FROM organizations o WHERE o.id = d.org_id AND d.credential = $9 AND NOT d.disabled AND NOT o.disabled
     `, [
       now(),
@@ -203,6 +212,7 @@ export default async function hostRoutes(app) {
       unattended ?? null,
       displays === undefined ? null : JSON.stringify(displays),
       credentialHash,
+      media === undefined ? null : JSON.stringify(media),
     ]);
     if (!result.rowCount) {
       if (await one(db, 'SELECT 1 FROM devices WHERE credential = $1', [credentialHash])) {

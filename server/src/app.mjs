@@ -71,6 +71,7 @@ const adminHeaders = {
  * @param options.metricsToken optional bearer token required on `GET /metrics`
  * @param options.mailer       MailerProvider instance (or built from `mailWebhookUrl` / `mailWebhookToken`)
  * @param options.smsAllowedPrefixes  E.164 prefixes SMS codes may be sent to (`DESK_SMS_ALLOWED_PREFIXES`, default `+86`)
+ * @param options.streamLimits  `{ relayMaxTier, relayMaxKbps }` caps for relayed streams (`DESK_RELAY_MAX_TIER`, `DESK_RELAY_MAX_KBPS`)
  * @param options.allowSelfSignup  enable public self-service 14-day trial registration (`DESK_ALLOW_SELF_SIGNUP`, default `true`)
  * @param options.baseDomain   parent domain for `<slug>.<baseDomain>` subdomain organization routing (`DESK_BASE_DOMAIN`)
  * @param options.billingWebhookSecret  HMAC-SHA256 secret for `POST /v1/platform/billing/webhooks` (`DESK_BILLING_WEBHOOK_SECRET`)
@@ -88,7 +89,7 @@ const adminHeaders = {
  */
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, redisUrl = null,
   redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, mailer = null, mailWebhookUrl = null,
-  mailWebhookToken = null, mailFrom = null, sms = null, smsAllowedPrefixes = ['+86'], allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
+  mailWebhookToken = null, mailFrom = null, sms = null, smsAllowedPrefixes = ['+86'], streamLimits = {}, allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
   region = 'cn', compliance = {}, fileSpoolDir = null, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
   publicUrl = null, oidcAllowPrivate = false, oidcFetch = null, productName = 'Desk Remote', clientReleases = {} }) {
@@ -129,6 +130,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     mailer: resolvedMailer,
     sms: resolvedSms,
     smsAllowedPrefixes,
+    streamLimits: { relayMaxTier: streamLimits.relayMaxTier ?? '1080p60', relayMaxKbps: streamLimits.relayMaxKbps ?? 12_000 },
     fileSpoolDir: resolvedSpoolDir,
     now,
     adminHash: Buffer.from(hash(adminKey), 'hex'),

@@ -270,8 +270,84 @@ public struct DeskLease: Decodable, Sendable {
     public let displayIndex: Int?
     public let displays: [DeskDisplayInfo]?
     public let capabilities: DeskSessionCapabilities?
+    /// Server-negotiated stream profiles (absent on older servers).
+    public let stream: DeskStreamNegotiation?
 
     public var isPending: Bool { state == "pending" }
+}
+
+/// One rung of the stream quality ladder negotiated by the server.
+public struct DeskStreamProfile: Codable, Equatable, Sendable {
+    public let tier: String
+    public let width: Int
+    public let height: Int
+    public let fps: Int
+    public let codec: String
+    public let bitrateKbps: Int
+
+    public init(tier: String, width: Int, height: Int, fps: Int, codec: String, bitrateKbps: Int) {
+        self.tier = tier
+        self.width = width
+        self.height = height
+        self.fps = fps
+        self.codec = codec
+        self.bitrateKbps = bitrateKbps
+    }
+}
+
+/// Profiles for a direct (peer-to-peer) path and for a relayed (DERP) path.
+public struct DeskStreamNegotiation: Codable, Equatable, Sendable {
+    public let quality: String
+    public let codec: String
+    public let direct: DeskStreamProfile
+    public let relay: DeskStreamProfile
+
+    public init(quality: String, codec: String, direct: DeskStreamProfile, relay: DeskStreamProfile) {
+        self.quality = quality
+        self.codec = codec
+        self.direct = direct
+        self.relay = relay
+    }
+}
+
+/// Result of `tailscale ping`: whether traffic flows peer-to-peer, the DERP region when relayed, and latency.
+public struct DeskNetworkPath: Equatable, Sendable {
+    public let direct: Bool
+    public let relay: String?
+    public let latencyMs: Int?
+
+    public init(direct: Bool, relay: String?, latencyMs: Int?) {
+        self.direct = direct
+        self.relay = relay
+        self.latencyMs = latencyMs
+    }
+
+    /// Parses lines such as `pong from host (100.64.0.5) via DERP(sha) in 48ms` or
+    /// `pong from host (100.64.0.5) via 203.0.113.9:41641 in 7ms`; the last pong wins.
+    public static func parse(_ output: String) -> DeskNetworkPath {
+        var result = DeskNetworkPath(direct: false, relay: nil, latencyMs: nil)
+        for line in output.split(whereSeparator: \.isNewline) where line.hasPrefix("pong from ") {
+            guard let viaRange = line.range(of: " via ") else { continue }
+            let tail = line[viaRange.upperBound...]
+            let via = tail.split(separator: " ", maxSplits: 1).first.map(String.init) ?? ""
+            var latency: Int?
+            if let inRange = tail.range(of: " in "), tail.hasSuffix("ms") {
+                let number = tail[inRange.upperBound..<tail.index(tail.endIndex, offsetBy: -2)]
+                latency = Double(number).map { Int($0.rounded()) }
+            }
+            if via.hasPrefix("DERP(") {
+                result = DeskNetworkPath(direct: false, relay: String(via.dropFirst(5).dropLast()), latencyMs: latency)
+            } else {
+                result = DeskNetworkPath(direct: true, relay: nil, latencyMs: latency)
+            }
+        }
+        return result
+    }
+
+    public var summary: String {
+        let route = direct ? "直连" : relay.map { "中继 \($0)" } ?? "中继"
+        return latencyMs.map { "\(route) \($0) ms" } ?? route
+    }
 }
 
 public struct DeskDeployResult: Decodable, Sendable {
@@ -664,7 +740,8 @@ public struct DeskAPI: Sendable {
         address: String?,
         issue: DeskHostIssue? = nil,
         unattended: Bool? = nil,
-        displays: [DeskDisplayInfo]? = nil
+        displays: [DeskDisplayInfo]? = nil,
+        encoders: [String]? = nil
     ) async throws {
         let value: any Sendable = address.map { $0 as any Sendable } ?? NSNull()
         var body: [String: any Sendable] = [
@@ -687,12 +764,17 @@ public struct DeskAPI: Sendable {
                 return entry
             }
         }
+        if let encoders, !encoders.isEmpty {
+            // Hardware encoders Sunshine found; the server negotiates codec and bitrate from them.
+            body["media"] = ["encoders": encoders, "maxFps": 60] as [String: any Sendable]
+        }
         let _: OK = try await request("v1/heartbeat", method: "POST", body: body)
     }
 
-    public func acquire(deviceID: String, displayIndex: Int = 0) async throws -> DeskLease {
+    public func acquire(deviceID: String, displayIndex: Int = 0, quality: StreamQuality = .auto) async throws -> DeskLease {
         guard let uuid = UUID(uuidString: deviceID) else { throw DeskError.response("设备标识无效。") }
-        return try await request("v1/devices/\(uuid.uuidString.lowercased())/session", method: "POST", body: ["displayIndex": displayIndex])
+        return try await request("v1/devices/\(uuid.uuidString.lowercased())/session", method: "POST",
+                                 body: ["displayIndex": displayIndex, "quality": quality.tier])
     }
 
     public func switchDisplay(lease: String, displayIndex: Int) async throws {
@@ -805,8 +887,9 @@ public struct DeskAPI: Sendable {
         try await request("v1/assistance-password", method: "POST")
     }
 
-    public func acquire(code: String, password: String) async throws -> DeskLease {
-        try await request("v1/direct-session", method: "POST", body: ["code": code, "password": password])
+    public func acquire(code: String, password: String, quality: StreamQuality = .auto) async throws -> DeskLease {
+        try await request("v1/direct-session", method: "POST",
+                          body: ["code": code, "password": password, "quality": quality.tier])
     }
 
     public func renew(_ lease: String) async throws {
@@ -966,22 +1049,50 @@ public func isTailnetIPv4(_ address: String) -> Bool {
 }
 
 public enum StreamQuality: String, CaseIterable, Identifiable, Sendable {
+    case auto = "自动（最高 4K 60）"
     case ultra = "4K 60 FPS"
     case high = "1440p 60 FPS"
     case standard = "1080p 60 FPS"
 
     public var id: Self { self }
 
-    public func arguments(address: String) throws -> [String] {
-        guard isPrivateIPv4(address) else { throw DeskError.invalidAddress }
-        let resolution: String
-        let bitrate: String
+    /// Tier identifier understood by the server's stream negotiation.
+    public var tier: String {
         switch self {
-        case .ultra: (resolution, bitrate) = ("3840x2160", "40000")
-        case .high: (resolution, bitrate) = ("2560x1440", "25000")
-        case .standard: (resolution, bitrate) = ("1920x1080", "15000")
+        case .auto: "auto"
+        case .ultra: "2160p60"
+        case .high: "1440p60"
+        case .standard: "1080p60"
         }
-        return ["stream", address, "Desktop", "--resolution", resolution, "--fps", "60",
-                "--bitrate", bitrate, "--display-mode", "windowed", "--absolute-mouse", "--no-game-optimization"]
+    }
+
+    /// Picks the server-negotiated profile for the measured path, or a local profile when the server predates
+    /// negotiation (4K on direct paths, 1080p with a capped bitrate when relayed).
+    public func profile(negotiated: DeskStreamNegotiation?, direct: Bool) -> DeskStreamProfile {
+        if let negotiated { return direct ? negotiated.direct : negotiated.relay }
+        let base: DeskStreamProfile = switch self {
+        case .auto: direct
+            ? DeskStreamProfile(tier: "2160p60", width: 3840, height: 2160, fps: 60, codec: "h264", bitrateKbps: 80_000)
+            : DeskStreamProfile(tier: "1080p60", width: 1920, height: 1080, fps: 60, codec: "h264", bitrateKbps: 20_000)
+        case .ultra: DeskStreamProfile(tier: "2160p60", width: 3840, height: 2160, fps: 60, codec: "h264", bitrateKbps: 80_000)
+        case .high: DeskStreamProfile(tier: "1440p60", width: 2560, height: 1440, fps: 60, codec: "h264", bitrateKbps: 40_000)
+        case .standard: DeskStreamProfile(tier: "1080p60", width: 1920, height: 1080, fps: 60, codec: "h264", bitrateKbps: 20_000)
+        }
+        guard !direct else { return base }
+        return DeskStreamProfile(tier: base.tier, width: base.width, height: base.height, fps: base.fps,
+                                 codec: base.codec, bitrateKbps: min(base.bitrateKbps, 12_000))
+    }
+
+    /// Moonlight arguments for `profile`. The codec is left to Moonlight ("auto") so it uses the best codec both
+    /// ends decode in hardware; the bitrate was sized for the best codec the host can encode.
+    public static func arguments(address: String, profile: DeskStreamProfile) throws -> [String] {
+        guard isPrivateIPv4(address) else { throw DeskError.invalidAddress }
+        return ["stream", address, "Desktop", "--resolution", "\(profile.width)x\(profile.height)",
+                "--fps", String(profile.fps), "--bitrate", String(profile.bitrateKbps), "--video-codec", "auto",
+                "--display-mode", "windowed", "--absolute-mouse", "--no-game-optimization"]
+    }
+
+    public func arguments(address: String) throws -> [String] {
+        try Self.arguments(address: address, profile: profile(negotiated: nil, direct: true))
     }
 }

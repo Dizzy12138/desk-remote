@@ -16,7 +16,8 @@ import Testing
 @Test func generatesExplicitStreamProfiles() throws {
     #expect(try StreamQuality.ultra.arguments(address: "100.64.0.20") == [
         "stream", "100.64.0.20", "Desktop", "--resolution", "3840x2160", "--fps", "60",
-        "--bitrate", "40000", "--display-mode", "windowed", "--absolute-mouse", "--no-game-optimization",
+        "--bitrate", "80000", "--video-codec", "auto", "--display-mode", "windowed", "--absolute-mouse",
+        "--no-game-optimization",
     ])
     #expect(try StreamQuality.high.arguments(address: "100.64.0.20").contains("2560x1440"))
     #expect(try StreamQuality.standard.arguments(address: "100.64.0.20").contains("1920x1080"))
@@ -126,4 +127,28 @@ import Testing
     try manager.createSymbolicLink(at: link, withDestinationURL: file)
     #expect(!LocalSecretStorage.restrictPermissions(atPath: link.path, mode: 0o644))
     #expect(!LocalSecretStorage.restrictPermissions(atPath: directory.appending(path: "missing").path, mode: 0o600))
+}
+
+@Test func parsesDirectAndRelayedMeshPaths() {
+    let relayed = DeskNetworkPath.parse("pong from studio (100.64.0.5) via DERP(sha) in 48ms\n")
+    #expect(relayed == DeskNetworkPath(direct: false, relay: "sha", latencyMs: 48))
+    let upgraded = DeskNetworkPath.parse("""
+    pong from studio (100.64.0.5) via DERP(sha) in 48ms
+    pong from studio (100.64.0.5) via 203.0.113.9:41641 in 7ms
+    """)
+    #expect(upgraded == DeskNetworkPath(direct: true, relay: nil, latencyMs: 7))
+    #expect(DeskNetworkPath.parse("timeout").direct == false)
+}
+
+@Test func choosesNegotiatedProfileByPath() throws {
+    let negotiated = DeskStreamNegotiation(
+        quality: "auto", codec: "hevc",
+        direct: DeskStreamProfile(tier: "2160p60", width: 3840, height: 2160, fps: 60, codec: "hevc", bitrateKbps: 50_000),
+        relay: DeskStreamProfile(tier: "1080p60", width: 1920, height: 1080, fps: 60, codec: "hevc", bitrateKbps: 12_000))
+    #expect(StreamQuality.auto.profile(negotiated: negotiated, direct: true).tier == "2160p60")
+    #expect(StreamQuality.auto.profile(negotiated: negotiated, direct: false).bitrateKbps == 12_000)
+    #expect(StreamQuality.auto.profile(negotiated: nil, direct: false).bitrateKbps == 12_000)
+    let arguments = try StreamQuality.arguments(address: "100.64.0.5", profile: negotiated.direct)
+    #expect(arguments.contains("3840x2160"))
+    #expect(arguments.contains("50000"))
 }

@@ -283,7 +283,7 @@ private struct ControllerView: View {
         }
     }
 
-    @AppStorage("streamQuality") private var quality = StreamQuality.ultra
+    @AppStorage("streamQuality") private var quality = StreamQuality.auto
 
     private static let accent = Color(red: 35 / 255, green: 87 / 255, blue: 222 / 255)
 
@@ -567,6 +567,12 @@ private struct ControllerView: View {
                         Task { await model.switchRemoteDisplay(chosen) }
                     }
                 }
+            }
+            if let profile = model.activeProfile, let path = model.activePath {
+                // Actual output and path, so people can see whether they are on a direct or relayed connection.
+                Text("\(profile.height)p\(profile.fps) · \(profile.codec.uppercased()) · \(path.summary)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Spacer()
             if model.activeCapabilities?.clipboard != false {

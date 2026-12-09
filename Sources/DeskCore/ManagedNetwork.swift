@@ -88,6 +88,16 @@ public enum ManagedNetwork {
         throw DeskError.response("组网尚未完成，请检查协调服务是否可达、试点证书是否受信任。")
     }
 
+    /// Measures the path to `address`: `tailscale ping` keeps trying until NAT traversal yields a direct path (or
+    /// gives up), so the last pong says whether the stream will flow peer-to-peer or through a DERP relay.
+    public static func probePath(to address: String) async -> DeskNetworkPath {
+        guard isTailnetIPv4(address), FileManager.default.isExecutableFile(atPath: executable.path),
+              let (_, data) = try? await cli(executable, ["ping", "--c", "8", "--timeout", "2s", address], timeout: 20) else {
+            return DeskNetworkPath(direct: false, relay: nil, latencyMs: nil)
+        }
+        return DeskNetworkPath.parse(String(decoding: data, as: UTF8.self))
+    }
+
     private static func cli(_ executable: URL, _ args: [String], timeout: Int = 6) async throws -> (Int32, Data) {
         let result = try await MacTools.run(executable, [socketArgument] + args, timeout: timeout)
         return (result.status, result.data)
