@@ -56,18 +56,21 @@ trap 'rm -f "$temp_plist"' EXIT
 /usr/bin/plutil -insert ProgramArguments.0 -string "$destination" "$temp_plist"
 /usr/bin/plutil -insert ProgramArguments.1 -string run "$temp_plist"
 /usr/bin/plutil -insert RunAtLoad -bool YES "$temp_plist"
-/usr/bin/plutil -insert KeepAlive -dictionary "$temp_plist"
-/usr/bin/plutil -insert KeepAlive.SuccessfulExit -bool NO "$temp_plist"
-/usr/bin/plutil -insert ThrottleInterval -integer 30 "$temp_plist"
+/usr/bin/plutil -insert KeepAlive -bool YES "$temp_plist"
+/usr/bin/plutil -insert ThrottleInterval -integer 10 "$temp_plist"
 /usr/bin/plutil -insert StandardErrorPath -string "$support_dir/agent.log" "$temp_plist"
 /usr/bin/plutil -lint -s "$temp_plist"
+/bin/launchctl enable "$service" >/dev/null 2>&1 || true
 if /bin/launchctl print "$service" >/dev/null 2>&1; then
     if [[ "$binary_changed" == 0 ]] && cmp -s "$temp_plist" "$plist"; then
-        printf '%s\n' '设备心跳已设为随用户登录启动。'
+        /bin/launchctl kickstart -k "$service" >/dev/null 2>&1 || true
+        printf '%s\n' '设备心跳已就绪。'
         exit 0
     fi
-    /bin/launchctl bootout "$service"
+    /bin/launchctl bootout "$service" >/dev/null 2>&1 || true
 fi
 mv -f "$temp_plist" "$plist"
-/bin/launchctl bootstrap "gui/$(id -u)" "$plist"
+if /bin/launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1; then
+    /bin/launchctl kickstart -k "$service" >/dev/null 2>&1 || true
+fi
 printf '%s\n' '设备心跳已设为随用户登录启动。'

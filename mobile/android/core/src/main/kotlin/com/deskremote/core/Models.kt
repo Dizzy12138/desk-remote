@@ -184,7 +184,8 @@ data class StartSessionRequest(val displayIndex: Int? = null, val quality: Strin
 @Serializable
 data class DirectSessionRequest(
     val code: String,
-    val password: String,
+    /** SHA-256 hex of the trimmed connection password: the plain password never leaves the device. */
+    val passwordHash: String,
     val displayIndex: Int? = null,
     val quality: String? = null,
 )

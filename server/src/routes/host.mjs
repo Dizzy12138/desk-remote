@@ -128,12 +128,26 @@ export default async function hostRoutes(app) {
       return { code: device.code, password, expires };
     });
 
-  app.post('/v1/connection-password', { schema: { tags: ['host'], summary: 'Rotate the long-term connection password' } },
-    async request => {
-      const host = await hostContext(app, request);
-      return rotateConnectionPassword(app, request, host.id, host.orgId,
-        { actorType: 'device', actorId: host.id, orgId: host.orgId });
-    });
+  app.post('/v1/connection-password', {
+    config: { invalidMessage: '请提供本机客户端本地计算的连接密码哈希' },
+    schema: {
+      tags: ['host'],
+      summary: 'Save a client-computed SHA-256 connection password hash (plaintext never leaves the host)',
+      body: {
+        type: 'object',
+        required: ['passwordHash'],
+        additionalProperties: false,
+        properties: {
+          passwordHash: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },
+        },
+      },
+    },
+  }, async request => {
+    const host = await hostContext(app, request);
+    return saveClientConnectionPassword(app, request, host.id, host.orgId,
+      request.body.passwordHash.toLowerCase(),
+      { actorType: 'device', actorId: host.id, orgId: host.orgId });
+  });
 
   app.get('/v1/pairing', { schema: { tags: ['host'], summary: 'Pending pairing job for this device' } }, async request => {
     const { id } = await hostContext(app, request);
@@ -258,18 +272,18 @@ export async function loadLocalDeviceSnapshot(app, host) {
   };
 }
 
-/** Replaces a device's long-term connection password and revokes temporary sessions that used the old one. */
-export async function rotateConnectionPassword(app, request, deviceID, orgId, actor) {
+/** Saves a device's client-side connection password verifier (double SHA-256) and revokes temporary sessions using the old one. */
+export async function saveClientConnectionPassword(app, request, deviceID, orgId, clientPasswordHash, actor) {
   const { db, now, bus } = app.desk;
-  const password = generatedPassword();
+  const storedVerifier = hash(clientPasswordHash);
   const { removedIds, shard } = await transaction(db, async client => {
     const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [orgId]);
     const changed = await client.query('UPDATE devices SET connection_password = $1 WHERE id = $2 AND org_id = $3',
-      [hash(password), deviceID, orgId]);
+      [storedVerifier, deviceID, orgId]);
     if (!changed.rowCount) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
     const removed = (await client.query('DELETE FROM leases WHERE device_id = $1 AND temporary RETURNING id', [deviceID])).rows;
     await endSessions(client, now(), 'password-rotated');
-    await audit(client, now(), { ...actor, ip: request.ip, action: 'device.connection-password.rotate',
+    await audit(client, now(), { ...actor, ip: request.ip, action: 'device.connection-password.set',
       targetType: 'device', targetId: deviceID, detail: { revokedSessions: removed.length } });
     return { removedIds: removed.map(row => row.id), shard: org?.network_shard ?? 'default' };
   });
@@ -278,5 +292,5 @@ export async function rotateConnectionPassword(app, request, deviceID, orgId, ac
     await bus?.emit(`host:${deviceID}`, { type: 'session-revoked' });
     for (const id of removedIds) await bus?.emit(`lease:${id}`, { type: 'revoked' });
   }
-  return { password };
+  return { ok: true };
 }

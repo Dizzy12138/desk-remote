@@ -96,7 +96,7 @@ class ClientTest {
             val r1 = server.takeRequest()
             assertEquals("POST /v1/direct-session", "${r1.method} ${r1.path}")
             assertEquals("Bearer $KEY", r1.getHeader("Authorization"))
-            assertEquals("""{"code":"123456789","password":"Abcdefgh_123"}""", r1.body.readUtf8())
+            assertEquals("""{"code":"123456789","passwordHash":"428f16c89e37b3d14c39c5009a31be975efe70110387f9245cdcdf83df762afd"}""", r1.body.readUtf8())
             val r2 = server.takeRequest()
             assertEquals("PUT /v1/sessions/$LEASE/controls", "${r2.method} ${r2.path}")
             assertEquals("""{"privacyScreen":true}""", r2.body.readUtf8())

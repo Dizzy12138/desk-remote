@@ -17,6 +17,7 @@ private struct StoredAgentState: Codable {
     var controllerKey: String?
     var deploymentRegistered: Bool?
     var hostOnlyDeployment: Bool?
+    var localConnectionPassword: String?
 }
 
 private struct AgentState {
@@ -30,6 +31,7 @@ private struct AgentState {
     var controllerKey: String?
     var deploymentRegistered: Bool?
     var hostOnlyDeployment: Bool?
+    var localConnectionPassword: String?
 
     var isRegistered: Bool { pendingInvitation == nil && awaitingApproval != true }
 }
@@ -115,8 +117,8 @@ enum DeskAgent {
                     }
                 }
                 FileHandle.standardOutput.write(try JSONEncoder().encode(payload))
-            case "device-code", "device-health", "connection-password", "assistance-password":
-                let state = try load()
+            case "device-code", "device-health", "get-connection-password", "connection-password", "set-connection-password", "assistance-password":
+                var state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
                 let api = try deviceAPI(state)
                 if arguments.first == "device-code" {
@@ -125,8 +127,32 @@ enum DeskAgent {
                     FileHandle.standardOutput.write(try await JSONEncoder().encode(api.localDevice()))
                 } else if arguments.first == "assistance-password" {
                     FileHandle.standardOutput.write(try await JSONEncoder().encode(api.generateAssistance()))
+                } else if arguments.first == "get-connection-password" {
+                    if let existing = state.localConnectionPassword, !existing.isEmpty {
+                        print(existing)
+                    } else {
+                        let pwd = try generateLocalPassword()
+                        try await api.setConnectionPassword(password: pwd)
+                        state.localConnectionPassword = pwd
+                        try save(state)
+                        print(pwd)
+                    }
+                } else if arguments.first == "set-connection-password" {
+                    let raw = (environment["DESK_NEW_CONNECTION_PASSWORD"] ?? (arguments.count >= 2 ? arguments[1] : ""))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard (6...64).contains(raw.count) else {
+                        throw DeskError.response("本机连接密码长度需为 6 至 64 位字符。")
+                    }
+                    try await api.setConnectionPassword(password: raw)
+                    state.localConnectionPassword = raw
+                    try save(state)
+                    print(raw)
                 } else {
-                    print(try await api.generateConnectionPassword())
+                    let pwd = try generateLocalPassword()
+                    try await api.setConnectionPassword(password: pwd)
+                    state.localConnectionPassword = pwd
+                    try save(state)
+                    print(pwd)
                 }
             case "approve-session", "reject-session", "disconnect-session":
                 guard arguments.count == 2 else { throw DeskError.response("缺少会话标识。") }
@@ -162,7 +188,7 @@ enum DeskAgent {
             case "finish-registration":
                 var state = try load()
                 let progress = try await registrationStatus(state)
-                guard progress.state == .approved else { throw DeskError.response("请先在网页后台批准此 Mac。") }
+                guard progress.state == .approved else { throw DeskError.response("请先完成本机登记审批。") }
                 state.id = progress.id ?? state.id
                 state.awaitingApproval = nil
                 state.pendingInvitation = nil
@@ -206,12 +232,25 @@ enum DeskAgent {
                 let blockInput = arguments.contains("--block-input")
                 await MainActor.run { () -> Void in SessionGuardHelper.run(privacy: privacy, blockInput: blockInput) }
             case "run", "once":
-                let state = try load()
+                var state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先完成设备注册。") }
                 let api = try deviceAPI(state)
                 if arguments.first == "once" {
                     try await heartbeat(state: state, api: api)
                 } else {
+                    let directory = stateFile.deletingLastPathComponent()
+                    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+                    let runLock = open(directory.appending(path: "agent-run.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW, 0o600)
+                    if runLock >= 0, flock(runLock, LOCK_EX | LOCK_NB) != 0 {
+                        close(runLock)
+                        return
+                    }
+                    if state.localConnectionPassword == nil || state.localConnectionPassword?.isEmpty == true,
+                       let pwd = try? generateLocalPassword(),
+                       (try? await api.setConnectionPassword(password: pwd)) != nil {
+                        state.localConnectionPassword = pwd
+                        try? save(state)
+                    }
                     try await monitor(state: state, api: api)
                 }
             default:
@@ -746,7 +785,8 @@ enum DeskAgent {
             server: raw.server, credential: credential, name: raw.name, address: raw.address,
             pendingInvitation: raw.pendingInvitation, id: raw.id, awaitingApproval: raw.awaitingApproval,
             controllerKey: controllerKey, deploymentRegistered: raw.deploymentRegistered,
-            hostOnlyDeployment: raw.hostOnlyDeployment
+            hostOnlyDeployment: raw.hostOnlyDeployment,
+            localConnectionPassword: raw.localConnectionPassword
         )
         if shouldRewrite { try? save(state) }
         return state
@@ -772,7 +812,8 @@ enum DeskAgent {
             awaitingApproval: state.awaitingApproval,
             controllerKey: controllerInKeychain ? nil : state.controllerKey,
             deploymentRegistered: state.deploymentRegistered,
-            hostOnlyDeployment: state.hostOnlyDeployment
+            hostOnlyDeployment: state.hostOnlyDeployment,
+            localConnectionPassword: state.localConnectionPassword
         )
         try JSONEncoder().encode(disk).write(to: stateFile, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateFile.path)
@@ -813,5 +854,14 @@ enum DeskAgent {
             throw DeskError.response("无法生成设备密钥。")
         }
         return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func generateLocalPassword(length: Int = 8) throws -> String {
+        let alphabet = Array("ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789")
+        var bytes = [UInt8](repeating: 0, count: length)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw DeskError.response("无法在本机生成随机连接密码。")
+        }
+        return String(bytes.map { alphabet[Int($0) % alphabet.count] })
     }
 }

@@ -103,12 +103,13 @@ export default async function controllerRoutes(app) {
   app.post('/v1/direct-session', {
     config: { rateLimit: { max: 30, timeWindow: '1 minute' }, invalidMessage: '请输入 9 位设备码和有效的连接密码' },
     schema: {
-      tags: ['controller'], summary: 'Start a session with a device code and password',
+      tags: ['controller'], summary: 'Start a session with a device code and password (or client SHA-256 passwordHash)',
       body: {
-        type: 'object', required: ['code', 'password'],
+        type: 'object', required: ['code'],
         properties: {
           code: { type: 'string', pattern: '^[1-9]\\d{8}$' },
-          password: { type: 'string', pattern: '^[A-Za-z0-9_-]{12}$' },
+          password: { type: 'string', minLength: 6, maxLength: 64 },
+          passwordHash: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },
           displayIndex: { type: 'integer', minimum: 0, maximum: 15 },
           quality: { type: 'string', enum: qualityTiers },
         },
@@ -118,7 +119,10 @@ export default async function controllerRoutes(app) {
     enforceMinClientVersion(app, request);
     const controller = await controllerContext(app, request);
     if (!app.desk.network) throw issue(409, 'NETWORK_NOT_CONFIGURED', '设备码连接需要管理服务启用自动组网');
-    const { code, password, displayIndex = 0, quality = 'auto' } = request.body;
+    const { code, password, passwordHash, displayIndex = 0, quality = 'auto' } = request.body;
+    if (!passwordHash && !password) {
+      throw issue(400, 'INVALID_REQUEST', '请输入 9 位设备码和有效的连接密码');
+    }
     const timestamp = now();
     if (await blocked(db, timestamp, controller.id, code)) throw issue(429, 'RATE_LIMITED', '连接尝试过多，请稍后重试');
     const device = await one(db, `
@@ -130,13 +134,15 @@ export default async function controllerRoutes(app) {
       FROM devices d JOIN organizations o ON o.id = d.org_id
       WHERE d.access_code = $1 AND NOT d.disabled AND NOT o.disabled AND d.id <> $2
     `, [code, controller.id]);
-    const digest = Buffer.from(hash(password), 'hex');
-    const matches = saved => Boolean(saved) && timingSafeEqual(Buffer.from(saved, 'hex'), digest);
+    const clientHashHex = passwordHash ? passwordHash.toLowerCase() : hash(password);
+    const assistanceDigest = Buffer.from(clientHashHex, 'hex');
+    const longTermDigest = Buffer.from(hash(clientHashHex), 'hex');
+    const matches = (saved, expected) => Boolean(saved) && timingSafeEqual(Buffer.from(saved, 'hex'), expected);
     const external = device && device.org_id !== controller.orgId;
-    const assistance = device?.assistanceExpires > timestamp && matches(device.assistancePassword) &&
+    const assistance = device?.assistanceExpires > timestamp && matches(device.assistancePassword, assistanceDigest) &&
       (!external || device.allowExternal);
     // Long-term connection passwords only work inside the device's own organization.
-    const longTerm = !external && matches(device?.password);
+    const longTerm = !external && matches(device?.password, longTermDigest);
     if (!assistance && !longTerm) {
       await countFailure(db, timestamp, [`controller:${controller.id}`, `code:${code}`]);
       await audit(db, timestamp, {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { hash } from '../src/util.mjs';
 import { admin, startServer } from './helpers.mjs';
 
 function fakeNetwork() {
@@ -71,18 +72,21 @@ test('organizations are isolated from each other', async context => {
   assert.equal((await request('DELETE', `/v1/admin/devices/${device.id}`, globex.token)).status, 404);
   assert.equal((await request('PATCH', `/v1/admin/controllers/${controller.id}`, globex.token, { disabled: true })).status, 404);
   assert.equal((await request('DELETE', `/v1/admin/controllers/${controller.id}`, globex.token)).status, 404);
-  assert.equal((await request('POST', `/v1/admin/devices/${device.id}/connection-password`, globex.token)).status, 404);
+  assert.equal((await request('POST', `/v1/admin/devices/${device.id}/connection-password`, globex.token)).status, 403);
+  assert.equal((await request('POST', `/v1/admin/devices/${device.id}/connection-password`, acme.token)).status, 403);
   const assign = await request('PATCH', `/v1/admin/controllers/${foreign.id}`, globex.token, { deviceIDs: [device.id] });
   assert.equal(assign.status, 400);
   assert.equal(assign.data.code, 'INVALID_REQUEST');
   assert.equal((await request('POST', `/v1/devices/${device.id}/session`, foreign.key)).status, 404);
 
-  // Long-term passwords never cross organizations.
-  const { data: { password } } = await request('POST', `/v1/admin/devices/${device.id}/connection-password`, acme.token);
-  const denied = await request('POST', '/v1/direct-session', foreign.key, { code: device.code, password });
+  // Host sets its own local connection password (only SHA-256 hash is sent); long-term passwords never cross organizations.
+  const password = 'MyCustomPassword88';
+  const savedPwd = await request('POST', '/v1/connection-password', 'c'.repeat(32), { passwordHash: hash(password) });
+  assert.equal(savedPwd.status, 200);
+  const denied = await request('POST', '/v1/direct-session', foreign.key, { code: device.code, passwordHash: hash(password) });
   assert.equal(denied.status, 403);
   assert.equal(denied.data.code, 'BAD_CREDENTIALS');
-  const same = await request('POST', '/v1/direct-session', controller.key, { code: device.code, password });
+  const same = await request('POST', '/v1/direct-session', controller.key, { code: device.code, passwordHash: hash(password) });
   assert.equal(same.status, 200);
   await request('DELETE', `/v1/sessions/${same.data.lease}`, controller.key);
 

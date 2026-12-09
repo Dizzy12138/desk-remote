@@ -80,8 +80,8 @@ struct HostSetupView: View {
                 }
                 Divider()
                 if let pending {
-                    Text("等待网页后台批准").font(.headline)
-                    Text("核对这台 Mac 的名称和设备 ID 后批准，客户端会自动完成登记。")
+                    Text("等待设备登记审批").font(.headline)
+                    Text("核对这台 Mac 的名称和设备 ID 后完成审批，客户端会自动激活登记。")
                         .foregroundStyle(.secondary)
                     LabeledContent("审批码") {
                         Text(pending.id).monospaced().textSelection(.enabled)
@@ -92,10 +92,10 @@ struct HostSetupView: View {
                         }
                     }
                 } else {
-                    DisclosureGroup("方式二：输入管理地址申请审批或导入配置文件", isExpanded: $showAdvanced) {
+                    DisclosureGroup("高级：企业私有化部署申请或导入配置文件", isExpanded: $showAdvanced) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                TextField("管理地址", text: $server, prompt: Text(DeskAPI.defaultServer))
+                                TextField("服务地址", text: $server, prompt: Text(DeskAPI.defaultServer))
                                     .textFieldStyle(.roundedBorder)
                                 Button("提交申请") { Task { await submit() } }
                                     .disabled(running || server.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -117,10 +117,6 @@ struct HostSetupView: View {
             HStack {
                 Button(result == nil ? "关闭" : "完成") { dismiss() }.disabled(running)
                 Spacer()
-                if let pending {
-                    Button("打开网页后台") { openURL(pending.approvalURL) }
-                        .buttonStyle(.borderedProminent)
-                }
             }
         }
         .padding(24)
@@ -182,7 +178,6 @@ struct HostSetupView: View {
             } else if let code = progress.code {
                 let url = api.deviceApprovalURL(code: code)
                 pending = Pending(id: code, approvalURL: url, deviceID: progress.id)
-                openURL(url)
             } else {
                 throw DeskError.response("未收到审批码，请重新提交。")
             }
@@ -261,6 +256,31 @@ struct HostSetupView: View {
     static func localValue(_ command: String) async throws -> String {
         let data = try await run(executable: bundledAgent(), arguments: [command])
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func setLocalConnectionPassword(_ password: String) async throws -> String {
+        let data = try await run(
+            executable: try bundledAgent(),
+            arguments: ["set-connection-password"],
+            environment: ["DESK_NEW_CONNECTION_PASSWORD": password]
+        )
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func spawnBackgroundAgent() -> Process? {
+        guard let agent = try? bundledAgent() else { return nil }
+        let process = Process()
+        process.executableURL = agent
+        process.arguments = ["run"]
+        process.environment = ProcessInfo.processInfo.environment.filter { !$0.key.hasPrefix("DESK_") }
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            return process
+        } catch {
+            return nil
+        }
     }
 
     /// `input` is fed to the agent's stdin (used for secrets such as the controller key, which must not appear in argv).

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { hash } from '../src/util.mjs';
 import { admin, startServer } from './helpers.mjs';
 
 const credential = 'c'.repeat(32);
@@ -237,29 +238,31 @@ test('one deployment registers two bidirectional Macs with one network identity 
   assert.equal((await request('GET', '/v1/local-device', second.controllerKey)).status, 401);
   const passwordRoute = `/v1/admin/devices/${second.id}/connection-password`;
   assert.equal((await request('POST', passwordRoute, first.controllerKey)).status, 401);
-  const { data: { password } } = await request('POST', passwordRoute, admin);
-  assert.match(password, /^[A-Za-z0-9_-]{12}$/);
+  assert.equal((await request('POST', passwordRoute, admin)).status, 403);
+  const password = 'UserLocalPass1';
+  const setInitial = await request('POST', '/v1/connection-password', second.credential, { passwordHash: hash(password) });
+  assert.equal(setInitial.status, 200);
   await request('DELETE', `/v1/sessions/${firstSession.data.lease}`, first.controllerKey);
   await request('PATCH', `/v1/admin/controllers/${first.id}`, admin, { deviceIDs: [] });
   const direct = '/v1/direct-session';
   const invalid = await request('POST', direct, first.controllerKey, { code, password: 'invalidxxxxx' });
   assert.equal(invalid.status, 403);
-  const next = await request('POST', direct, first.controllerKey, { code, password });
+  const next = await request('POST', direct, first.controllerKey, { code, passwordHash: hash(password) });
   assert.equal(next.status, 200);
   assert.equal(next.data.deviceID, second.id);
   assert.ok(sources.includes(nodes[0].tags[0]));
   assert.deepEqual((await request('GET', '/v1/devices', first.controllerKey)).data, []);
-  const rotation = await request('POST', '/v1/connection-password', second.credential);
+  const nextPassword = 'UserLocalPass2';
+  const rotation = await request('POST', '/v1/connection-password', second.credential, { passwordHash: hash(nextPassword) });
   assert.equal(rotation.status, 200);
-  assert.notEqual(rotation.data.password, password);
   assert.ok(!sources.includes(nodes[0].tags[0]));
   assert.equal((await request('PATCH', `/v1/sessions/${next.data.lease}`, first.controllerKey)).status, 409);
   for (let i = 0; i < 4; i++) {
-    assert.equal((await request('POST', direct, first.controllerKey, { code, password })).status, 403);
+    assert.equal((await request('POST', direct, first.controllerKey, { code, passwordHash: hash(password) })).status, 403);
   }
-  assert.equal((await request('POST', direct, first.controllerKey, { code, password })).status, 429);
+  assert.equal((await request('POST', direct, first.controllerKey, { code, passwordHash: hash(password) })).status, 429);
   time += 61_000;
-  const reconnected = await request('POST', direct, first.controllerKey, { code, password: rotation.data.password });
+  const reconnected = await request('POST', direct, first.controllerKey, { code, password: nextPassword });
   assert.equal(reconnected.status, 200);
   await request('DELETE', `/v1/sessions/${reconnected.data.lease}`, first.controllerKey);
   assert.ok(!sources.includes(nodes[0].tags[0]));
@@ -279,6 +282,6 @@ test('one deployment registers two bidirectional Macs with one network identity 
   assert.equal(winners.length, 1);
   await request('DELETE', `/v1/sessions/${winners[0].data.lease}`, first.controllerKey);
   assert.equal((await request('POST', direct, first.controllerKey, offer)).status, 403);
-  const usual = await request('POST', direct, first.controllerKey, { code, password: rotation.data.password });
+  const usual = await request('POST', direct, first.controllerKey, { code, passwordHash: hash(nextPassword) });
   assert.equal(usual.status, 200);
 });

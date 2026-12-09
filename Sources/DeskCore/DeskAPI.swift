@@ -922,10 +922,18 @@ public struct DeskAPI: Sendable {
         try await request("v1/local-device")
     }
 
-    public func generateConnectionPassword() async throws -> String {
-        struct Result: Decodable { let password: String }
-        let result: Result = try await request("v1/connection-password", method: "POST")
-        return result.password
+    public static func sha256Hex(_ text: String) -> String {
+        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func setConnectionPassword(password: String) async throws {
+        let trimmed = password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard (6...64).contains(trimmed.count) else {
+            throw DeskError.response("本机连接密码长度需为 6 至 64 位字符。")
+        }
+        let _: OK = try await request("v1/connection-password", method: "POST", body: [
+            "passwordHash": Self.sha256Hex(trimmed),
+        ])
     }
 
     public func generateAssistance() async throws -> DeskAssistance {
@@ -933,8 +941,11 @@ public struct DeskAPI: Sendable {
     }
 
     public func acquire(code: String, password: String, quality: StreamQuality = .auto) async throws -> DeskLease {
-        try await request("v1/direct-session", method: "POST",
-                          body: ["code": code, "password": password, "quality": quality.tier])
+        try await request("v1/direct-session", method: "POST", body: [
+            "code": code,
+            "passwordHash": Self.sha256Hex(password),
+            "quality": quality.tier,
+        ])
     }
 
     /// Renews the lease. `holdSeconds` (45–600) keeps it alive while a mobile controller is suspended

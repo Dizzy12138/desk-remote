@@ -53,7 +53,7 @@ class ControllerApi(
     fun directSession(code: String, password: String, displayIndex: Int? = null, quality: String? = null): SessionState =
         http.execute(
             http.request("POST", "v1/direct-session",
-                http.jsonBody(DirectSessionRequest.serializer(), DirectSessionRequest(code, password, displayIndex, quality))),
+                http.jsonBody(DirectSessionRequest.serializer(), DirectSessionRequest(code, sha256Hex(password.trim()), displayIndex, quality))),
             SessionState.serializer(),
         )
 
@@ -163,3 +163,7 @@ class ControllerApi(
         val CONNECTION_PASSWORD = Regex("^[A-Za-z0-9_-]{12}$")
     }
 }
+
+internal fun sha256Hex(value: String): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }

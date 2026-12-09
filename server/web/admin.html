@@ -465,17 +465,8 @@
     <dialog id="device-details">
       <h2 id="detail-title"></h2>
       <dl id="detail-fields"></dl>
-      <p id="password-hint">生成新密码会替换旧密码，并结束由旧密码开启的连接。</p>
-      <div id="connection-password-result" class="credential" hidden>
-        <label for="connection-password">连接密码 · 只显示这一次</label>
-        <div class="actions">
-          <input id="connection-password" type="text" readonly>
-          <button id="copy-connection-password" class="secondary" type="button">复制密码</button>
-        </div>
-      </div>
-      <p id="password-message" aria-live="polite" hidden></p>
+      <p id="password-hint" class="hint">连接密码由被控设备在本机客户端本地加密设置，后台不保存明文且无法查看或生成。</p>
       <div class="actions">
-        <button id="generate-connection-password" class="secondary" type="button">生成连接密码</button>
         <form method="dialog"><button class="primary">关闭</button></form>
       </div>
     </dialog>

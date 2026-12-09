@@ -6,6 +6,7 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.Json;
 
 namespace DeskWindows;
@@ -19,7 +20,8 @@ internal record Identity(
     string? ControllerKey,
     bool Registered,
     string? ControllerServer = null,
-    string? AccountLabel = null
+    string? AccountLabel = null,
+    string? LocalConnectionPassword = null
 );
 
 internal record AuthOptionsInfo(bool AllowSelfSignup = true, bool EmailPassword = true, bool PhonePassword = true, bool SmsEnabled = false);
@@ -293,7 +295,8 @@ internal sealed class DeskClient
                 {
                     ControllerKey = userEntry.ControllerKey,
                     ControllerServer = userEntry.ControllerServer,
-                    AccountLabel = userEntry.AccountLabel
+                    AccountLabel = userEntry.AccountLabel,
+                    LocalConnectionPassword = userEntry.LocalConnectionPassword ?? machineHost.LocalConnectionPassword
                 }
                 : userEntry;
         }
@@ -310,7 +313,7 @@ internal sealed class DeskClient
     internal bool PromoteHostIdentityToMachineScope()
     {
         if (Local is not { Registered: true } current || !MachineSecurity.IsPrivileged) return false;
-        WriteMachineIdentity(new Identity(current.Server, current.Id, current.DeviceKey, null, true, null));
+        WriteMachineIdentity(new Identity(current.Server, current.Id, current.DeviceKey, null, true, null, null, current.LocalConnectionPassword));
         return true;
     }
 
@@ -321,7 +324,7 @@ internal sealed class DeskClient
     internal string ExportHostIdentityForElevation()
     {
         if (Local is not { Registered: true } current) throw new InvalidOperationException("请先完成本机被控登记。");
-        var hostOnly = new Identity(current.Server, current.Id, current.DeviceKey, null, true, null);
+        var hostOnly = new Identity(current.Server, current.Id, current.DeviceKey, null, true, null, null, current.LocalConnectionPassword);
         string path = Path.Combine(Path.GetTempPath(), $"desk-identity-{Guid.NewGuid():N}.dpapi");
         File.WriteAllBytes(path, ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(hostOnly, Json), null,
             DataProtectionScope.LocalMachine));
@@ -488,6 +491,7 @@ internal sealed class DeskClient
         {
             await DeployWithIdentity(Guid.NewGuid().ToString(), RandomKey());
         }
+        await EnsureInitialConnectionPasswordAsync();
     }
 
     internal async Task Enroll(Enrollment profile)
@@ -513,7 +517,7 @@ internal sealed class DeskClient
         string deviceId = !string.IsNullOrEmpty(Local?.Id) ? Local.Id : Guid.NewGuid().ToString();
         string deviceKey = !string.IsNullOrEmpty(Local?.DeviceKey) ? Local.DeviceKey : RandomKey();
         string? controllerKey = bidirectional ? (Local?.ControllerKey ?? RandomKey()) : Local?.ControllerKey;
-        var identity = new Identity(origin, deviceId, deviceKey, controllerKey, false, Local?.ControllerServer, Local?.AccountLabel);
+        var identity = new Identity(origin, deviceId, deviceKey, controllerKey, false, Local?.ControllerServer, Local?.AccountLabel, Local?.LocalConnectionPassword);
         Save(identity);
 
         if (profile.Deployment)
@@ -541,6 +545,7 @@ internal sealed class DeskClient
             string enrolledId = response.GetProperty("id").GetString() ?? identity.Id;
             Save(identity with { Id = enrolledId, Registered = true });
         }
+        await EnsureInitialConnectionPasswordAsync();
     }
 
     internal async Task<ControllerApprovalDraft> BeginControllerSignIn(string serverInput)
@@ -662,8 +667,57 @@ internal sealed class DeskClient
         (await Host(HttpMethod.Get, "v1/local-device")).Deserialize<LocalDeviceInfo>(Json)
             ?? throw new InvalidDataException("无法读取本机设备状态。");
 
+    internal static string Sha256Hex(string value) =>
+        Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
+
+    internal static string GenerateLocalPassword(int length = 8)
+    {
+        const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+        var chars = new char[length];
+        for (int i = 0; i < length; i++)
+        {
+            chars[i] = alphabet[RandomNumberGenerator.GetInt32(alphabet.Length)];
+        }
+        return new string(chars);
+    }
+
     internal async Task<string> Code() => (await LocalDeviceStatus()).Code;
-    internal async Task<string> Password() => (await Host(HttpMethod.Post, "v1/connection-password")).GetProperty("password").GetString()!;
+
+    internal async Task<string> GetOrCreateConnectionPassword()
+    {
+        if (Local?.LocalConnectionPassword is { Length: >= 6 } existing)
+            return existing;
+        return await RotateLocalConnectionPassword();
+    }
+
+    internal Task<string> RotateLocalConnectionPassword() =>
+        SetConnectionPassword(GenerateLocalPassword(8));
+
+    internal async Task<string> SetConnectionPassword(string customPassword)
+    {
+        if (!Registered || Local is null)
+            throw new InvalidOperationException("请先登录并绑定本机后再设置连接密码。");
+        string trimmed = customPassword.Trim();
+        if (trimmed.Length is < 6 or > 32)
+            throw new InvalidDataException("连接密码长度需在 6～32 位之间。");
+        await Host(HttpMethod.Post, "v1/connection-password", new { passwordHash = Sha256Hex(trimmed) });
+        Save(Local with { LocalConnectionPassword = trimmed });
+        return trimmed;
+    }
+
+    internal async Task EnsureInitialConnectionPasswordAsync()
+    {
+        if (!Registered || !string.IsNullOrWhiteSpace(Local?.LocalConnectionPassword)) return;
+        try
+        {
+            await RotateLocalConnectionPassword();
+        }
+        catch
+        {
+            // Non-fatal on initial enrollment; generated lazily when needed.
+        }
+    }
+
     internal async Task<Assistance> GenerateAssistance() =>
         (await Host(HttpMethod.Post, "v1/assistance-password")).Deserialize<Assistance>(Json)
             ?? throw new InvalidDataException("未能生成临时密码。");
@@ -679,7 +733,7 @@ internal sealed class DeskClient
     internal async Task<StreamLease> Acquire(string? id, string code, string password, int displayIndex = 0, string quality = "auto")
     {
         var payload = id is null
-            ? await Control(HttpMethod.Post, "v1/direct-session", new { code, password, displayIndex, quality })
+            ? await Control(HttpMethod.Post, "v1/direct-session", new { code, passwordHash = Sha256Hex(password.Trim()), displayIndex, quality })
             : await Control(HttpMethod.Post, $"v1/devices/{Guid.Parse(id):D}/session", new { displayIndex, quality });
         return payload.Deserialize<StreamLease>(Json) ?? throw new InvalidDataException("会话未创建。");
     }

@@ -10,7 +10,6 @@ import { dropGrantsFor, revokeStaleLeases } from '../services/access.mjs';
 import { withApprovalBudget } from '../services/attempts.mjs';
 import { endSessions } from '../services/sessions.mjs';
 import { approvalCodePattern, durations, enrollmentLink, hash, token, uuidPattern, validName } from '../util.mjs';
-import { rotateConnectionPassword } from './host.mjs';
 
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
 const nameBody = { type: 'object', required: ['name'], properties: { name: { type: 'string', minLength: 1, maxLength: 100 } } };
@@ -370,10 +369,10 @@ export default async function adminRoutes(app) {
   });
 
   app.post('/v1/admin/devices/:id/connection-password', {
-    schema: { tags, summary: 'Rotate a device connection password', params: idParams },
+    schema: { tags, summary: 'Disabled: connection passwords are local to the host client', params: idParams },
   }, async request => {
-    const context = await adminContext(app, request, 'manage');
-    return rotateConnectionPassword(app, request, request.params.id, context.orgId, adminActor(context, request));
+    await adminContext(app, request, 'manage');
+    throw issue(403, 'CONNECTION_PASSWORD_LOCAL_ONLY', '连接密码仅允许在被控设备本机客户端本地设置，管理后台禁止生成或获取连接密码');
   });
 
   app.get('/v1/admin/sessions', { schema: { tags, summary: 'Session history (newest first)', querystring: sessionQuery } },
