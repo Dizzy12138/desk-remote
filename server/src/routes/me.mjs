@@ -5,6 +5,7 @@ import { all, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
 import { dropGrantsFor } from '../services/access.mjs';
+import { withApprovalBudget } from '../services/attempts.mjs';
 import { endSessions } from '../services/sessions.mjs';
 import { approvalCodePattern, uuidPattern } from '../util.mjs';
 
@@ -38,7 +39,7 @@ export default async function meRoutes(app) {
   });
 
   app.post('/v1/me/controller-requests/:action', {
-    config: { invalidMessage: '请核对八位审批码' },
+    config: { invalidMessage: '请核对八位审批码', rateLimit: { max: 30, timeWindow: '1 minute' } },
     schema: {
       tags, summary: 'Inspect or approve a controller request as my own controller',
       params: { type: 'object', properties: { action: { type: 'string', enum: ['inspect', 'approve'] } } },
@@ -48,7 +49,7 @@ export default async function meRoutes(app) {
     const context = await userContext(app, request);
     const { code } = request.body;
     if (!approvalCodePattern.test(code)) throw issue(400, 'INVALID_REQUEST', '请核对八位审批码');
-    return transaction(db, async client => {
+    return withApprovalBudget(db, [`user:${context.userId}`, `ip:${request.ip}`], now(), () => transaction(db, async client => {
       const pending = await one(client, `
         SELECT r.credential, r.name, r.controller_id, c.user_id FROM controller_requests r
         LEFT JOIN controllers c ON c.id = r.controller_id WHERE r.code = $1 AND r.expires > $2 FOR UPDATE OF r
@@ -66,7 +67,7 @@ export default async function meRoutes(app) {
       await audit(client, now(), { orgId: context.orgId, actorType: 'user', actorId: context.userId,
         action: 'controller.approve-own', targetType: 'controller', targetId: id, ip: request.ip, detail: { name: pending.name } });
       return { id, name: pending.name };
-    });
+    }));
   });
 
   app.delete('/v1/me/controllers/:id', {

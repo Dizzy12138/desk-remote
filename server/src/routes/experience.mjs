@@ -141,11 +141,16 @@ export default async function experienceRoutes(app) {
 
     const id = await transaction(db, async client => {
       const existing = await one(client, `
-        SELECT id FROM controllers WHERE user_id = $1 AND org_id = $2 AND name = $3 FOR UPDATE
+        SELECT id, disabled FROM controllers WHERE user_id = $1 AND org_id = $2 AND name = $3 FOR UPDATE
       `, [context.userId, context.orgId, label]);
       if (existing) {
-        await client.query('UPDATE controllers SET credential = $1, disabled = FALSE WHERE id = $2',
-          [credentialHash, existing.id]);
+        // Rotating the key must not undo an administrator's decision to disable this controller.
+        if (existing.disabled) throw issue(403, 'CONTROLLER_DISABLED', '该移动控制端已被管理员停用，请联系管理员');
+        await client.query('UPDATE controllers SET credential = $1 WHERE id = $2', [credentialHash, existing.id]);
+        await audit(client, timestamp, {
+          orgId: context.orgId, actorType: 'user', actorId: context.userId, action: 'controller.mobile-rotate',
+          targetType: 'controller', targetId: existing.id, ip: request.ip, detail: { name: label },
+        });
         return existing.id;
       }
       const createdId = randomUUID();

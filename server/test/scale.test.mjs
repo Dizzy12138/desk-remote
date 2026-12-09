@@ -14,6 +14,20 @@ import { admin, baseUrl, startServer } from './helpers.mjs';
 const execFileAsync = promisify(execFile);
 const redisUrl = process.env.DESK_TEST_REDIS_URL ?? 'redis://127.0.0.1:6379';
 
+/** Skips (instead of hanging) the multi-pod test when no Redis is reachable. */
+async function redisReachable(url) {
+  const { hostname, port } = new URL(url);
+  const { connect } = await import('node:net');
+  return new Promise(resolve => {
+    const socket = connect({ host: hostname, port: Number(port || 6379) });
+    const done = ok => { socket.destroy(); resolve(ok); };
+    socket.setTimeout(1_000, () => done(false));
+    socket.once('connect', () => done(true));
+    socket.once('error', () => done(false));
+  });
+}
+const redisSkip = (await redisReachable(redisUrl)) ? false : `Redis not reachable at ${redisUrl}`;
+
 function fakeShard(server) {
   const table = new Map();
   let published = [];
@@ -123,7 +137,7 @@ async function openSseClient(url, key) {
   };
 }
 
-test('multi-pod Redis Pub/Sub SSE push, shared rate limiting, and seamless pod failover mid-session', async context => {
+test('multi-pod Redis Pub/Sub SSE push, shared rate limiting, and seamless pod failover mid-session', { skip: redisSkip }, async context => {
   const network = fakeShard('https://mesh.example.org');
   const redisKeyPrefix = `desk_test_${randomBytes(5).toString('hex')}`;
   let now = 50_000_000;

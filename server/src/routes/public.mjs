@@ -169,8 +169,13 @@ export default async function publicRoutes(app) {
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
     `, [hash(rawToken), organizationName.trim(), slug, ownerName.trim(), email, passwordHash, request.ip, timestamp, expires]);
 
+    // Links in real mail must not be built from the attacker-controlled Host header.
+    if (!app.desk.publicUrl && app.desk.mailer.mode === 'webhook') {
+      throw issue(503, 'PUBLIC_URL_REQUIRED', '服务端未配置 DESK_PUBLIC_URL，暂时无法发送验证邮件');
+    }
     const origin = app.desk.publicUrl ?? `${request.protocol}://${request.host}`;
     const verifyUrl = `${origin}/admin#verify-signup=${rawToken}`;
+    const esc = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);
     await app.desk.mailer.send({
       to: email,
       subject: `【${app.desk.productName}】验证邮箱并开通 14 天企业试用`,
@@ -178,7 +183,7 @@ export default async function publicRoutes(app) {
       token: rawToken,
       verifyUrl,
       text: `${ownerName.trim()}，你好：\n\n请打开以下链接完成验证并立即开通组织「${organizationName.trim()}」（标识：${slug}）的 14 天免费试用（30 分钟内有效）：\n${verifyUrl}\n`,
-      html: `<p>${ownerName.trim()}，你好：</p><p>请点击以下链接验证邮箱，立即开通组织 <strong>${organizationName.trim()}</strong>（<code>${slug}</code>）的 14 天企业试用（30 分钟内有效）：</p><p><a href="${verifyUrl}">${verifyUrl}</a></p>`,
+      html: `<p>${esc(ownerName.trim())}，你好：</p><p>请点击以下链接验证邮箱，立即开通组织 <strong>${esc(organizationName.trim())}</strong>（<code>${esc(slug)}</code>）的 14 天企业试用（30 分钟内有效）：</p><p><a href="${esc(verifyUrl)}">${esc(verifyUrl)}</a></p>`,
     });
 
     return { ok: true, expires };

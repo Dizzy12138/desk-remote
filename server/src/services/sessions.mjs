@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { audit } from '../audit.mjs';
-import { one, transaction } from '../db.mjs';
+import { isUniqueViolation, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
 import { durations, pairingPin } from '../util.mjs';
@@ -8,6 +8,19 @@ import { assertCanStartSession } from './billing.mjs';
 import { deviceStatus, networkTag, unavailable } from './devices.mjs';
 
 const revoked = () => issue(403, 'ACCESS_REVOKED', '该设备的访问权限已撤销');
+
+/**
+ * Publishes a realtime event after the database change it describes has committed. Delivery is best effort: a bus
+ * outage must not turn an already-committed change into a client-visible error.
+ */
+export async function notify(bus, channel, event, log = null) {
+  if (!bus) return;
+  try {
+    await bus.emit(channel, event);
+  } catch (err) {
+    log?.warn?.({ err, channel, type: event?.type }, 'realtime event delivery failed');
+  }
+}
 
 /**
  * Closes history rows whose lease no longer exists. Call after deleting leases, inside the same transaction when
@@ -50,11 +63,12 @@ export async function sweepSessions(db, timestamp, bus = null) {
     await client.query('DELETE FROM connection_attempts WHERE window_ends <= $1', [timestamp]);
     await client.query('DELETE FROM signup_verifications WHERE expires <= $1', [timestamp]);
     await client.query('DELETE FROM sms_verifications WHERE expires <= $1', [timestamp]);
+    await client.query('DELETE FROM approval_attempts WHERE window_ends <= $1', [timestamp]);
     return [...lapsedRows, ...subExpiredRows];
   });
   for (const row of expiredRows) {
-    await bus?.emit(`host:${row.device_id}`, { type: 'session-expired', lease: row.id });
-    await bus?.emit(`lease:${row.id}`, { type: 'session-expired' });
+    await notify(bus, `host:${row.device_id}`, { type: 'session-expired', lease: row.id });
+    await notify(bus, `lease:${row.id}`, { type: 'session-expired' });
   }
   return expiredRows.some(row => row.state === 'active');
 }
@@ -70,7 +84,7 @@ export async function startSession(app, { controller, device, method, displayInd
   const { db, network, now, publishPolicy, bus } = app.desk;
   const temporary = method !== 'assigned';
   const assistance = method === 'assistance' || method === 'external-assistance';
-  await assertCanStartSession(db, device.org_id, now());
+  await assertCanStartSession(db, device.org_id, now()); // fast fail; re-checked under lock below
   const status = deviceStatus(device, now());
   if (status !== 'ready') throw unavailable(device, status);
 
@@ -129,62 +143,69 @@ export async function startSession(app, { controller, device, method, displayInd
   const controllerLabel = controller.displayName ?? controller.name;
   const controllerOrgName = controller.orgName ?? '';
 
-  // Close history on any lapsed lease for this device before replacing it.
-  await db.query(`
-    UPDATE sessions_history h SET ended_at = l.expires,
-      end_reason = CASE WHEN l.state = 'pending' THEN 'consent-timeout' ELSE 'expired' END
-    FROM leases l WHERE l.id = h.id AND l.device_id = $1 AND h.ended_at IS NULL AND l.expires <= $2
-  `, [device.id, issuedAt]);
-
-  const inserted = await db.query(`
-    INSERT INTO leases (
-      device_id, id, expires, controller_id, temporary, state, method,
-      controller_name, controller_org_id, controller_org_name, source_address, started_at, display_index
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-    ON CONFLICT (device_id) DO UPDATE SET
-      id = excluded.id, expires = excluded.expires, controller_id = excluded.controller_id,
-      temporary = excluded.temporary, state = excluded.state, method = excluded.method,
-      controller_name = excluded.controller_name, controller_org_id = excluded.controller_org_id,
-      controller_org_name = excluded.controller_org_name, source_address = excluded.source_address,
-      started_at = excluded.started_at, display_index = excluded.display_index
-    WHERE leases.expires <= $14
-  `, [
-    device.id, lease, expires, controller.id, temporary, state, method,
-    controllerLabel, controller.orgId, controllerOrgName, source, requireConsent ? null : issuedAt, displayIndex, issuedAt,
-  ]);
-  if (!inserted.rowCount) throw issue(409, 'DEVICE_OCCUPIED', '设备正在被控制或等待本机确认');
-  await endSessions(db, issuedAt, 'expired');
-
+  // Reserve the device atomically: quota check (org row locked), lapsed-lease replacement, assistance password
+  // consumption and the history row commit together or not at all.
   try {
-    if (assistance) {
-      const consumed = (await db.query(`
-        UPDATE devices SET assistance_password = NULL, assistance_expires = NULL
-        WHERE id = $1 AND NOT disabled AND assistance_password = $2 AND assistance_expires > $3
-      `, [device.id, device.password, now()])).rowCount;
-      if (!consumed) throw issue(403, 'ASSISTANCE_EXPIRED', '临时协助密码已失效');
-    }
-    if (!requireConsent && source) {
-      await publishPolicy(deviceShard);
-      if (!await one(db, 'SELECT 1 FROM leases WHERE id = $1 AND expires > $2', [lease, now()])) throw revoked();
-    }
+    await transaction(db, async client => {
+      await assertCanStartSession(client, device.org_id, issuedAt, { forUpdate: true });
+      await client.query(`
+        UPDATE sessions_history h SET ended_at = l.expires,
+          end_reason = CASE WHEN l.state = 'pending' THEN 'consent-timeout' ELSE 'expired' END
+        FROM leases l WHERE l.id = h.id AND l.device_id = $1 AND h.ended_at IS NULL AND l.expires <= $2
+      `, [device.id, issuedAt]);
+      // Delete (not update) a lapsed lease so its clipboard/file rows cascade away instead of being re-attached
+      // to the new session or violating their foreign keys.
+      await client.query('DELETE FROM leases WHERE device_id = $1 AND expires <= $2', [device.id, issuedAt]);
+      await client.query(`
+        INSERT INTO leases (
+          device_id, id, expires, controller_id, temporary, state, method,
+          controller_name, controller_org_id, controller_org_name, source_address, started_at, display_index
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+      `, [
+        device.id, lease, expires, controller.id, temporary, state, method,
+        controllerLabel, controller.orgId, controllerOrgName, source, requireConsent ? null : issuedAt, displayIndex,
+      ]);
+      if (assistance) {
+        const consumed = (await client.query(`
+          UPDATE devices SET assistance_password = NULL, assistance_expires = NULL
+          WHERE id = $1 AND NOT disabled AND assistance_password = $2 AND assistance_expires > $3
+        `, [device.id, device.password, issuedAt])).rowCount;
+        if (!consumed) throw issue(403, 'ASSISTANCE_EXPIRED', '临时协助密码已失效');
+      }
+      await client.query(`
+        INSERT INTO sessions_history (id, device_org_id, controller_org_id, device_id, device_name, controller_id,
+          controller_name, method, source_ip, started_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+      `, [lease, device.org_id, controller.orgId, device.id, device.name, controller.id, controllerLabel, method, ip, issuedAt]);
+      await endSessions(client, issuedAt, 'expired');
+    });
   } catch (error) {
-    await db.query('DELETE FROM leases WHERE id = $1', [lease]);
-    if (!requireConsent && source) await publishPolicy(deviceShard).catch(() => {});
+    if (isUniqueViolation(error)) throw issue(409, 'DEVICE_OCCUPIED', '设备正在被控制或等待本机确认');
     throw error;
   }
 
-  await db.query(`
-    INSERT INTO sessions_history (id, device_org_id, controller_org_id, device_id, device_name, controller_id,
-      controller_name, method, source_ip, started_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-  `, [lease, device.org_id, controller.orgId, device.id, device.name, controller.id, controllerLabel, method, ip, issuedAt]);
+  if (!requireConsent && source) {
+    try {
+      await publishPolicy(deviceShard);
+      if (!await one(db, 'SELECT 1 FROM leases WHERE id = $1 AND expires > $2', [lease, now()])) throw revoked();
+    } catch (error) {
+      await transaction(db, async client => {
+        await client.query('DELETE FROM leases WHERE id = $1', [lease]);
+        await client.query(`
+          UPDATE sessions_history SET ended_at = $2, end_reason = 'network-policy-failed' WHERE id = $1 AND ended_at IS NULL
+        `, [lease, now()]);
+      });
+      await publishPolicy(deviceShard).catch(() => {});
+      throw error;
+    }
+  }
 
   if (requireConsent) {
-    await bus?.emit(`host:${device.id}`, { type: 'consent-requested', lease });
+    await notify(bus, `host:${device.id}`, { type: 'consent-requested', lease });
     return { lease, state: 'pending', expires, deviceID: device.id, displayIndex, displays, capabilities };
   }
   if (!source) {
-    await bus?.emit(`host:${device.id}`, { type: 'session-started', lease });
+    await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
     return { lease, state: 'active', address: device.address, displayIndex, displays, capabilities };
   }
   const pin = pairingPin();
@@ -193,7 +214,7 @@ export async function startSession(app, { controller, device, method, displayInd
     ON CONFLICT (device_id) DO UPDATE SET lease = excluded.lease, pin = excluded.pin, source = excluded.source,
       expires = excluded.expires
   `, [device.id, lease, pin, source, expires]);
-  await bus?.emit(`host:${device.id}`, { type: 'session-started', lease });
+  await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
   return { lease, state: 'active', address: device.address, pin, deviceID: device.id, displayIndex, displays, capabilities };
 }
 
@@ -220,8 +241,8 @@ export async function decideHostSession(app, { deviceId, orgId, networkShard = n
       }
       return row;
     });
-    await bus?.emit(`host:${deviceId}`, { type: 'consent-rejected', lease: leaseId });
-    await bus?.emit(`lease:${leaseId}`, { type: 'consent-rejected' });
+    await notify(bus, `host:${deviceId}`, { type: 'consent-rejected', lease: leaseId });
+    await notify(bus, `lease:${leaseId}`, { type: 'consent-rejected' });
     return { ok: true, state: 'rejected', method: rejected.method };
   }
 
@@ -264,8 +285,8 @@ export async function decideHostSession(app, { deviceId, orgId, networkShard = n
     return row;
   });
   await publishPolicy(shard);
-  await bus?.emit(`host:${deviceId}`, { type: 'consent-approved', lease: leaseId });
-  await bus?.emit(`lease:${leaseId}`, { type: 'consent-approved' });
+  await notify(bus, `host:${deviceId}`, { type: 'consent-approved', lease: leaseId });
+  await notify(bus, `lease:${leaseId}`, { type: 'consent-approved' });
   return { ok: true, state: 'active', method: approved.method };
 }
 
@@ -299,8 +320,8 @@ export async function disconnectHostSession(app, { deviceId, orgId, networkShard
     const { join } = await import('node:path');
     await rm(join(app.desk.fileSpoolDir, leaseId), { recursive: true, force: true }).catch(() => {});
   }
-  await bus?.emit(`host:${deviceId}`, { type: 'host-disconnected', lease: leaseId });
-  await bus?.emit(`lease:${leaseId}`, { type: 'host-disconnected' });
+  await notify(bus, `host:${deviceId}`, { type: 'host-disconnected', lease: leaseId });
+  await notify(bus, `lease:${leaseId}`, { type: 'host-disconnected' });
   return { ok: true };
 }
 
@@ -339,7 +360,9 @@ export async function inspectControllerSession(app, { controllerId, leaseId }) {
     };
   }
   if (row && row.expires <= timestamp) {
-    await sweepSessions(db, timestamp);
+    // The periodic sweeper may lose the race to this poll, so this path must notify the host and withdraw the
+    // network grant itself rather than silently deleting the lease.
+    if (await sweepSessions(db, timestamp, app.desk.bus)) await app.desk.publishPolicy().catch(() => {});
     if (row.state === 'pending') throw issue(409, 'CONSENT_TIMEOUT', '对方未在规定时间内确认连接');
   }
   const history = await one(db, 'SELECT end_reason FROM sessions_history WHERE id = $1 AND controller_id = $2',

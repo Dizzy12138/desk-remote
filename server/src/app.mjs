@@ -70,6 +70,7 @@ const adminHeaders = {
  * @param options.policyDebounceMs  optional coalescing window for Headscale policy publishes
  * @param options.metricsToken optional bearer token required on `GET /metrics`
  * @param options.mailer       MailerProvider instance (or built from `mailWebhookUrl` / `mailWebhookToken`)
+ * @param options.smsAllowedPrefixes  E.164 prefixes SMS codes may be sent to (`DESK_SMS_ALLOWED_PREFIXES`, default `+86`)
  * @param options.allowSelfSignup  enable public self-service 14-day trial registration (`DESK_ALLOW_SELF_SIGNUP`, default `true`)
  * @param options.baseDomain   parent domain for `<slug>.<baseDomain>` subdomain organization routing (`DESK_BASE_DOMAIN`)
  * @param options.billingWebhookSecret  HMAC-SHA256 secret for `POST /v1/platform/billing/webhooks` (`DESK_BILLING_WEBHOOK_SECRET`)
@@ -87,10 +88,10 @@ const adminHeaders = {
  */
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, redisUrl = null,
   redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, mailer = null, mailWebhookUrl = null,
-  mailWebhookToken = null, mailFrom = null, sms = null, allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
+  mailWebhookToken = null, mailFrom = null, sms = null, smsAllowedPrefixes = ['+86'], allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
   region = 'cn', compliance = {}, fileSpoolDir = null, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
-  publicUrl = null, oidcAllowPrivate = false, oidcFetch = fetch, productName = 'Desk Remote', clientReleases = {} }) {
+  publicUrl = null, oidcAllowPrivate = false, oidcFetch = null, productName = 'Desk Remote', clientReleases = {} }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
   const db = pool ?? createPool(databaseUrl);
   const ownsPool = !pool;
@@ -127,6 +128,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     metrics,
     mailer: resolvedMailer,
     sms: resolvedSms,
+    smsAllowedPrefixes,
     fileSpoolDir: resolvedSpoolDir,
     now,
     adminHash: Buffer.from(hash(adminKey), 'hex'),
@@ -251,7 +253,12 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   await app.register(billingRoutes);
   await app.register(platformRoutes);
 
+  // Skip a tick while the previous chain is still running: when Headscale is slow, overlapping chains would pile up
+  // and exhaust the database pool.
+  let sweeping = false;
   const sweep = setInterval(() => {
+    if (sweeping) return;
+    sweeping = true;
     sweepSessions(db, now(), bus)
       .then(changed => (changed ? app.desk.publishPolicy() : undefined))
       .then(() => sweepSessionFiles(db, resolvedSpoolDir))
@@ -260,7 +267,8 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
              b AS (DELETE FROM oidc_states WHERE expires <= $1)
         DELETE FROM user_setup_tokens WHERE expires <= $1
       `, [now(), durations.sessionIdle]))
-      .catch(error => app.log.warn({ err: error }, 'session sweep failed'));
+      .catch(error => app.log.warn({ err: error }, 'session sweep failed'))
+      .finally(() => { sweeping = false; });
   }, sweepInterval);
   sweep.unref();
   const republish = shardedNetwork && setInterval(() => {

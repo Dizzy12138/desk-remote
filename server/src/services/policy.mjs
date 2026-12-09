@@ -10,7 +10,8 @@ const policyLockNamespace = 7_315_202;
  * Publishes network access policies per Headscale shard.
  * - Serialized per shard across instances via two-key PostgreSQL advisory lock `(7315202, hashtext(shardId))`.
  * - Coalesces concurrent requests (with optional `debounceMs` window) so bursts of session changes produce one write.
- * - Skips redundant Headscale HTTP writes when the computed policy digest for a shard has not changed (`force` overrides).
+ * - Skips redundant Headscale HTTP writes when the policy digest last written to the shard by any instance is unchanged
+ *   (`force` overrides).
  */
 export function createPolicyPublisher({ db, network, now, log, metrics = null, debounceMs = 0 }) {
   const shardStates = new Map();
@@ -58,6 +59,8 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
         JOIN organizations co ON co.id = c.org_id JOIN organizations dor ON dor.id = d.org_id
         WHERE co.network_shard = $1 AND dor.network_shard = $1
           AND l.state = 'active' AND l.expires > $2 AND NOT c.disabled AND NOT d.disabled
+          AND NOT co.disabled AND NOT dor.disabled
+          AND (c.user_id IS NULL OR NOT EXISTS (SELECT 1 FROM users lu WHERE lu.id = c.user_id AND lu.disabled))
           AND NOT ((dor.expires_at IS NOT NULL AND COALESCE(dor.grace_until, dor.expires_at) <= $2)
             OR (dor.billing_status = 'canceled' AND (dor.expires_at IS NULL OR dor.expires_at <= $2)))
         ORDER BY 1, 2
@@ -68,12 +71,20 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
         grants: assignments.map(({ controller, device }) => [controllerTag(controller), device]),
       }));
       const timestamp = now();
-      if (!force && state.lastDigest === digest && timestamp - state.lastPublishedAt < 25_000) {
+      // Compare against what any instance last wrote to this shard (shared row, read under the advisory lock), not
+      // this pod's own last write: otherwise pod A can skip withdrawing a grant that pod B published in between.
+      const shared = (await client.query(
+        'SELECT digest, published_at FROM network_policy_state WHERE shard_id = $1', [shardId])).rows[0];
+      if (!force && shared?.digest === digest && timestamp - Number(shared.published_at) < 25_000) {
         metrics?.recordPolicyPublish(shardId, 'unchanged');
         return;
       }
 
       await shard.publish(tags, assignments, controllerTag);
+      await client.query(`
+        INSERT INTO network_policy_state (shard_id, digest, published_at) VALUES ($1, $2, $3)
+        ON CONFLICT (shard_id) DO UPDATE SET digest = excluded.digest, published_at = excluded.published_at
+      `, [shardId, digest, timestamp]);
       state.lastDigest = digest;
       state.lastPublishedAt = timestamp;
       metrics?.recordPolicyPublish(shardId, 'published');

@@ -15,6 +15,17 @@ const codeProperty = { type: 'string', pattern: '^\\d{6}$' };
 const passwordProperty = { type: 'string', minLength: 1, maxLength: 200 };
 const tokenProperty = { type: 'string', pattern: '^[A-Za-z0-9_-]{32,128}$' };
 
+/**
+ * Records `step` as the user's last used TOTP step, atomically. Fails when another request already used this or a
+ * later step, so one code cannot sign in twice in a race.
+ */
+export async function claimTotpStep(client, userId, step) {
+  const claimed = await client.query(`
+    UPDATE users SET totp_last_step = $1 WHERE id = $2 AND (totp_last_step IS NULL OR totp_last_step < $1)
+  `, [step, userId]);
+  if (!claimed.rowCount) throw issue(401, 'BAD_TOTP', '两步验证码错误或已使用');
+}
+
 /** Starts a browser session for `user` and sets the session cookie. Returns the session summary. */
 export async function startWebSession(app, request, reply, client, { user, method, restricted }) {
   const { now } = app.desk;
@@ -28,7 +39,10 @@ export async function startWebSession(app, request, reply, client, { user, metho
   await client.query('UPDATE users SET failed_logins = 0, locked_until = NULL, last_login_at = $1 WHERE id = $2',
     [timestamp, user.id]);
   reply.setCookie(sessionCookie, value, {
-    path: '/', httpOnly: true, sameSite: 'strict', secure: request.protocol === 'https',
+    // Behind a TLS-terminating proxy without DESK_TRUST_PROXY the request looks like plain HTTP, so also honour
+    // an https public URL.
+    path: '/', httpOnly: true, sameSite: 'strict',
+    secure: request.protocol === 'https' || Boolean(app.desk.publicUrl?.startsWith('https:')),
     maxAge: Math.floor(durations.sessionAbsolute / 1000),
   });
   return { csrf, restricted };
@@ -106,7 +120,7 @@ export default async function accountRoutes(app) {
       if (step === null) throw await failure('BAD_TOTP', '两步验证码错误或已使用', 'totp');
     }
     return transaction(db, async client => {
-      if (step !== null) await client.query('UPDATE users SET totp_last_step = $1 WHERE id = $2', [step, user.id]);
+      if (step !== null) await claimTotpStep(client, user.id, step);
       const restricted = org.require_totp && !user.totp_enabled;
       const session = await startWebSession(app, request, reply, client, { user, method: 'password', restricted });
       await audit(client, timestamp, { orgId: org.id, actorType: 'user', actorId: user.id, action: 'auth.login',

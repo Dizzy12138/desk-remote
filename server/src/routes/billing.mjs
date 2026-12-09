@@ -6,7 +6,7 @@ import { issue } from '../errors.mjs';
 import {
   DAY_MS, DEFAULT_GRACE_DAYS, assertPlanFeature, organizationBillingSnapshot, platformMonthlyBillingReport, toCsv,
 } from '../services/billing.mjs';
-import { endSessions } from '../services/sessions.mjs';
+import { endSessions, notify } from '../services/sessions.mjs';
 import { normalizeEmail } from './users.mjs';
 
 const domainPattern = '^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$';
@@ -309,6 +309,7 @@ export default async function billingRoutes(app) {
             expiresAt: { type: ['integer', 'null'], minimum: 0 },
             graceDays: { type: 'integer', minimum: 0, maximum: 90 },
             billingEmail: { type: 'string', maxLength: 254, pattern: emailPattern },
+            occurredAt: { type: 'integer', minimum: 0 },
           },
         },
       },
@@ -343,6 +344,16 @@ export default async function billingRoutes(app) {
         if (!inserted.rowCount) {
           return { duplicate: true, shard: null, revokedLeases: [] };
         }
+        // Billing providers retry out of order: an older event (e.g. a late past_due) must not overwrite a newer
+        // state (e.g. renewed). Events without `occurredAt` keep the previous last-writer-wins behaviour.
+        if (payload.occurredAt != null && org.billing_event_at != null && payload.occurredAt < Number(org.billing_event_at)) {
+          await audit(client, timestamp, {
+            orgId: org.id, actorType: 'billing-webhook', actorId: payload.eventId, action: `billing.${payload.type}.stale`,
+            targetType: 'organization', targetId: org.id, ip: request.ip,
+            detail: { occurredAt: payload.occurredAt, lastAppliedAt: Number(org.billing_event_at) },
+          });
+          return { duplicate: false, stale: true, shard: null, revokedLeases: [] };
+        }
 
         const nextStatus = payload.type === 'subscription.past_due'
           ? 'past_due'
@@ -364,7 +375,8 @@ export default async function billingRoutes(app) {
             expires_at = $7,
             grace_until = $8,
             billing_customer_id = COALESCE($9, billing_customer_id),
-            billing_email = COALESCE($10, billing_email)
+            billing_email = COALESCE($10, billing_email),
+            billing_event_at = COALESCE($11, billing_event_at)
           WHERE id = $1
         `, [
           org.id,
@@ -377,6 +389,7 @@ export default async function billingRoutes(app) {
           nextGrace,
           payload.customerId ?? null,
           payload.billingEmail ? normalizeEmail(payload.billingEmail) : null,
+          payload.occurredAt ?? null,
         ]);
 
         let revokedLeases = [];
@@ -409,11 +422,11 @@ export default async function billingRoutes(app) {
       if (!outcome.duplicate && outcome.shard) {
         await app.desk.publishPolicy(outcome.shard);
         for (const lease of outcome.revokedLeases) {
-          await app.desk.bus?.emit(`host:${lease.device_id}`, { type: 'session-revoked', lease: lease.id });
-          await app.desk.bus?.emit(`lease:${lease.id}`, { type: 'revoked' });
+          await notify(app.desk.bus, `host:${lease.device_id}`, { type: 'session-revoked', lease: lease.id }, app.log);
+          await notify(app.desk.bus, `lease:${lease.id}`, { type: 'revoked' }, app.log);
         }
       }
-      return { ok: true, duplicate: outcome.duplicate };
+      return { ok: true, duplicate: outcome.duplicate, ...(outcome.stale ? { stale: true } : {}) };
     });
   });
 }

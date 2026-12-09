@@ -178,8 +178,10 @@ export async function assertCanAddUser(client, orgId, timestamp) {
  * Enforced when starting a remote-control session against a device in `orgId`.
  * Note: `grace` period intentionally allows remote-control sessions so existing operations are not abruptly cut off.
  */
-export async function assertCanStartSession(db, orgId, timestamp) {
-  const org = await loadOrganizationForQuota(db, orgId);
+export async function assertCanStartSession(db, orgId, timestamp, { forUpdate = false } = {}) {
+  // Callers that go on to insert a lease must pass a transaction client and `forUpdate: true`, so the count below
+  // and the insert are serialised per organization and parallel connects cannot exceed the plan limit.
+  const org = await loadOrganizationForQuota(db, orgId, { forUpdate });
   const entitlement = evaluateEntitlement(org, timestamp);
   if (entitlement.expired) {
     throw issue(402, 'SUBSCRIPTION_EXPIRED', '该组织的试用或订阅已到期，无法建立新的远控连接');

@@ -194,9 +194,18 @@ test('pluggable Aliyun SMS and Webhook SMS providers support SMS code registrati
   assert.equal(reg.status, 200);
 
   // Send login code to a second phone or advance login test
+  // With SMS configured, phone registration must prove possession of the number.
+  const unverified = await request('POST', '/v1/auth/direct/register', null, {
+    account: '13766668888',
+    password: 'SmsLoginPass#2026',
+  });
+  assert.equal(unverified.status, 400);
+  assert.equal(unverified.data.code, 'SMS_CODE_REQUIRED');
+  assert.equal((await request('POST', '/v1/auth/sms/send', null, { phone: '13766668888', purpose: 'register' })).status, 200);
   const reg2 = await request('POST', '/v1/auth/direct/register', null, {
     account: '13766668888',
     password: 'SmsLoginPass#2026',
+    smsCode: sentSms[sentSms.length - 1].code,
   });
   assert.equal(reg2.status, 200);
 

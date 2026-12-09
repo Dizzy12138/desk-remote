@@ -65,7 +65,8 @@ export default async function oidcRoutes(app) {
         redirectUri: flow.redirect_uri, code, codeVerifier: flow.code_verifier, nonce: flow.nonce,
       });
       const email = normalizeEmail(claims.email);
-      if (!email || claims.email_verified === false) throw issue(403, 'SSO_EMAIL_MISSING', '身份提供方没有提供已验证的邮箱');
+      // Linking by email is only safe for an email the provider asserts it verified; a missing claim is not proof.
+      if (!email || claims.email_verified !== true) throw issue(403, 'SSO_EMAIL_MISSING', '身份提供方没有提供已验证的邮箱');
       const domain = email.split('@')[1];
       if (config.allowed_domains.length && !config.allowed_domains.includes(domain)) {
         throw issue(403, 'SSO_DOMAIN_NOT_ALLOWED', '该邮箱域名不允许登录此组织');
@@ -85,6 +86,11 @@ export default async function oidcRoutes(app) {
             targetType: 'user', targetId: id, ip: request.ip, detail: { email, role: config.auto_create_role } });
           user = await one(client, 'SELECT * FROM users WHERE id = $1', [id]);
         } else if (!user.oidc_subject) {
+          // Never silently bind an identity-provider account to a privileged local account; owners and admins link
+          // SSO from their own signed-in session instead.
+          if (['owner', 'admin'].includes(user.role)) {
+            throw issue(403, 'SSO_LINK_REQUIRES_CONFIRMATION', '管理员账号需先用密码登录后再绑定单点登录');
+          }
           await client.query('UPDATE users SET oidc_subject = $1 WHERE id = $2', [claims.sub, user.id]);
         }
         if (user.disabled) throw issue(403, 'USER_DISABLED', '账号已暂停');
@@ -134,11 +140,16 @@ export default async function oidcRoutes(app) {
   }, async request => {
     const context = await adminContext(app, request, 'sso');
     const { enabled = true, issuer, clientId, clientSecret, allowedDomains = [], autoCreateRole = null } = request.body;
-    if (enabled) {
-      await assertPlanFeature(db, context.orgId, 'sso', '企业单点登录 (SSO)', now());
-    }
+    // Check the plan before any outbound request, even when saving a disabled configuration.
+    await assertPlanFeature(db, context.orgId, 'sso', '企业单点登录 (SSO)', now());
     await assertSafeUrl(issuer, { allowPrivate: app.desk.oidcAllowPrivate });
-    await oidc.discover(issuer);
+    try {
+      await oidc.discover(issuer);
+    } catch (error) {
+      // Do not echo provider status codes or bodies back: they turn this endpoint into a network scanner.
+      if (app.desk.oidcAllowPrivate) throw error;
+      throw issue(502, 'OIDC_PROVIDER_ERROR', '无法从该地址读取 OpenID Connect 配置，请核对身份提供方地址');
+    }
     await transaction(db, async client => {
       const existing = await one(client, 'SELECT client_secret FROM oidc_configs WHERE org_id = $1 FOR UPDATE', [context.orgId]);
       if (!existing && !clientSecret) throw issue(400, 'INVALID_REQUEST', '首次配置需要填写 Client Secret');

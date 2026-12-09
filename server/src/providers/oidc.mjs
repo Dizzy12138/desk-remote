@@ -2,21 +2,111 @@
 // Keycloak, Authing and other standards-compliant providers.
 import { createHash, randomBytes } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
+import { request as httpsRequest } from 'node:https';
 import { isIP } from 'node:net';
-import { createRemoteJWKSet, jwtVerify } from 'jose';
+import { createRemoteJWKSet, customFetch, jwtVerify } from 'jose';
 import { issue } from '../errors.mjs';
 
 const discoveryTtl = 10 * 60_000;
 
-function privateAddress(address) {
-  if (isIP(address) === 4) {
-    const [a, b] = address.split('.').map(Number);
-    return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
-      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+/** Expands an IPv6 literal into eight 16-bit groups, or returns null. */
+function ipv6Groups(address) {
+  let text = address.toLowerCase().split('%')[0];
+  const v4 = text.match(/(\d+\.\d+\.\d+\.\d+)$/);
+  if (v4) {
+    if (isIP(v4[1]) !== 4) return null;
+    const [a, b, c, d] = v4[1].split('.').map(Number);
+    text = `${text.slice(0, -v4[1].length)}${((a << 8) | b).toString(16)}:${((c << 8) | d).toString(16)}`;
   }
-  const lower = address.toLowerCase();
-  return lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80') ||
-    lower.startsWith('::ffff:') && privateAddress(lower.slice(7));
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const groups = [...head, ...Array(halves.length === 2 ? missing : 0).fill('0'), ...tail].map(part => parseInt(part, 16));
+  return groups.length === 8 && groups.every(group => Number.isInteger(group) && group >= 0 && group <= 0xffff) ? groups : null;
+}
+
+function privateIPv4(address) {
+  const [a, b] = address.split('.').map(Number);
+  return a === 10 || a === 127 || a === 0 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+    (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0) ||
+    (a === 198 && (b === 18 || b === 19)) || a >= 224;
+}
+
+/**
+ * True for any address that is not public. IPv6 is allow-listed to global unicast (2000::/3) minus the ranges that
+ * embed or tunnel IPv4 (6to4, Teredo) and documentation space; IPv4-mapped addresses are judged as IPv4.
+ */
+export function privateAddress(address) {
+  if (isIP(address) === 4) return privateIPv4(address);
+  const groups = ipv6Groups(address);
+  if (!groups) return true;
+  if (groups.slice(0, 5).every(group => group === 0) && groups[5] === 0xffff) {
+    return privateIPv4(`${groups[6] >> 8}.${groups[6] & 0xff}.${groups[7] >> 8}.${groups[7] & 0xff}`);
+  }
+  if ((groups[0] & 0xe000) !== 0x2000) return true;
+  if (groups[0] === 0x2002) return true;
+  if (groups[0] === 0x2001 && (groups[1] === 0 || groups[1] === 0x0db8)) return true;
+  return false;
+}
+
+/**
+ * fetch() replacement that connects to the address it validated, so a DNS answer cannot change between the check
+ * and the connection (DNS rebinding). HTTPS only; used when private issuers are not allowed.
+ */
+export async function pinnedFetch(input, init = {}) {
+  const url = new URL(typeof input === 'string' || input instanceof URL ? input : input.url);
+  if (url.protocol !== 'https:') throw new TypeError('pinnedFetch only supports HTTPS');
+  const host = url.hostname.replace(/^\[|\]$/g, '');
+  const entries = isIP(host) ? [{ address: host, family: isIP(host) }] : await lookup(host, { all: true });
+  const target = entries.find(entry => !privateAddress(entry.address));
+  if (!target || entries.some(entry => privateAddress(entry.address))) {
+    throw new TypeError('identity provider address is not public');
+  }
+  const body = init.body == null ? null : Buffer.from(String(init.body));
+  const headers = new Headers(init.headers ?? {});
+  if (body) headers.set('content-length', String(body.length));
+  return new Promise((resolve, reject) => {
+    const request = httpsRequest(url, {
+      method: init.method ?? 'GET',
+      headers: Object.fromEntries(headers.entries()),
+      servername: isIP(host) ? undefined : host,
+      lookup: (_hostname, options, callback) => {
+        if (options?.all) callback(null, [{ address: target.address, family: target.family }]);
+        else callback(null, target.address, target.family);
+      },
+      signal: init.signal,
+    }, response => {
+      const chunks = [];
+      let size = 0;
+      response.on('data', chunk => {
+        size += chunk.length;
+        if (size > 1_000_000) {
+          request.destroy(new Error('identity provider response too large'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('end', () => {
+        const status = response.statusCode ?? 502;
+        if (init.redirect === 'error' && status >= 300 && status < 400) {
+          reject(new TypeError('redirects are not allowed'));
+          return;
+        }
+        const responseHeaders = new Headers();
+        for (const [name, value] of Object.entries(response.headers)) {
+          if (value != null) responseHeaders.set(name, Array.isArray(value) ? value.join(', ') : String(value));
+        }
+        resolve(new Response(Buffer.concat(chunks), { status, headers: responseHeaders }));
+      });
+      response.on('error', reject);
+    });
+    request.on('error', reject);
+    if (body) request.write(body);
+    request.end();
+  });
 }
 
 /**
@@ -39,7 +129,8 @@ export async function assertSafeUrl(value, { allowPrivate }) {
   return url;
 }
 
-export function createOidcClient({ allowPrivate = false, fetchImpl = fetch } = {}) {
+export function createOidcClient({ allowPrivate = false, fetchImpl = null } = {}) {
+  const transport = fetchImpl ?? (allowPrivate ? fetch : pinnedFetch);
   const discoveries = new Map();
   const keySets = new Map();
 
@@ -47,7 +138,7 @@ export function createOidcClient({ allowPrivate = false, fetchImpl = fetch } = {
     await assertSafeUrl(url, { allowPrivate });
     let response;
     try {
-      response = await fetchImpl(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(8_000) });
+      response = await transport(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(8_000) });
     } catch {
       throw issue(502, 'OIDC_PROVIDER_ERROR', '无法连接身份提供方');
     }
@@ -69,7 +160,16 @@ export function createOidcClient({ allowPrivate = false, fetchImpl = fetch } = {
   }
 
   function keySet(jwksUri) {
-    if (!keySets.has(jwksUri)) keySets.set(jwksUri, createRemoteJWKSet(new URL(jwksUri), { timeoutDuration: 8_000 }));
+    if (!keySets.has(jwksUri)) {
+      keySets.set(jwksUri, createRemoteJWKSet(new URL(jwksUri), {
+        timeoutDuration: 8_000,
+        // Key fetches go through the same address checks as discovery and token calls.
+        [customFetch]: async (url, options) => {
+          await assertSafeUrl(String(url), { allowPrivate });
+          return transport(url, { ...options, redirect: 'error' });
+        },
+      }));
+    }
     return keySets.get(jwksUri);
   }
 

@@ -7,6 +7,7 @@ import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
 import { deviceStatus, deviceStatusDetail, deviceStatusReason, insertDevice } from '../services/devices.mjs';
 import { dropGrantsFor, revokeStaleLeases } from '../services/access.mjs';
+import { withApprovalBudget } from '../services/attempts.mjs';
 import { endSessions } from '../services/sessions.mjs';
 import { approvalCodePattern, durations, enrollmentLink, hash, token, uuidPattern, validName } from '../util.mjs';
 import { rotateConnectionPassword } from './host.mjs';
@@ -138,7 +139,7 @@ export default async function adminRoutes(app) {
 
   for (const kind of ['device', 'controller']) {
     app.post(`/v1/admin/${kind}-requests/:action`, {
-      config: { invalidMessage: '请核对八位审批码' },
+      config: { invalidMessage: '请核对八位审批码', rateLimit: { max: 30, timeWindow: '1 minute' } },
       schema: {
         tags, summary: `Inspect or approve a ${kind} registration request`, body: codeBody,
         params: { type: 'object', properties: { action: { type: 'string', enum: ['inspect', 'approve'] } } },
@@ -147,9 +148,9 @@ export default async function adminRoutes(app) {
       const context = await adminContext(app, request, request.params.action === 'approve' ? 'manage' : 'read');
       const { code } = request.body;
       if (!approvalCodePattern.test(code)) throw issue(400, 'INVALID_REQUEST', '请核对八位审批码');
-      return kind === 'device'
+      return withApprovalBudget(app.desk.db, [`org:${context.orgId}`, `ip:${request.ip}`], now(), () => (kind === 'device'
         ? reviewDeviceRequest(app, request, context, code, request.params.action)
-        : reviewControllerRequest(app, request, context, code, request.params.action);
+        : reviewControllerRequest(app, request, context, code, request.params.action)));
     });
   }
 
