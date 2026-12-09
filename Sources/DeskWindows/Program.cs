@@ -36,6 +36,14 @@ internal static class Program
             return;
         }
         ApplicationConfiguration.Initialize();
+        // An unhandled UI exception must never leave the person at the PC behind a privacy screen or with blocked
+        // input while an error dialog waits for a click they cannot make.
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, e) =>
+        {
+            SessionGuard.ReleaseAll();
+            MessageBox.Show(e.Exception.Message, "Desk Remote", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        };
         string? launchUri = args.FirstOrDefault(arg => arg.StartsWith("deskremote://", StringComparison.OrdinalIgnoreCase));
         using var mutex = new Mutex(true, "Local\\DeskRemote.User." + Environment.UserName, out bool first);
         if (!first)
@@ -44,7 +52,11 @@ internal static class Program
             return;
         }
         try { Application.Run(new DeskWindow(launchUri)); }
-        catch (Exception exception) { MessageBox.Show(exception.Message, "Desk Remote", MessageBoxButtons.OK, MessageBoxIcon.Error); }
+        catch (Exception exception)
+        {
+            SessionGuard.ReleaseAll();
+            MessageBox.Show(exception.Message, "Desk Remote", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     private static void ForwardToRunningInstance(string payload)
@@ -100,6 +112,14 @@ internal sealed class DeskWindow : Form
     private readonly Button pullClipboardButton;
     private readonly Button sendFileButton;
     private readonly Button receiveFileButton;
+    private readonly CheckBox privacyCheck = new() { Text = "隐私屏（被控端黑屏）", AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly CheckBox blockInputCheck = new() { Text = "屏蔽对方键鼠", AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly CheckBox lockOnEndCheck = new() { Text = "断开后锁屏", AutoSize = true, Anchor = AnchorStyles.Left };
+    private readonly Button lockNowButton;
+    private readonly ProgressBar transferBar = new() { Width = 180, Height = 18, Maximum = 1000, Visible = false, Anchor = AnchorStyles.Left };
+    private readonly Button transferActionButton;
+    private readonly Label transferLabel = new() { AutoSize = true, Anchor = AnchorStyles.Left, Text = "可将文件拖到此窗口发送给远端" };
+    private readonly Label streamInfoLabel = new() { AutoSize = true, Anchor = AnchorStyles.Left };
 
     private readonly Label ownCode = new() { AutoSize = true, Text = "未登记", Anchor = AnchorStyles.Left };
     private readonly Label localHealth = new() { AutoSize = true, Text = "等待完成设置", Anchor = AnchorStyles.Left };
@@ -149,10 +169,31 @@ internal sealed class DeskWindow : Form
     private Process? player;
     private CancellationTokenSource? stopStream;
 
+    // Host side: applies privacy screen / input blocking / lock-on-end pushed by the controller.
+    private readonly SessionGuard sessionGuard;
+
+    // Controller side: session controls, file transfer queue and mid-session stream adaptation.
+    private bool updatingControlChecks;
+    private bool controlsRequestInFlight;
+    private readonly Queue<string> uploadQueue = new();
+    private PendingUpload? pendingUpload;
+    private CancellationTokenSource? transferCts;
+    private bool transferring;
+    private string sessionQuality = "auto";
+    private CancellationTokenSource? adaptCts;
+    private Task<Process?>? playerRestart;
+    private DateTimeOffset lastPlayerRestart;
+
     internal DeskWindow(string? launchUri = null)
     {
         initialLaunchUri = launchUri;
         streaming = new(client);
+        sessionGuard = new SessionGuard(() => hostSseConnected, message =>
+        {
+            if (closing) return;
+            status.Text = message;
+            tray.ShowBalloonTip(5000, "Desk Remote", message, ToolTipIcon.Info);
+        });
         Text = $"Desk Remote v{Installation.Revision}";
         StartPosition = FormStartPosition.CenterScreen;
         ClientSize = new Size(970, 665);
@@ -187,6 +228,30 @@ internal sealed class DeskWindow : Form
         pullClipboardButton = MakeButton("拉取剪贴板", PullRemoteClipboardToLocal);
         sendFileButton = MakeButton("发送文件…", SendFileToRemoteSession);
         receiveFileButton = MakeButton("接收远端文件", ReceiveLatestFileFromRemoteSession);
+        lockNowButton = MakeButton("立即锁屏", LockRemoteNow);
+        transferActionButton = new Button
+        {
+            Text = "继续传输", AutoSize = true, MinimumSize = new Size(0, 30), FlatStyle = FlatStyle.Flat,
+            BackColor = Color.White, ForeColor = Accent, UseVisualStyleBackColor = false, Visible = false,
+        };
+        transferActionButton.FlatAppearance.BorderColor = Line;
+        transferActionButton.Click += (_, _) =>
+        {
+            if (transferring) transferCts?.Cancel();
+            else if (pendingUpload is not null) _ = ProcessUploadQueue();
+        };
+        privacyCheck.CheckedChanged += async (_, _) =>
+        {
+            if (!updatingControlChecks) await ChangeSessionControls(privacy: privacyCheck.Checked);
+        };
+        blockInputCheck.CheckedChanged += async (_, _) =>
+        {
+            if (!updatingControlChecks) await ChangeSessionControls(block: blockInputCheck.Checked);
+        };
+        lockOnEndCheck.CheckedChanged += async (_, _) =>
+        {
+            if (!updatingControlChecks) await ChangeSessionControls(lockEnd: lockOnEndCheck.Checked);
+        };
         sessionDisplaySelect.SelectedIndexChanged += async (_, _) =>
         {
             if (updatingDisplayCombo || activeOutgoingSession is null || sessionDisplaySelect.SelectedItem is not DisplayInfo selected) return;
@@ -197,9 +262,20 @@ internal sealed class DeskWindow : Form
                 status.Text = $"已切换远端至 {selected}。";
             });
         };
-        sessionToolsBar.Controls.Add(Row(
+        var toolsLayout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, ColumnCount = 1, RowCount = 3,
+            Margin = Padding.Empty, Padding = Padding.Empty,
+        };
+        toolsLayout.Controls.Add(Row(
             new Label { Text = "远控工具：", AutoSize = true, Anchor = AnchorStyles.Left, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) },
             sessionDisplaySelect, pushClipboardButton, pullClipboardButton, sendFileButton, receiveFileButton));
+        toolsLayout.Controls.Add(Row(
+            new Label { Text = "被控端：", AutoSize = true, Anchor = AnchorStyles.Left, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) },
+            privacyCheck, blockInputCheck, lockOnEndCheck, lockNowButton));
+        streamInfoLabel.ForeColor = transferLabel.ForeColor = Muted;
+        toolsLayout.Controls.Add(Row(streamInfoLabel, transferBar, transferLabel, transferActionButton));
+        sessionToolsBar.Controls.Add(toolsLayout);
 
         updateButton = MakeButton("立即更新", ApplyUpdate);
         StylePrimary(updateButton);
@@ -357,6 +433,8 @@ internal sealed class DeskWindow : Form
         };
         FormClosed += (_, _) =>
         {
+            // Exiting during an incoming session ends it for this PC: honour lock-on-end, always drop overlay/hooks.
+            sessionGuard.Dispose(honourLockOnEnd: true);
             ipcCts.Dispose();
             tray.Visible = false;
             trayMenu.Dispose();
@@ -365,7 +443,32 @@ internal sealed class DeskWindow : Form
             brandIcon.Dispose();
             timer.Dispose();
         };
+        EnableFileDrop(this);
         RefreshControls();
+    }
+
+    /// <summary>Lets files be dropped anywhere on the window (child controls need their own drop handlers).</summary>
+    private void EnableFileDrop(Control control)
+    {
+        control.AllowDrop = true;
+        control.DragEnter += OnFileDragOver;
+        control.DragOver += OnFileDragOver;
+        control.DragDrop += OnFileDrop;
+        control.ControlAdded += (_, e) => { if (e.Control is { } added) EnableFileDrop(added); };
+        foreach (Control child in control.Controls) EnableFileDrop(child);
+    }
+
+    private bool CanAcceptFileDrop(DragEventArgs e) =>
+        e.Data?.GetDataPresent(DataFormats.FileDrop) == true &&
+        player is not null && activeOutgoingSession?.Capabilities is not { FileTransfer: false };
+
+    private void OnFileDragOver(object? sender, DragEventArgs e) =>
+        e.Effect = CanAcceptFileDrop(e) ? DragDropEffects.Copy : DragDropEffects.None;
+
+    private void OnFileDrop(object? sender, DragEventArgs e)
+    {
+        if (!CanAcceptFileDrop(e) || e.Data?.GetData(DataFormats.FileDrop) is not string[] files) return;
+        EnqueueUploads(files);
     }
 
     private async Task ListenForForwardedLinks(CancellationToken token)
@@ -421,7 +524,15 @@ internal sealed class DeskWindow : Form
                         backoffSeconds = 1;
                         if (!IsDisposed && !closing)
                         {
-                            BeginInvoke(() => ApplyLocalDeviceSnapshot(envelope.LocalDevice));
+                            // Controls are owned by this tray app in both normal and unattended (service) mode.
+                            var pushedControls = envelope.Type == "controls-changed" &&
+                                envelope.Lease == envelope.LocalDevice.ActiveSession?.Lease ? envelope.Controls : null;
+                            bool lockRequested = envelope.Type == "lock-requested";
+                            BeginInvoke(() =>
+                            {
+                                ApplyLocalDeviceSnapshot(envelope.LocalDevice, pushedControls);
+                                if (lockRequested) sessionGuard.LockNow(envelope.Lease);
+                            });
                         }
                         bool serviceActive = HostService.IsRunning();
                         if (!serviceActive)
@@ -462,7 +573,7 @@ internal sealed class DeskWindow : Form
                                         Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                                         "Downloads", "DeskRemote");
                                     string target = Path.Combine(downloads, safeName);
-                                    await client.DownloadSessionFile(activeLease, fileId, target, asHost: true);
+                                    await client.DownloadSessionFile(activeLease, fileId, target, asHost: true, token: token);
                                     if (!IsDisposed && !closing)
                                     {
                                         BeginInvoke(() => tray.ShowBalloonTip(
@@ -606,8 +717,18 @@ internal sealed class DeskWindow : Form
             pushClipboardButton.Visible = pullClipboardButton.Visible = caps.Clipboard;
             sendFileButton.Visible = receiveFileButton.Visible = caps.FileTransfer;
             pushClipboardButton.Enabled = pullClipboardButton.Enabled = !busy && caps.Clipboard;
-            sendFileButton.Enabled = receiveFileButton.Enabled = !busy && caps.FileTransfer;
+            sendFileButton.Enabled = !busy && caps.FileTransfer;
+            receiveFileButton.Enabled = !busy && caps.FileTransfer;
             sessionDisplaySelect.Enabled = !busy;
+            // Turning a control off is always allowed, so keep a checked box usable even if policy changed.
+            privacyCheck.Enabled = !controlsRequestInFlight && (caps.PrivacyScreen || privacyCheck.Checked);
+            blockInputCheck.Enabled = !controlsRequestInFlight && (caps.PrivacyScreen || blockInputCheck.Checked);
+            lockOnEndCheck.Enabled = !controlsRequestInFlight && (caps.RemoteLock || lockOnEndCheck.Checked);
+            lockNowButton.Enabled = !busy && caps.RemoteLock;
+            transferLabel.Visible = caps.FileTransfer;
+            transferActionButton.Visible = caps.FileTransfer && (transferring || pendingUpload is not null);
+            transferActionButton.Text = transferring ? "取消传输" : "继续传输";
+            transferBar.Visible = caps.FileTransfer && (transferring || pendingUpload is not null);
         }
     }
 
@@ -663,14 +784,213 @@ internal sealed class DeskWindow : Form
         status.Text = "已将远端剪贴板复制到本机。";
     }
 
-    private async Task SendFileToRemoteSession()
+    private Task SendFileToRemoteSession()
     {
-        if (activeOutgoingSession is null) return;
-        using var dialog = new OpenFileDialog { Title = "选择要发送到远端电脑的文件" };
-        if (dialog.ShowDialog(this) != DialogResult.OK) return;
-        status.Text = $"正在发送并校验文件「{Path.GetFileName(dialog.FileName)}」…";
-        var sent = await client.UploadSessionFile(activeOutgoingSession.Lease, dialog.FileName);
-        status.Text = $"文件「{sent.Name}」已通过 SHA-256 校验并发送成功。";
+        if (activeOutgoingSession is null) return Task.CompletedTask;
+        using var dialog = new OpenFileDialog { Title = "选择要发送到远端电脑的文件", Multiselect = true };
+        if (dialog.ShowDialog(this) == DialogResult.OK) EnqueueUploads(dialog.FileNames);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>Queues files (from the picker or drag-and-drop) for the active session and starts sending.</summary>
+    private void EnqueueUploads(IEnumerable<string> paths)
+    {
+        if (activeOutgoingSession is not { } session || player is null) return;
+        var caps = session.Capabilities ?? new SessionCapabilities();
+        if (!caps.FileTransfer)
+        {
+            status.Text = "组织安全策略已禁止远控文件传输。";
+            return;
+        }
+        long limit = (long)caps.MaxFileTransferMb * 1024 * 1024;
+        var skipped = new List<string>();
+        int added = 0;
+        foreach (string path in paths)
+        {
+            var info = new FileInfo(path);
+            if (!info.Exists || info.Length == 0)
+            {
+                skipped.Add($"「{Path.GetFileName(path.TrimEnd('\\', '/'))}」不是有效文件（暂不支持发送文件夹）");
+                continue;
+            }
+            if (caps.MaxFileTransferMb > 0 && info.Length > limit)
+            {
+                skipped.Add($"「{info.Name}」超过组织上限 {caps.MaxFileTransferMb} MB");
+                continue;
+            }
+            uploadQueue.Enqueue(info.FullName);
+            added++;
+        }
+        if (skipped.Count > 0) status.Text = "已跳过：" + string.Join("；", skipped);
+        if (added == 0) return;
+        if (pendingUpload is not null && !transferring)
+        {
+            // A paused upload goes first; the new files follow it.
+            status.Text = $"已加入 {added} 个文件，将在续传完成后发送。";
+        }
+        if (!transferring) _ = ProcessUploadQueue();
+    }
+
+    private async Task ProcessUploadQueue()
+    {
+        if (transferring || activeOutgoingSession is not { } session) return;
+        var caps = session.Capabilities ?? new SessionCapabilities();
+        transferring = true;
+        transferCts = new CancellationTokenSource();
+        var token = transferCts.Token;
+        RefreshControls();
+        try
+        {
+            while (!token.IsCancellationRequested && activeOutgoingSession?.Lease == session.Lease)
+            {
+                if (pendingUpload is null || pendingUpload.Lease != session.Lease)
+                {
+                    if (!uploadQueue.TryDequeue(out var next)) break;
+                    pendingUpload = new PendingUpload(session.Lease, next);
+                }
+                var upload = pendingUpload;
+                int remaining = uploadQueue.Count;
+                string queueNote = remaining > 0 ? $"（队列中还有 {remaining} 个）" : "";
+                var meter = new TransferMeter();
+                var progress = new Progress<TransferProgress>(p =>
+                {
+                    if (closing || !transferring) return;
+                    ShowTransferProgress(p, meter, $"「{upload.Name}」{queueNote}");
+                });
+                try
+                {
+                    TransferredFile sent;
+                    if (caps.ResumableUpload)
+                    {
+                        sent = await client.UploadSessionFileResumable(upload, progress, token);
+                    }
+                    else
+                    {
+                        transferBar.Style = ProgressBarStyle.Marquee;
+                        transferLabel.Text = $"正在发送并校验「{upload.Name}」{queueNote}…";
+                        sent = await client.UploadSessionFile(upload.Lease, upload.FilePath);
+                    }
+                    pendingUpload = null;
+                    status.Text = $"文件「{sent.Name}」已通过 SHA-256 校验并发送成功。";
+                    transferLabel.Text = $"已发送「{sent.Name}」";
+                }
+                catch (TransferInterruptedException interrupted)
+                {
+                    // Keep pendingUpload: 继续传输 resumes from the server's offset.
+                    status.Text = interrupted.Message;
+                    transferLabel.Text = $"「{upload.Name}」已暂停，可继续传输";
+                    break;
+                }
+                catch (OperationCanceledException) when (token.IsCancellationRequested)
+                {
+                    pendingUpload = null;
+                    uploadQueue.Clear();
+                    if (!closing) status.Text = $"已取消发送「{upload.Name}」。";
+                    transferLabel.Text = "已取消传输";
+                    break;
+                }
+                catch (Exception error)
+                {
+                    pendingUpload = null;
+                    if (!closing) status.Text = $"「{upload.Name}」发送失败：{error.Message}";
+                    transferLabel.Text = $"「{upload.Name}」发送失败";
+                }
+                finally
+                {
+                    transferBar.Style = ProgressBarStyle.Continuous;
+                }
+            }
+        }
+        finally
+        {
+            transferring = false;
+            transferCts.Dispose();
+            transferCts = null;
+            if (!closing) RefreshControls();
+        }
+    }
+
+    private void ShowTransferProgress(TransferProgress p, TransferMeter meter, string subject)
+    {
+        transferBar.Visible = true;
+        transferBar.Style = ProgressBarStyle.Continuous;
+        if (p.Total > 0) transferBar.Value = (int)Math.Clamp(p.Done * 1000 / p.Total, 0, 1000);
+        string amount = p.Total > 0 ? $"{FormatBytes(p.Done)} / {FormatBytes(p.Total)}" : FormatBytes(p.Done);
+        string percent = p.Total > 0 ? $" {p.Done * 100 / p.Total}%" : "";
+        string speed = p.Stage is "正在发送" or "正在接收" && meter.Rate(p.Done) is { } rate and > 0 ? $" · {FormatBytes((long)rate)}/s" : "";
+        transferLabel.Text = $"{p.Stage}{subject}{percent} · {amount}{speed}";
+    }
+
+    private static string FormatBytes(long bytes) => bytes switch
+    {
+        >= 1L << 30 => $"{bytes / (double)(1L << 30):0.00} GB",
+        >= 1L << 20 => $"{bytes / (double)(1L << 20):0.0} MB",
+        >= 1L << 10 => $"{bytes / 1024.0:0} KB",
+        _ => $"{bytes} B"
+    };
+
+    /// <summary>Smoothed transfer rate over the last few seconds.</summary>
+    private sealed class TransferMeter
+    {
+        private readonly Queue<(long Tick, long Bytes)> samples = new();
+
+        internal double? Rate(long bytes)
+        {
+            long now = Environment.TickCount64;
+            if (samples.Count > 0 && bytes < samples.Last().Bytes) samples.Clear();
+            samples.Enqueue((now, bytes));
+            while (samples.Count > 2 && now - samples.Peek().Tick > 5000) samples.Dequeue();
+            var first = samples.Peek();
+            return now - first.Tick < 500 ? null : (bytes - first.Bytes) * 1000.0 / (now - first.Tick);
+        }
+    }
+
+    private async Task ChangeSessionControls(bool? privacy = null, bool? block = null, bool? lockEnd = null)
+    {
+        if (activeOutgoingSession is not { } session || controlsRequestInFlight) return;
+        controlsRequestInFlight = true;
+        RefreshControls();
+        try
+        {
+            var controls = await client.SetSessionControls(session.Lease, privacy, block, lockEnd);
+            if (activeOutgoingSession?.Lease == session.Lease)
+            {
+                activeOutgoingSession = activeOutgoingSession with { Controls = controls };
+                ShowSessionControls(controls);
+            }
+            status.Text = privacy is { } p ? (p ? "已开启被控端隐私屏，对方屏幕将显示黑屏。" : "已关闭被控端隐私屏。")
+                : block is { } b ? (b ? "已屏蔽被控端本地键盘和鼠标。" : "已恢复被控端本地键鼠。")
+                : lockEnd is true ? "会话结束后将自动锁定被控端。" : "会话结束后不再锁定被控端。";
+        }
+        catch (Exception error)
+        {
+            if (activeOutgoingSession?.Lease == session.Lease) ShowSessionControls(activeOutgoingSession.Controls ?? new SessionControls());
+            if (!closing) status.Text = error.Message;
+        }
+        finally
+        {
+            controlsRequestInFlight = false;
+            if (!closing) RefreshControls();
+        }
+    }
+
+    private void ShowSessionControls(SessionControls controls)
+    {
+        updatingControlChecks = true;
+        try
+        {
+            privacyCheck.Checked = controls.PrivacyScreen;
+            blockInputCheck.Checked = controls.BlockInput;
+            lockOnEndCheck.Checked = controls.LockOnEnd;
+        }
+        finally { updatingControlChecks = false; }
+    }
+
+    private async Task LockRemoteNow()
+    {
+        if (activeOutgoingSession is not { } session) return;
+        await client.LockHost(session.Lease);
+        status.Text = "已发送锁屏指令，被控端将立即锁定。";
     }
 
     private async Task ReceiveLatestFileFromRemoteSession()
@@ -690,7 +1010,22 @@ internal sealed class DeskWindow : Form
         };
         if (save.ShowDialog(this) != DialogResult.OK) return;
         status.Text = $"正在下载并校验「{remote.Name}」…";
-        await client.DownloadSessionFile(activeOutgoingSession.Lease, remote.Id, save.FileName);
+        var meter = new TransferMeter();
+        var progress = new Progress<TransferProgress>(p =>
+        {
+            if (!closing) ShowTransferProgress(p, meter, $"「{remote.Name}」");
+        });
+        transferBar.Visible = true;
+        try
+        {
+            await client.DownloadSessionFile(activeOutgoingSession.Lease, remote.Id, save.FileName, progress: progress,
+                token: adaptCts?.Token ?? default);
+        }
+        finally
+        {
+            if (!transferring && pendingUpload is null) transferBar.Visible = false;
+        }
+        transferLabel.Text = $"已接收「{remote.Name}」";
         status.Text = $"已保存并校验远端文件：{save.FileName}";
     }
 
@@ -1126,12 +1461,13 @@ internal sealed class DeskWindow : Form
         ApplyLocalDeviceSnapshot(info);
     }
 
-    private void ApplyLocalDeviceSnapshot(LocalDeviceInfo info)
+    private void ApplyLocalDeviceSnapshot(LocalDeviceInfo info, SessionControls? pushedControls = null)
     {
         if (closing) return;
         ownCode.Text = info.Code;
         pendingHostSession = info.PendingSession;
         activeHostSession = info.ActiveSession;
+        sessionGuard.Update(info.ActiveSession, pushedControls);
 
         if (pendingHostSession is { } pending)
         {
@@ -1153,7 +1489,9 @@ internal sealed class DeskWindow : Form
 
         if (activeHostSession is { } active)
         {
-            activeHostLabel.Text = $"此电脑正在被远程控制：{active.DisplayCaller}";
+            activeHostLabel.Text = sessionGuard.Status is { } guardStatus
+                ? $"此电脑正在被远程控制：{active.DisplayCaller}\n{guardStatus}"
+                : $"此电脑正在被远程控制：{active.DisplayCaller}";
             activeHostBar.Visible = true;
             trayDisconnectHostItem.Visible = true;
             string tip = $"Desk Remote · 正在被 {active.DisplayCaller} 远控";
@@ -1396,6 +1734,9 @@ internal sealed class DeskWindow : Form
     {
         activeOutgoingSession = session;
         lastClipboardSeq = 0;
+        ShowSessionControls(session.Controls ?? new SessionControls());
+        transferLabel.Text = "可将文件拖到此窗口发送给远端";
+        transferBar.Value = 0;
         updatingDisplayCombo = true;
         try
         {
@@ -1430,7 +1771,8 @@ internal sealed class DeskWindow : Form
         status.Text = "建立组网通道";
         await streaming.Join(forController: true);
         status.Text = "验证设备访问权限";
-        var session = await client.Acquire(deviceID, remoteCode, remotePassword, quality: SelectedQuality);
+        sessionQuality = SelectedQuality;
+        var session = await client.Acquire(deviceID, remoteCode, remotePassword, quality: sessionQuality);
         stopStream = new CancellationTokenSource();
         try
         {
@@ -1452,9 +1794,12 @@ internal sealed class DeskWindow : Form
                     RefreshControls();
                 }
             }
-            player = await streaming.OpenStream(session, SelectedQuality, stage => status.Text = stage);
+            player = await streaming.OpenStream(session, sessionQuality, stage => status.Text = stage);
             ConfigureActiveSessionToolbar(session);
+            adaptCts = new CancellationTokenSource();
             _ = MonitorStream(player, session.Lease, stopStream);
+            _ = AdaptStream(session, adaptCts.Token);
+            ShowStreamInfo();
             status.Text = streaming.LastProfile is { } profile && streaming.LastPath is { } path
                 ? $"远控会话已启动 · {StreamProfiles.Describe(profile, path)}"
                 : "远控会话已启动";
@@ -1480,30 +1825,194 @@ internal sealed class DeskWindow : Form
 
     private async Task MonitorStream(Process process, string lease, CancellationTokenSource stop)
     {
+        Process current = process;
         try
         {
-            var exit = process.WaitForExitAsync(stop.Token);
-            while (await Task.WhenAny(exit, Task.Delay(TimeSpan.FromSeconds(12), stop.Token)) != exit)
+            while (true)
             {
-                stop.Token.ThrowIfCancellationRequested();
-                await client.Renew(lease);
+                var exit = current.WaitForExitAsync(stop.Token);
+                while (await Task.WhenAny(exit, Task.Delay(TimeSpan.FromSeconds(12), stop.Token)) != exit)
+                {
+                    stop.Token.ThrowIfCancellationRequested();
+                    await client.Renew(lease);
+                }
+                await exit;
+                // A mid-session profile switch stopped this player on purpose: follow the replacement.
+                if (playerRestart is { } restart)
+                {
+                    playerRestart = null;
+                    if (await restart is { } replacement && !stop.IsCancellationRequested)
+                    {
+                        current.Dispose();
+                        current = replacement;
+                        continue;
+                    }
+                }
+                break;
             }
-            await exit;
-            if (!closing && process.ExitCode != 0) status.Text = "串流播放器退出。请检查远端串流状态。";
+            if (!closing && current.ExitCode != 0) status.Text = "串流播放器退出。请检查远端串流状态。";
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (Exception exception) { if (!closing) status.Text = $"会话已断开：{exception.Message}"; }
         finally
         {
-            if (!process.HasExited) process.Kill();
-            process.Dispose();
+            adaptCts?.Cancel();
+            adaptCts?.Dispose();
+            adaptCts = null;
+            transferCts?.Cancel();
+            uploadQueue.Clear();
+            pendingUpload = null;
+            KillQuietly(current);
+            if (player is { } other && other != current) KillQuietly(other);
             player = null;
+            playerRestart = null;
+            streamInfoLabel.Text = "";
             activeOutgoingSession = null;
             stop.Dispose();
             stopStream = null;
             try { await client.Release(lease); } catch { }
             if (closeAfterRelease) Close();
             else if (!closing) RefreshControls();
+        }
+    }
+
+    private static void KillQuietly(Process process)
+    {
+        try { if (!process.HasExited) process.Kill(); }
+        catch (InvalidOperationException) { }
+        catch (System.ComponentModel.Win32Exception) { }
+        process.Dispose();
+    }
+
+    private void ShowStreamInfo()
+    {
+        streamInfoLabel.Text = streaming.LastProfile is { } profile && streaming.LastPath is { } path
+            ? $"线路：{StreamProfiles.Describe(profile, path)} · {profile.BitrateKbps / 1000.0:0.#} Mbps"
+            : "";
+    }
+
+    /// <summary>
+    /// Mid-session adaptation: every 15 s probe the mesh path off the UI thread; when the path class (direct/relay)
+    /// differs from the running one on two consecutive probes, report it and, if the server recommends a different
+    /// profile, restart Moonlight with it. The initial path is reported once right after launch.
+    /// </summary>
+    private async Task AdaptStream(StreamLease session, CancellationToken token)
+    {
+        string address = session.Address!;
+        string? running = streaming.LastPath?.Kind;
+        string? candidate = null;
+        int streak = 0;
+        try
+        {
+            if (running is not null) await ReportPath(session, streaming.LastPath!, token);
+            while (!token.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(15), token);
+                var path = await Task.Run(() => Streaming.ProbePath(address), token);
+                token.ThrowIfCancellationRequested();
+                if (path.Kind is not { } kind)
+                {
+                    // No pong at all: inconclusive, never switch on it.
+                    candidate = null;
+                    streak = 0;
+                    continue;
+                }
+                if (running is null)
+                {
+                    running = kind;
+                    await ReportPath(session, path, token);
+                    continue;
+                }
+                if (kind == running)
+                {
+                    candidate = null;
+                    streak = 0;
+                    if (streaming.LastProfile is not null && player is not null) UpdateRunningPath(path);
+                    continue;
+                }
+                streak = kind == candidate ? streak + 1 : 1;
+                candidate = kind;
+                if (streak < 2) continue;
+                candidate = null;
+                streak = 0;
+                running = kind;
+                var recommended = await ReportPath(session, path, token);
+                if (recommended is null || streaming.LastProfile is not { } current) continue;
+                if (!StreamProfiles.Differs(current, recommended))
+                {
+                    UpdateRunningPath(path);
+                    status.Text = $"网络线路已切换为{(path.Direct ? "直连" : "中继")}，画质保持不变。";
+                    continue;
+                }
+                // A fixed quality chosen by the user caps the stream: never restart to go above it.
+                if (sessionQuality != "auto" && StreamProfiles.TierHeight(sessionQuality) is { } cap && recommended.Height > cap &&
+                    current.Height <= cap)
+                {
+                    UpdateRunningPath(path);
+                    continue;
+                }
+                if (DateTimeOffset.UtcNow - lastPlayerRestart < TimeSpan.FromSeconds(45)) continue;
+                await RestartPlayer(session, recommended, path);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (ObjectDisposedException) { }
+    }
+
+    private void UpdateRunningPath(NetworkPath path)
+    {
+        if (streaming.LastProfile is { } profile)
+        {
+            streamInfoLabel.Text = $"线路：{StreamProfiles.Describe(profile, path)} · {profile.BitrateKbps / 1000.0:0.#} Mbps";
+        }
+    }
+
+    /// <summary>Reports the path; returns the recommended profile (local fallback for servers without the endpoint).</summary>
+    private async Task<StreamProfile?> ReportPath(StreamLease session, NetworkPath path, CancellationToken token)
+    {
+        try
+        {
+            var profile = await client.ReportStreamPath(session.Lease, path.Kind ?? "relay", streaming.LastProfile?.Tier,
+                path.LatencyMs, sessionQuality);
+            token.ThrowIfCancellationRequested();
+            return profile ?? StreamProfiles.Choose(session.Stream, sessionQuality, path.Direct);
+        }
+        catch (DeskApiException error) when (error.StatusCode == 404)
+        {
+            return StreamProfiles.Choose(session.Stream, sessionQuality, path.Direct);
+        }
+        catch (Exception error) when (error is DeskApiException or HttpRequestException or TaskCanceledException
+            && !token.IsCancellationRequested)
+        {
+            // Transient: try again on the next probe.
+            return null;
+        }
+    }
+
+    private async Task RestartPlayer(StreamLease session, StreamProfile profile, NetworkPath path)
+    {
+        if (player is not { HasExited: false } old || playerRestart is not null) return;
+        var done = new TaskCompletionSource<Process?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        playerRestart = done.Task;
+        lastPlayerRestart = DateTimeOffset.UtcNow;
+        Process? next = null;
+        try
+        {
+            status.Text = $"网络线路变化，正在按 {StreamProfiles.Describe(profile, path)} 重新打开远程画面…";
+            try { old.Kill(); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
+            next = await streaming.Relaunch(session.Address!, profile, path);
+            player = next;
+            ShowStreamInfo();
+            status.Text = $"已自适应切换画质 · {StreamProfiles.Describe(profile, path)}";
+        }
+        catch (Exception error)
+        {
+            if (!closing) status.Text = $"切换画质失败：{error.Message}";
+        }
+        finally
+        {
+            done.SetResult(next);
+            if (!closing) RefreshControls();
         }
     }
 

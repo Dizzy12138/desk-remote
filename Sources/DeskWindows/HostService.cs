@@ -362,7 +362,7 @@ internal static class HostService
                             // Received files are for the person at the console: readable by interactive users only.
                             MachineSecurity.EnsurePrivateDirectory(transfers, interactiveRead: true);
                             string target = Path.Combine(transfers, safeName);
-                            try { await client.DownloadSessionFile(lease, fileId, target, asHost: true); }
+                            try { await client.DownloadSessionFile(lease, fileId, target, asHost: true, token: token); }
                             catch (Exception ex) { LogService($"File receive failed: {ex.Message}"); }
                         }
                     },

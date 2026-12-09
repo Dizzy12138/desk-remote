@@ -1,0 +1,177 @@
+package com.deskremote.core
+
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.URLDecoder
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+
+sealed interface DownloadProgress {
+    data class Receiving(val bytes: Long, val total: Long?) : DownloadProgress
+    data class Retrying(val attempt: Int, val delayMs: Long, val cause: Throwable) : DownloadProgress
+    data object Verifying : DownloadProgress
+}
+
+/**
+ * Resumable download of a session file (`GET /v1/sessions/:id/files/:fileId`):
+ * writes to `<target>.part`, resumes with `Range: bytes=<partLength>-` (206 + `Content-Range`), retries with
+ * backoff on interruptions, then verifies `X-Desk-SHA256` before renaming to [target].
+ */
+class ResumableDownloader(
+    private val api: ControllerApi,
+    private val retry: RetryPolicy = RetryPolicy(),
+    private val sleeper: Sleeper = Sleeper.Real,
+) {
+    fun download(
+        lease: String,
+        fileId: String,
+        target: File,
+        expectedSha256: String? = null,
+        onProgress: (DownloadProgress) -> Unit = {},
+        cancelled: () -> Boolean = { false },
+    ): File {
+        val part = partFile(target)
+        part.parentFile?.mkdirs()
+        var failures = 0
+        var announcedSha: String? = expectedSha256?.lowercase()
+        var total: Long? = null
+        while (true) {
+            if (cancelled()) throw CancelledException()
+            val start = if (part.exists()) part.length() else 0L
+            try {
+                api.openDownload(lease, fileId, start).use { response ->
+                    response.header("X-Desk-SHA256")?.lowercase()?.let { header ->
+                        if (announcedSha != null && announcedSha != header) {
+                            // The file behind this id changed: never splice two different files together.
+                            part.delete()
+                            throw ChecksumMismatchException(announcedSha!!, header)
+                        }
+                        announcedSha = header
+                    }
+                    when (response.code) {
+                        416 -> {
+                            val size = parseTotal(response.header("Content-Range"))
+                            if (size != null && size == start) {
+                                total = size // the .part file is already complete
+                            } else {
+                                part.delete()
+                                throw IOException("续传位置无效，重新下载")
+                            }
+                        }
+                        206 -> {
+                            val range = parseContentRange(response.header("Content-Range"))
+                                ?: throw IOException("服务器返回了无效的 Content-Range")
+                            if (range.first != start) {
+                                throw IOException("服务器返回的续传位置与本地不一致")
+                            }
+                            total = range.third
+                            append(response.body!!.byteStream(), part, append = true, start, total, onProgress, cancelled)
+                        }
+                        else -> {
+                            // 200: the whole file (server ignored or we sent no Range).
+                            total = response.body?.contentLength()?.takeIf { it >= 0 }
+                            append(response.body!!.byteStream(), part, append = false, 0, total, onProgress, cancelled)
+                        }
+                    }
+                }
+                val size = total
+                if (size != null && part.length() < size) throw IOException("连接中断，已下载 ${part.length()}/$size")
+                if (size != null && part.length() > size) {
+                    part.delete()
+                    throw IOException("本地分片大于文件大小，重新下载")
+                }
+                onProgress(DownloadProgress.Verifying)
+                val expected = announcedSha
+                if (expected != null) {
+                    val actual = sha256File(part)
+                    if (actual != expected) {
+                        part.delete()
+                        throw ChecksumMismatchException(expected, actual)
+                    }
+                }
+                moveIntoPlace(part, target)
+                return target
+            } catch (e: Exception) {
+                if (!RetryPolicy.isRetryable(e)) throw e
+                // Bytes arrived before the interruption: that is progress, so start counting failures afresh.
+                if (part.exists() && part.length() > start) failures = 0
+                failures += 1
+                if (failures >= retry.maxAttempts) throw e
+                val delay = retry.delayFor(failures)
+                onProgress(DownloadProgress.Retrying(failures, delay, e))
+                sleeper.sleep(delay)
+            }
+        }
+    }
+
+    private fun append(
+        input: java.io.InputStream,
+        part: File,
+        append: Boolean,
+        start: Long,
+        total: Long?,
+        onProgress: (DownloadProgress) -> Unit,
+        cancelled: () -> Boolean,
+    ) {
+        FileOutputStream(part, append).use { out ->
+            val buffer = ByteArray(256 * 1024)
+            var written = start
+            input.use {
+                while (true) {
+                    if (cancelled()) throw CancelledException()
+                    val read = it.read(buffer)
+                    if (read == -1) break
+                    out.write(buffer, 0, read)
+                    written += read
+                    onProgress(DownloadProgress.Receiving(written, total))
+                }
+            }
+            out.fd.sync()
+        }
+    }
+
+    companion object {
+        fun partFile(target: File): File = File(target.path + ".part")
+
+        /** `bytes 100-199/1000` → (100, 199, 1000). */
+        fun parseContentRange(header: String?): Triple<Long, Long, Long>? {
+            val match = Regex("^bytes (\\d+)-(\\d+)/(\\d+)$").find(header?.trim() ?: return null) ?: return null
+            val (a, b, c) = match.destructured
+            return Triple(a.toLong(), b.toLong(), c.toLong())
+        }
+
+        /** `bytes STAR/1000` (416 response) → 1000. */
+        fun parseTotal(header: String?): Long? {
+            val text = header?.trim() ?: return null
+            return Regex("/(\\d+)$").find(text)?.groupValues?.get(1)?.toLongOrNull()
+        }
+
+        fun decodeFileName(header: String?): String? =
+            header?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+
+        fun sha256File(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { input ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            return digest.digest().toHex()
+        }
+
+        private fun moveIntoPlace(part: File, target: File) {
+            try {
+                Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        }
+    }
+}

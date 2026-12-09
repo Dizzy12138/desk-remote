@@ -1,5 +1,7 @@
 import Foundation
 
+#if os(macOS)
+// `Process` and the bundled tailscale/Moonlight helpers only exist on macOS; iOS builds use the API client alone.
 public enum MacTools {
     public static func application(_ name: String) -> URL? {
         let bundleVendor = Bundle.main.resourceURL?.appending(path: "Vendor")
@@ -129,6 +131,8 @@ public enum ManagedNetwork {
         enum CodingKeys: String, CodingKey { case rawTags = "Tags", rawAddresses = "TailscaleIPs" }
     }
 }
+
+#endif
 
 /// Hardening helpers for the 0600 local state files (agent.json / controller.json) that hold device
 /// credentials and operator keys. They are deliberately file based: the legacy Keychain prompts after

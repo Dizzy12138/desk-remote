@@ -44,7 +44,38 @@ internal record DisplayInfo(int Index, string? Name, int Width, int Height, bool
     }
 }
 
-internal record SessionCapabilities(bool Clipboard = true, bool FileTransfer = true, int MaxFileTransferMb = 50);
+internal record SessionCapabilities(
+    bool Clipboard = true,
+    bool FileTransfer = true,
+    int MaxFileTransferMb = 50,
+    // Absent on servers that predate session controls: treat as not allowed.
+    bool PrivacyScreen = false,
+    bool RemoteLock = false,
+    bool ResumableUpload = false);
+
+/// <summary>Per-session host controls set by the controller (privacy screen, local input blocking, lock on end).</summary>
+internal record SessionControls(bool PrivacyScreen = false, bool BlockInput = false, bool LockOnEnd = false)
+{
+    internal bool AnyActive => PrivacyScreen || BlockInput;
+}
+
+/// <summary>Progress of a file transfer: bytes done of total and the current stage text.</summary>
+internal readonly record struct TransferProgress(long Done, long Total, string Stage);
+
+/// <summary>
+/// State of a resumable upload kept by the UI so a transfer that ran out of retries can be continued later from the
+/// offset the server already holds.
+/// </summary>
+internal sealed class PendingUpload(string lease, string filePath)
+{
+    internal string Lease { get; } = lease;
+    internal string FilePath { get; } = filePath;
+    internal string Name => Path.GetFileName(FilePath);
+    internal string? UploadId { get; set; }
+    internal string? Sha256 { get; set; }
+    internal long Size { get; set; }
+    internal DateTime LastWriteUtc { get; set; }
+}
 internal record ClipboardState(int Sequence, string? Direction, string? Text, bool Unchanged = false);
 internal record TransferredFile(string Id, string Direction, string Name, long Size, string Sha256, long CreatedAt);
 
@@ -68,7 +99,8 @@ internal record StreamLease(
     int DisplayIndex = 0,
     DisplayInfo[]? Displays = null,
     SessionCapabilities? Capabilities = null,
-    StreamNegotiation? Stream = null
+    StreamNegotiation? Stream = null,
+    SessionControls? Controls = null
 );
 
 /// <summary>One rung of the stream quality ladder negotiated by the server.</summary>
@@ -88,7 +120,8 @@ internal record HostSessionInfo(
     string Method,
     long? Expires,
     long? StartedAt,
-    int DisplayIndex = 0
+    int DisplayIndex = 0,
+    SessionControls? Controls = null
 )
 {
     internal string DisplayCaller =>
@@ -124,7 +157,8 @@ internal record HostEventEnvelope(
     int? Sequence = null,
     string? Direction = null,
     string? FileId = null,
-    string? Name = null
+    string? Name = null,
+    SessionControls? Controls = null
 );
 
 internal static class EnrollmentLink
@@ -718,54 +752,357 @@ internal sealed class DeskClient
         return payload.Deserialize<TransferredFile>(Json) ?? throw new InvalidDataException("文件上传响应无效。");
     }
 
-    internal async Task DownloadSessionFile(string lease, string fileId, string targetPath, bool asHost = false)
-    {
-        string origin = asHost
-            ? (HostOrigin ?? throw new InvalidOperationException("本机尚未登记。"))
-            : (ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"));
-        string key = asHost
-            ? (Local?.DeviceKey ?? throw new InvalidOperationException("本机尚未登记。"))
-            : (Local?.ControllerKey ?? throw new InvalidOperationException("请先登录控制端账号。"));
+    private const int MaxTransferAttempts = 10;
+    private const int PreferredChunkBytes = 8 * 1024 * 1024;
 
-        using var request = new HttpRequestMessage(HttpMethod.Get,
-            new Uri(SecureServer(origin), $"v1/sessions/{Guid.Parse(lease):D}/files/{Guid.Parse(fileId):D}"));
+    private (string Origin, string Key) Endpoint(bool asHost) => asHost
+        ? (HostOrigin ?? throw new InvalidOperationException("本机尚未登记。"),
+            Local?.DeviceKey ?? throw new InvalidOperationException("本机尚未登记。"))
+        : (ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"),
+            Local?.ControllerKey ?? throw new InvalidOperationException("请先登录控制端账号。"));
+
+    private static HttpRequestMessage NewRequest(HttpMethod method, string origin, string route, string key)
+    {
+        var request = new HttpRequestMessage(method, new Uri(SecureServer(origin), route));
         request.Headers.TryAddWithoutValidation("X-Desk-Client-Platform", ClientPlatform);
         request.Headers.TryAddWithoutValidation("X-Desk-Client-Version", Installation.Revision);
         request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        return request;
+    }
 
-        using var response = await StreamHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+    private static async Task<JsonElement> ReadPayload(HttpResponseMessage response, CancellationToken token)
+    {
+        string text = await response.Content.ReadAsStringAsync(token);
+        if (string.IsNullOrWhiteSpace(text)) return default;
+        try { return JsonSerializer.Deserialize<JsonElement>(text, Json); }
+        catch (JsonException) { return default; }
+    }
+
+    private static DeskApiException ApiError(HttpResponseMessage response, JsonElement payload, string fallback)
+    {
+        string? code = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("code", out var c) ? c.GetString() : null;
+        string text = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("message", out var m) && m.GetString() is { } msg
+            ? msg : fallback;
+        return new DeskApiException(text, (int)response.StatusCode, code);
+    }
+
+    /// <summary>JSON request with cancellation, used by the transfer paths (the shared helper has no token).</summary>
+    private static async Task<JsonElement> SendJson(string origin, string key, HttpMethod method, string route, object? body,
+        CancellationToken token)
+    {
+        using var request = NewRequest(method, origin, route, key);
+        if (body is not null) request.Content = JsonContent.Create(body, options: Json);
+        using var response = await Http.SendAsync(request, token);
+        var payload = await ReadPayload(response, token);
         if (!response.IsSuccessStatusCode)
+            throw ApiError(response, payload, $"管理服务返回 HTTP {(int)response.StatusCode}。");
+        return payload;
+    }
+
+    /// <summary>
+    /// Network failures, timeouts and server-side (5xx / 408 / 429) errors are worth retrying; anything the server
+    /// rejected on purpose (403 policy, 404 gone, 413 too large, checksum mismatch) is not.
+    /// </summary>
+    private static bool Transient(Exception error, CancellationToken token) =>
+        !token.IsCancellationRequested && error switch
         {
-            throw new DeskApiException($"文件下载失败（HTTP {(int)response.StatusCode}）。", (int)response.StatusCode);
+            TransferInterruptedException => false,
+            DeskApiException api => api.StatusCode >= 500 || api.StatusCode is 408 or 429,
+            HttpRequestException or IOException or TimeoutException or OperationCanceledException => true,
+            _ => false
+        };
+
+    private static TimeSpan Backoff(int attempt) =>
+        TimeSpan.FromMilliseconds(Math.Min(30_000, 1000 * Math.Pow(2, Math.Max(0, attempt - 1))) + Random.Shared.Next(0, 400));
+
+    private static async Task<string> HashFile(string path, long size, IProgress<TransferProgress>? progress, CancellationToken token)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true);
+        byte[] buffer = new byte[1 << 20];
+        long done = 0;
+        long lastReport = Environment.TickCount64;
+        int read;
+        while ((read = await input.ReadAsync(buffer, token)) > 0)
+        {
+            hash.AppendData(buffer, 0, read);
+            done += read;
+            if (Environment.TickCount64 - lastReport > 250)
+            {
+                lastReport = Environment.TickCount64;
+                progress?.Report(new TransferProgress(done, size, "正在计算 SHA-256 校验值"));
+            }
+        }
+        return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
+    }
+
+    /// <summary>
+    /// Large-file upload in 8 MiB chunks (<c>POST/PUT/GET /v1/sessions/:id/uploads</c>). Each chunk is retried with
+    /// exponential backoff; after a network error the server's committed offset is queried and the upload continues
+    /// from there, and a 409 offset mismatch resumes from the offset the server returns. When the retries run out a
+    /// <see cref="TransferInterruptedException"/> is thrown and <paramref name="upload"/> keeps the upload id, so
+    /// calling this again with the same object continues where it stopped.
+    /// </summary>
+    internal async Task<TransferredFile> UploadSessionFileResumable(PendingUpload upload,
+        IProgress<TransferProgress>? progress = null, CancellationToken token = default, bool asHost = false)
+    {
+        var info = new FileInfo(upload.FilePath);
+        if (!info.Exists || info.Length == 0) throw new InvalidDataException("请选择有效的非空文件。");
+        var (origin, key) = Endpoint(asHost);
+        string uploads = $"v1/sessions/{Guid.Parse(upload.Lease):D}/uploads";
+
+        if (upload.Sha256 is not null && (info.Length != upload.Size || info.LastWriteTimeUtc != upload.LastWriteUtc))
+        {
+            // The file changed since the interrupted attempt: the bytes on the server no longer match it.
+            if (upload.UploadId is { } stale)
+            {
+                try { await SendJson(origin, key, HttpMethod.Delete, $"{uploads}/{Guid.Parse(stale):D}", null, token); }
+                catch (Exception error) when (error is DeskApiException or HttpRequestException or IOException
+                    or OperationCanceledException && !token.IsCancellationRequested) { }
+            }
+            upload.UploadId = null;
+            upload.Sha256 = null;
+        }
+        if (upload.Sha256 is null)
+        {
+            progress?.Report(new TransferProgress(0, info.Length, "正在计算 SHA-256 校验值"));
+            upload.Size = info.Length;
+            upload.LastWriteUtc = info.LastWriteTimeUtc;
+            upload.Sha256 = await HashFile(upload.FilePath, info.Length, progress, token);
         }
 
-        string? expectedSha = response.Headers.TryGetValues("X-Desk-SHA256", out var vals)
-            ? vals.FirstOrDefault()?.Trim().ToLowerInvariant()
-            : null;
+        long size = upload.Size;
+        long offset = 0;
+        int chunkLimit = PreferredChunkBytes;
+        int failures = 0;
+        while (true)
+        {
+            try
+            {
+                JsonElement state = upload.UploadId is null
+                    ? await SendJson(origin, key, HttpMethod.Post, uploads, new { name = upload.Name, size, sha256 = upload.Sha256 }, token)
+                    : await SendJson(origin, key, HttpMethod.Get, $"{uploads}/{Guid.Parse(upload.UploadId):D}", null, token);
+                upload.UploadId = state.GetProperty("id").GetString() ?? throw new InvalidDataException("上传任务响应无效。");
+                offset = state.GetProperty("offset").GetInt64();
+                if (state.TryGetProperty("chunkLimit", out var limit) && limit.TryGetInt32(out int serverLimit) && serverLimit > 0)
+                    chunkLimit = serverLimit;
+                break;
+            }
+            catch (Exception error) when (Transient(error, token))
+            {
+                if (++failures >= MaxTransferAttempts) throw Interrupted(upload, error);
+                progress?.Report(new TransferProgress(offset, size, $"网络异常，正在重试（{failures}/{MaxTransferAttempts}）"));
+                await Task.Delay(Backoff(failures), token);
+            }
+        }
 
-        Directory.CreateDirectory(Path.GetDirectoryName(targetPath)!);
-        string tempFile = targetPath + ".part";
-        try
+        string target = $"{uploads}/{Guid.Parse(upload.UploadId!):D}";
+        int chunkSize = Math.Clamp(Math.Min(chunkLimit, PreferredChunkBytes), 64 * 1024, PreferredChunkBytes);
+        byte[] buffer = new byte[chunkSize];
+        await using var file = new FileStream(upload.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true);
+        if (file.Length != size) throw new InvalidDataException("文件在发送过程中被修改，请重新发送。");
+        failures = 0;
+        int mismatches = 0;
+        while (true)
         {
-            await using (var input = await response.Content.ReadAsStreamAsync())
-            await using (var output = File.Create(tempFile))
+            token.ThrowIfCancellationRequested();
+            if (offset > size) throw new InvalidDataException("服务端续传偏移量超出文件大小，请重新发送。");
+            int length = (int)Math.Min(chunkSize, size - offset);
+            file.Position = offset;
+            await file.ReadExactlyAsync(buffer.AsMemory(0, length), token);
+            long chunkStart = offset;
+            try
             {
-                await input.CopyToAsync(output);
+                using var request = NewRequest(HttpMethod.Put, origin, target, key);
+                request.Headers.TryAddWithoutValidation("X-Desk-Offset", chunkStart.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                request.Content = new ChunkContent(buffer, length, sent =>
+                    progress?.Report(new TransferProgress(chunkStart + sent, size, "正在发送")));
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+                budget.CancelAfter(TimeSpan.FromMinutes(10));
+                using var response = await StreamHttp.SendAsync(request, budget.Token);
+                var payload = await ReadPayload(response, budget.Token);
+                if (response.StatusCode == HttpStatusCode.Conflict && payload.ValueKind == JsonValueKind.Object &&
+                    payload.TryGetProperty("offset", out var serverOffset) && serverOffset.TryGetInt64(out long resumeAt))
+                {
+                    // Another attempt already committed (part of) this chunk, or an earlier write was cut short.
+                    if (++mismatches > MaxTransferAttempts) throw Interrupted(upload, null);
+                    offset = resumeAt;
+                    continue;
+                }
+                if (!response.IsSuccessStatusCode)
+                {
+                    var error = ApiError(response, payload, $"文件上传失败（HTTP {(int)response.StatusCode}）。");
+                    if (!Transient(error, token)) upload.UploadId = null;
+                    throw error;
+                }
+                failures = 0;
+                mismatches = 0;
+                if (payload.TryGetProperty("complete", out var complete) && complete.GetBoolean())
+                {
+                    progress?.Report(new TransferProgress(size, size, "已完成"));
+                    return payload.Deserialize<TransferredFile>(Json) ?? throw new InvalidDataException("文件上传响应无效。");
+                }
+                offset = payload.GetProperty("offset").GetInt64();
             }
-            if (!string.IsNullOrEmpty(expectedSha))
+            catch (Exception error) when (Transient(error, token))
             {
-                await using var verifyStream = File.OpenRead(tempFile);
-                string actualSha = Convert.ToHexString(await SHA256.HashDataAsync(verifyStream)).ToLowerInvariant();
-                if (actualSha != expectedSha)
-                    throw new InvalidDataException("下载文件 SHA-256 校验不一致，已拒绝保存。");
+                if (++failures >= MaxTransferAttempts) throw Interrupted(upload, error);
+                progress?.Report(new TransferProgress(chunkStart, size, $"网络中断，正在续传（{failures}/{MaxTransferAttempts}）"));
+                await Task.Delay(Backoff(failures), token);
+                try
+                {
+                    var status = await SendJson(origin, key, HttpMethod.Get, target, null, token);
+                    offset = status.GetProperty("offset").GetInt64();
+                }
+                catch (Exception probe) when (Transient(probe, token))
+                {
+                    // Still offline: retry the same chunk; a 409 will correct the offset once the server is reachable.
+                }
             }
-            File.Move(tempFile, targetPath, overwrite: true);
         }
-        catch
+    }
+
+    private static TransferInterruptedException Interrupted(PendingUpload upload, Exception? cause) =>
+        new($"网络多次中断，「{upload.Name}」已暂停发送。网络恢复后可点「继续传输」从断点续传。", cause);
+
+    /// <summary>
+    /// Resumable download: bytes go to <c>&lt;target&gt;.part</c>, a retry asks for <c>Range: bytes=&lt;have&gt;-</c>,
+    /// and the finished file is checked against <c>X-Desk-SHA256</c> before it is renamed into place.
+    /// </summary>
+    internal async Task DownloadSessionFile(string lease, string fileId, string targetPath, bool asHost = false,
+        IProgress<TransferProgress>? progress = null, CancellationToken token = default)
+    {
+        var (origin, key) = Endpoint(asHost);
+        string route = $"v1/sessions/{Guid.Parse(lease):D}/files/{Guid.Parse(fileId):D}";
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(targetPath))!);
+        string part = targetPath + ".part";
+        int failures = 0;
+        bool restarted = false;
+        byte[] buffer = new byte[1 << 16];
+        while (true)
         {
-            try { File.Delete(tempFile); } catch { }
-            throw;
+            token.ThrowIfCancellationRequested();
+            long have = File.Exists(part) ? new FileInfo(part).Length : 0;
+            long received = 0;
+            try
+            {
+                using var request = NewRequest(HttpMethod.Get, origin, route, key);
+                if (have > 0) request.Headers.Range = new RangeHeaderValue(have, null);
+                using var response = await StreamHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
+                if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
+                {
+                    // The partial file does not fit the server copy (it changed or is already complete): start over.
+                    File.Delete(part);
+                    if (++failures >= MaxTransferAttempts) throw new InvalidDataException("无法续传下载文件，请重新接收。");
+                    continue;
+                }
+                if (!response.IsSuccessStatusCode)
+                {
+                    throw ApiError(response, await ReadPayload(response, token), $"文件下载失败（HTTP {(int)response.StatusCode}）。");
+                }
+                string? expectedSha = response.Headers.TryGetValues("X-Desk-SHA256", out var values)
+                    ? values.FirstOrDefault()?.Trim().ToLowerInvariant() : null;
+                bool append = response.StatusCode == HttpStatusCode.PartialContent && have > 0;
+                long total;
+                if (append)
+                {
+                    var range = response.Content.Headers.ContentRange;
+                    if (range?.From != have)
+                    {
+                        File.Delete(part);
+                        continue;
+                    }
+                    total = range.Length ?? -1;
+                }
+                else
+                {
+                    have = 0;
+                    total = response.Content.Headers.ContentLength ?? -1;
+                }
+
+                await using (var output = new FileStream(part, append ? FileMode.Append : FileMode.Create, FileAccess.Write,
+                    FileShare.None, 1 << 16, useAsync: true))
+                await using (var input = await response.Content.ReadAsStreamAsync(token))
+                {
+                    long lastReport = 0;
+                    while (true)
+                    {
+                        // The streaming client has no overall timeout; a stalled connection must still fail and resume.
+                        using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
+                        idle.CancelAfter(TimeSpan.FromSeconds(60));
+                        int read = await input.ReadAsync(buffer, idle.Token);
+                        if (read == 0) break;
+                        await output.WriteAsync(buffer.AsMemory(0, read), token);
+                        received += read;
+                        if (Environment.TickCount64 - lastReport > 250)
+                        {
+                            lastReport = Environment.TickCount64;
+                            progress?.Report(new TransferProgress(have + received, total, "正在接收"));
+                        }
+                    }
+                }
+                long final = have + received;
+                if (total >= 0 && final < total) throw new IOException("下载连接提前中断。");
+                if (!string.IsNullOrEmpty(expectedSha))
+                {
+                    progress?.Report(new TransferProgress(final, total, "正在校验 SHA-256"));
+                    string actualSha;
+                    await using (var verify = new FileStream(part, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true))
+                        actualSha = Convert.ToHexString(await SHA256.HashDataAsync(verify, token)).ToLowerInvariant();
+                    if (actualSha != expectedSha)
+                    {
+                        File.Delete(part);
+                        // A stale .part from another file of the same name can poison the resume once; retry clean.
+                        if (have > 0 && !restarted)
+                        {
+                            restarted = true;
+                            continue;
+                        }
+                        throw new InvalidDataException("下载文件 SHA-256 校验不一致，已拒绝保存。");
+                    }
+                }
+                File.Move(part, targetPath, overwrite: true);
+                progress?.Report(new TransferProgress(final, final, "已完成"));
+                return;
+            }
+            catch (Exception error) when (Transient(error, token))
+            {
+                if (received > 0) failures = 0;
+                if (++failures >= MaxTransferAttempts)
+                    throw new TransferInterruptedException("网络多次中断，已保留已下载部分，重新接收时将从断点续传。", error);
+                progress?.Report(new TransferProgress(have + received, -1, $"网络中断，正在续传（{failures}/{MaxTransferAttempts}）"));
+                await Task.Delay(Backoff(failures), token);
+            }
         }
+    }
+
+    /// <summary>Merges the given host controls into the session (<c>PUT /v1/sessions/:id/controls</c>).</summary>
+    internal async Task<SessionControls> SetSessionControls(string lease, bool? privacyScreen = null, bool? blockInput = null,
+        bool? lockOnEnd = null)
+    {
+        var body = new Dictionary<string, bool>();
+        if (privacyScreen is { } privacy) body["privacyScreen"] = privacy;
+        if (blockInput is { } block) body["blockInput"] = block;
+        if (lockOnEnd is { } lockEnd) body["lockOnEnd"] = lockEnd;
+        if (body.Count == 0) throw new ArgumentException("至少需要修改一项会话控制。");
+        var payload = await Control(HttpMethod.Put, $"v1/sessions/{Guid.Parse(lease):D}/controls", body);
+        return payload.GetProperty("controls").Deserialize<SessionControls>(Json) ?? new SessionControls();
+    }
+
+    /// <summary>Locks the host workstation now (<c>POST /v1/sessions/:id/lock</c>).</summary>
+    internal Task LockHost(string lease) => Control(HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/lock");
+
+    /// <summary>
+    /// Reports the measured mesh path and the running tier; returns the profile the server recommends for that path.
+    /// </summary>
+    internal async Task<StreamProfile?> ReportStreamPath(string lease, string path, string? tier, int? latencyMs, string quality)
+    {
+        var body = new Dictionary<string, object> { ["path"] = path, ["quality"] = quality };
+        if (!string.IsNullOrEmpty(tier)) body["tier"] = tier;
+        if (latencyMs is { } ms) body["latencyMs"] = Math.Clamp(ms, 0, 60_000);
+        var payload = await Control(HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/stream", body);
+        return payload.TryGetProperty("profile", out var profile) && profile.ValueKind == JsonValueKind.Object
+            ? profile.Deserialize<StreamProfile>(Json) : null;
     }
 
     internal async Task<StreamLease> PollSession(string lease) =>
@@ -1016,4 +1353,49 @@ internal sealed class DeskApiException(string message, int statusCode, string? c
 {
     internal int StatusCode { get; } = statusCode;
     internal string? Code { get; } = code;
+}
+
+/// <summary>A transfer ran out of retries; the partial state is kept so it can be resumed.</summary>
+internal sealed class TransferInterruptedException(string message, Exception? inner = null) : IOException(message, inner);
+
+/// <summary>Uploads one chunk from a shared buffer in 64 KiB writes, reporting bytes sent for progress.</summary>
+internal sealed class ChunkContent : HttpContent
+{
+    private readonly byte[] buffer;
+    private readonly int length;
+    private readonly Action<long> onProgress;
+
+    internal ChunkContent(byte[] buffer, int length, Action<long> onProgress)
+    {
+        this.buffer = buffer;
+        this.length = length;
+        this.onProgress = onProgress;
+        Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+    }
+
+    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
+        SerializeToStreamAsync(stream, context, CancellationToken.None);
+
+    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
+    {
+        const int slice = 1 << 16;
+        long lastReport = 0;
+        for (int sent = 0; sent < length;)
+        {
+            int count = Math.Min(slice, length - sent);
+            await stream.WriteAsync(buffer.AsMemory(sent, count), cancellationToken);
+            sent += count;
+            if (Environment.TickCount64 - lastReport > 250 || sent == length)
+            {
+                lastReport = Environment.TickCount64;
+                onProgress(sent);
+            }
+        }
+    }
+
+    protected override bool TryComputeLength(out long length)
+    {
+        length = this.length;
+        return true;
+    }
 }

@@ -422,8 +422,12 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
             var queue = await client.Host(HttpMethod.Get, "v1/pairing");
             job = queue.GetProperty("job").Deserialize<Pairing>(DeskClient.Json);
         }
-        if (job is null || job.Lease == lastPairing || !DeskClient.TailnetAddress(job.Source) ||
-            job.Pin.Length != 4 || !job.Pin.All(char.IsAsciiDigit)) return;
+        if (job is null || !DeskClient.TailnetAddress(job.Source) ||
+            job.Pin is not { Length: 4 } || !job.Pin.All(char.IsAsciiDigit)) return;
+        // Keyed on lease AND PIN: a mobile Moonlight generates its own PIN and the controller submits it later, so
+        // the same lease must be accepted again whenever its PIN changes.
+        string pairingKey = $"{job.Lease}:{job.Pin}";
+        if (pairingKey == lastPairing) return;
         using var expected = X509Certificate2.CreateFromPem(await File.ReadAllTextAsync(FileInHost("cert.pem")));
         using var http = new HttpClient(new HttpClientHandler
         {
@@ -443,7 +447,7 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
             pairing_id = matches[0].GetProperty("id").GetString(), pin = job.Pin, name = $"Desk Remote {job.Source}"
         });
         if (response.IsSuccessStatusCode && (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("status").GetBoolean())
-            lastPairing = job.Lease;
+            lastPairing = pairingKey;
     }
 
     internal async Task<Process> OpenStream(StreamLease session, string quality, Action<string> reportStage)
@@ -468,6 +472,20 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         LastProfile = profile;
         reportStage($"正在打开远程画面（{StreamProfiles.Describe(profile, path)}）");
         return DeskClient.Launch(MoonlightExe, StreamProfiles.MoonlightArguments(session.Address!, profile));
+    }
+
+    /// <summary>
+    /// Restarts the player with a new profile mid-session: asks the host to end the running stream (so it re-inits
+    /// capture at the new resolution) and launches Moonlight again. The caller has already stopped the old player.
+    /// </summary>
+    internal async Task<Process> Relaunch(string address, StreamProfile profile, NetworkPath path)
+    {
+        if (!DeskClient.TailnetAddress(address)) throw new InvalidDataException("串流会话缺少有效的组网地址。");
+        try { await DeskClient.Run(MoonlightExe, ["quit", address], 10); }
+        catch (Exception error) when (error is TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        LastPath = path;
+        LastProfile = profile;
+        return DeskClient.Launch(MoonlightExe, StreamProfiles.MoonlightArguments(address, profile));
     }
 
     /// <summary>Network path measured for the last stream (direct peer-to-peer or relayed) and its latency.</summary>
@@ -505,6 +523,12 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
 /// <summary>Result of a mesh ping: whether the path is direct, the DERP region when relayed, and round-trip time.</summary>
 internal sealed record NetworkPath(bool Direct, string? Relay, int? LatencyMs)
 {
+    /// <summary>
+    /// Path class reported to the server: <c>direct</c> or <c>relay</c>; null when the probe got no pong at all
+    /// (inconclusive, must not trigger a switch).
+    /// </summary>
+    internal string? Kind => Direct ? "direct" : Relay is not null || LatencyMs is not null ? "relay" : null;
+
     private static readonly System.Text.RegularExpressions.Regex Pong = new(
         @"pong from .* via (?<via>\S+(?:\([^)]*\))?)(?: in (?<ms>\d+(?:\.\d+)?)ms)?",
         System.Text.RegularExpressions.RegexOptions.CultureInvariant);
@@ -544,6 +568,17 @@ internal static class StreamProfiles
         var profile = Fallback[tier];
         return direct ? profile : profile with { BitrateKbps = Math.Min(profile.BitrateKbps, 12_000) };
     }
+
+    /// <summary>Height of a quality tier id such as <c>1440p60</c>; null for <c>auto</c> or unknown.</summary>
+    internal static int? TierHeight(string tier)
+    {
+        int p = tier.IndexOf('p');
+        return p > 0 && int.TryParse(tier.AsSpan(0, p), out int height) ? height : null;
+    }
+
+    /// <summary>True when two profiles would run the stream differently (codec is negotiated by Moonlight itself).</summary>
+    internal static bool Differs(StreamProfile a, StreamProfile b) =>
+        a.Width != b.Width || a.Height != b.Height || a.Fps != b.Fps || a.BitrateKbps != b.BitrateKbps;
 
     internal static string Describe(StreamProfile profile, NetworkPath path)
     {

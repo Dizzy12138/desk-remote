@@ -4,7 +4,11 @@ import Security
 
 public enum DeskClientInfo {
     public static let version = "1.0.0"
+    #if os(iOS)
+    public static let platform = "ios"
+    #else
     public static let platform = "macos"
+    #endif
     public static let bundleIdentifier = "com.deskremote.app"
 }
 
@@ -35,6 +39,37 @@ public struct DeskSessionCapabilities: Codable, Equatable, Sendable {
     public let clipboard: Bool
     public let fileTransfer: Bool
     public let maxFileTransferMb: Int
+    /// Organization allows the host privacy screen and local input blocking. Older servers omit the key and do
+    /// not implement session controls at all, so a missing key means "unavailable".
+    public let privacyScreen: Bool
+    /// Organization allows lock-now and lock-on-disconnect (missing on older servers: unavailable).
+    public let remoteLock: Bool
+    /// Server implements `/uploads` resumable transfers (missing on older servers: use the single-shot upload).
+    public let resumableUpload: Bool
+
+    public init(clipboard: Bool, fileTransfer: Bool, maxFileTransferMb: Int, privacyScreen: Bool = false,
+                remoteLock: Bool = false, resumableUpload: Bool = false) {
+        self.clipboard = clipboard
+        self.fileTransfer = fileTransfer
+        self.maxFileTransferMb = maxFileTransferMb
+        self.privacyScreen = privacyScreen
+        self.remoteLock = remoteLock
+        self.resumableUpload = resumableUpload
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case clipboard, fileTransfer, maxFileTransferMb, privacyScreen, remoteLock, resumableUpload
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        clipboard = try container.decodeIfPresent(Bool.self, forKey: .clipboard) ?? true
+        fileTransfer = try container.decodeIfPresent(Bool.self, forKey: .fileTransfer) ?? true
+        maxFileTransferMb = try container.decodeIfPresent(Int.self, forKey: .maxFileTransferMb) ?? 50
+        privacyScreen = try container.decodeIfPresent(Bool.self, forKey: .privacyScreen) ?? false
+        remoteLock = try container.decodeIfPresent(Bool.self, forKey: .remoteLock) ?? false
+        resumableUpload = try container.decodeIfPresent(Bool.self, forKey: .resumableUpload) ?? false
+    }
 }
 
 public struct DeskClipboardState: Decodable, Sendable {
@@ -92,6 +127,8 @@ public struct DeskHostSession: Codable, Equatable, Sendable {
     public let expires: Double?
     public let startedAt: Double?
     public let displayIndex: Int?
+    /// Privacy screen / input blocking / lock-on-end state; always complete on servers with session controls.
+    public let controls: DeskSessionControls?
 
     public var displayCaller: String {
         if controllerOrgName.isEmpty { return controllerName }
@@ -272,6 +309,10 @@ public struct DeskLease: Decodable, Sendable {
     public let capabilities: DeskSessionCapabilities?
     /// Server-negotiated stream profiles (absent on older servers).
     public let stream: DeskStreamNegotiation?
+    /// Current session controls (active sessions on servers with session controls).
+    public let controls: DeskSessionControls?
+    /// Last mesh path the controller reported: `direct`, `relay` or `local`.
+    public let streamPath: String?
 
     public var isPending: Bool { state == "pending" }
 }
@@ -537,6 +578,10 @@ public struct DeskHostEventPayload: Decodable, Sendable {
     public let direction: String?
     public let fileId: String?
     public let name: String?
+    public let size: Int?
+    public let sha256: String?
+    /// Full controls carried by `controls-changed` events (the snapshot's active session has them too).
+    public let controls: DeskSessionControls?
     public let localDevice: DeskLocalDevice
     public let pairingJob: PairingJob?
 }
@@ -559,15 +604,15 @@ public struct DeskAPI: Sendable {
         return URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
-    private static let streamSession: URLSession = {
+    static let streamSession: URLSession = {
         let settings = URLSessionConfiguration.ephemeral
         settings.timeoutIntervalForRequest = 60
         settings.timeoutIntervalForResource = 86_400
         return URLSession(configuration: settings, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
-    private let baseURL: URL
-    private let key: String
+    let baseURL: URL
+    let key: String
 
     public init(server: String, key: String = "") throws {
         guard let parts = URLComponents(string: server), let host = parts.host, !host.isEmpty,
@@ -991,13 +1036,13 @@ public struct DeskAPI: Sendable {
         return xml.contains("<hostname>") && xml.contains("<appversion>")
     }
 
-    private func request<T: Decodable>(
+    func request<T: Decodable>(
         _ path: String, method: String = "GET", body: [String: any Sendable]? = nil
     ) async throws -> T {
         try await requestURL(baseURL.appending(path: path), method: method, body: body)
     }
 
-    private func requestURL<T: Decodable>(
+    func requestURL<T: Decodable>(
         _ url: URL, method: String = "GET", body: [String: any Sendable]? = nil
     ) async throws -> T {
         var request = URLRequest(url: url)
@@ -1029,8 +1074,8 @@ private struct Enrollment: Decodable { let id: String }
 private struct NetworkStatus: Decodable { let managed: Bool }
 private struct PairingQueue: Decodable { let job: PairingJob? }
 private struct ControllerStatus: Decodable { let state: String }
-private struct OK: Decodable { let ok: Bool }
-private struct ServerMessage: Decodable { let code: String?; let message: String }
+struct OK: Decodable { let ok: Bool }
+struct ServerMessage: Decodable { let code: String?; let message: String }
 
 public func isPrivateIPv4(_ address: String) -> Bool {
     let parts = address.split(separator: ".", omittingEmptySubsequences: false)
