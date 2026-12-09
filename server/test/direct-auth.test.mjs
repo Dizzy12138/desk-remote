@@ -27,6 +27,15 @@ test('direct phone and email registration, login without organization slug, and 
   assert.equal(noSms.status, 503);
   assert.equal(noSms.data.code, 'SMS_NOT_CONFIGURED');
 
+  // Unregistered phone or email returns 404 ACCOUNT_NOT_FOUND with clear registration guidance
+  const notRegPhone = await request('POST', '/v1/auth/direct/login', null, {
+    account: '13800138000',
+    password: 'StrongPassword#2026',
+  });
+  assert.equal(notRegPhone.status, 404);
+  assert.equal(notRegPhone.data.code, 'ACCOUNT_NOT_FOUND');
+  assert.match(notRegPhone.data.message, /尚未注册/);
+
   // 1. Direct phone registration from native desktop client (auto-creates personal workspace, controller & host bind ticket)
   const phoneReg = await request('POST', '/v1/auth/direct/register', null, {
     account: '13800138000',

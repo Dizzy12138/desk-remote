@@ -850,9 +850,18 @@ internal sealed class DeskWindow : Form
                 dialog.Close();
             };
 
+            var switchModeBtn = new Button { AutoSize = true, Visible = false };
+            switchModeBtn.Click += (_, _) =>
+            {
+                if (loginRadio.Checked) registerRadio.Checked = true;
+                else loginRadio.Checked = true;
+                switchModeBtn.Visible = false;
+            };
+
             submitBtn.Click += async (_, _) =>
             {
                 errorLabel.Visible = false;
+                switchModeBtn.Visible = false;
                 string rawServer = string.IsNullOrWhiteSpace(serverBox.Text) ? DeskClient.OfficialServer : serverBox.Text.Trim();
                 string rawAccount = accountBox.Text.Trim();
                 string rawPassword = passwordBox.Text;
@@ -900,6 +909,16 @@ internal sealed class DeskWindow : Form
                 {
                     if (apiEx.Code == "TOTP_REQUIRED") totpBox.Visible = true;
                     if (apiEx.Code == "MULTIPLE_ORGANIZATIONS") orgBox.Visible = true;
+                    if (apiEx.Code == "ACCOUNT_NOT_FOUND")
+                    {
+                        switchModeBtn.Text = "去免费注册";
+                        switchModeBtn.Visible = true;
+                    }
+                    else if (apiEx.Code == "ACCOUNT_EXISTS")
+                    {
+                        switchModeBtn.Text = "去账号登录";
+                        switchModeBtn.Visible = true;
+                    }
                     errorLabel.Text = apiEx.Message;
                     errorLabel.Visible = true;
                 }
@@ -935,6 +954,7 @@ internal sealed class DeskWindow : Form
             root.Controls.Add(orgBox);
             root.Controls.Add(bindHostCheck);
             root.Controls.Add(errorLabel);
+            root.Controls.Add(switchModeBtn);
             root.Controls.Add(Row(submitBtn, advancedToggle, cancelBtn));
             root.Controls.Add(advancedPanel);
 

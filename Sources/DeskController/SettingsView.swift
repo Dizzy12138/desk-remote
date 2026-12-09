@@ -44,6 +44,7 @@ struct SettingsView: View {
     @State private var saving = false
     @State private var importing = false
     @State private var pending: PendingController?
+    @State private var suggestedTab: AuthTab?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -67,9 +68,21 @@ struct SettingsView: View {
             }
 
             if let error {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .font(.callout)
-                    .foregroundStyle(.orange)
+                HStack(spacing: 10) {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                    Spacer(minLength: 4)
+                    if let targetTab = suggestedTab, targetTab != tab {
+                        Button(targetTab == .register ? "去免费注册" : "去账号登录") {
+                            tab = targetTab
+                            suggestedTab = nil
+                            self.error = nil
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
             }
         }
         .textFieldStyle(.roundedBorder)
@@ -133,6 +146,7 @@ struct SettingsView: View {
             .labelsHidden()
             .onChange(of: tab) { _, _ in
                 error = nil
+                suggestedTab = nil
             }
 
             TextField("手机号或邮箱", text: $account)
@@ -302,6 +316,7 @@ struct SettingsView: View {
     private func submitDirectAuth() async {
         saving = true
         error = nil
+        suggestedTab = nil
         defer { saving = false }
         do {
             let outcome = try await model.authenticateDirect(
@@ -327,6 +342,13 @@ struct SettingsView: View {
             case .multipleOrganizations(let message):
                 showOrgField = true
                 self.error = message
+            case .response(let message, let status):
+                self.error = message
+                if tab == .login && status == 404 {
+                    suggestedTab = .register
+                } else if tab == .register && status == 409 {
+                    suggestedTab = .login
+                }
             default:
                 self.error = deskError.localizedDescription
             }

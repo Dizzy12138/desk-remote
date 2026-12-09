@@ -237,7 +237,9 @@ export default async function directAuthRoutes(app) {
           ? await one(client, 'SELECT id FROM users WHERE phone = $1 OR LOWER(email) = $2 LIMIT 1', [parsed.phone, parsed.email])
           : await one(client, 'SELECT id FROM users WHERE LOWER(email) = $1 LIMIT 1', [parsed.email]);
         if (existing) {
-          throw issue(409, 'ACCOUNT_EXISTS', parsed.kind === 'phone' ? '该手机号已注册，请直接登录' : '该邮箱已注册，请直接登录');
+          throw issue(409, 'ACCOUNT_EXISTS', parsed.kind === 'phone'
+            ? '该手机号已注册，请切换到「账号登录」直接登录'
+            : '该邮箱已注册，请切换到「账号登录」直接登录');
         }
 
         let slug = '';
@@ -370,10 +372,19 @@ export default async function directAuthRoutes(app) {
       }
     }
 
+    const unregisteredMessage = parsed.kind === 'phone'
+      ? '该手机号尚未注册，请切换到「免费注册」创建账号'
+      : '该邮箱尚未注册，请切换到「免费注册」创建账号';
+
     let matchedUser = null;
     if (smsCode) {
+      if (!candidates.length) {
+        throw app.desk.allowSelfSignup
+          ? issue(404, 'ACCOUNT_NOT_FOUND', unregisteredMessage)
+          : issue(401, 'BAD_LOGIN', '账号或验证码错误');
+      }
       if (!activeCandidates.length) {
-        throw issue(401, 'BAD_LOGIN', '该手机号尚未注册');
+        throw issue(403, 'ACCOUNT_DISABLED', '该账号已被停用，请联系管理员');
       }
       if (activeCandidates.length > 1 && !organization) {
         throw issue(409, 'MULTIPLE_ORGANIZATIONS', '该手机号关联了多个企业组织，请选择要登录的组织', {
@@ -382,9 +393,15 @@ export default async function directAuthRoutes(app) {
       }
       matchedUser = activeCandidates[0];
     } else {
+      if (!candidates.length) {
+        await verifyPassword(password, dummyPasswordHash);
+        throw app.desk.allowSelfSignup
+          ? issue(404, 'ACCOUNT_NOT_FOUND', unregisteredMessage)
+          : issue(401, 'BAD_LOGIN', '账号或密码错误');
+      }
       if (!activeCandidates.length) {
         await verifyPassword(password, dummyPasswordHash);
-        throw issue(401, 'BAD_LOGIN', '账号或密码错误');
+        throw issue(403, 'ACCOUNT_DISABLED', '该账号已被停用，请联系管理员');
       }
       const verified = [];
       for (const candidate of activeCandidates) {
@@ -408,7 +425,7 @@ export default async function directAuthRoutes(app) {
             detail: { account: parsed.kind === 'phone' ? parsed.phone : parsed.email, reason: 'password' },
           });
         }
-        throw issue(401, 'BAD_LOGIN', '账号或密码错误');
+        throw issue(401, 'BAD_LOGIN', '登录密码错误，请核对后重试');
       }
       if (verified.length > 1 && !organization) {
         throw issue(409, 'MULTIPLE_ORGANIZATIONS', '该账号在多个企业组织中可用，请选择要登录的组织标识', {
