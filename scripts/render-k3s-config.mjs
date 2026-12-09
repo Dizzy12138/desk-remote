@@ -16,6 +16,10 @@
  *     --psb "粤公网安备 44030502009999号" \
  *     --s3-endpoint "https://cos.ap-guangzhou.myqcloud.com" \
  *     --s3-uri "s3://desk-backups-cn/postgres"
+ *
+ * Operator-supplied values (object storage keys, mail webhook, ICP/PSB numbers, base domain, DERP pre-auth key)
+ * may also be passed via environment variables (see printHelp) so they stay out of shell history, and are persisted
+ * to credentials.env and reloaded on later runs. Precedence: flag > environment variable > credentials.env.
  */
 import { randomBytes } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
@@ -59,6 +63,8 @@ function parseArgs(argv) {
     s3Uri: '',
     s3AccessKey: '',
     s3SecretKey: '',
+    derpTsAuthKey: '',
+    backupAgeRecipient: '',
     headscaleApiKey: 'PENDING_HEADSCALE_BOOTSTRAP',
     allowSelfSignup: 'true',
     output: '',
@@ -102,6 +108,8 @@ function parseArgs(argv) {
       case '--s3-access-key': opts.s3AccessKey = next().trim(); break;
       case '--s3-secret-key': opts.s3SecretKey = next().trim(); break;
       case '--headscale-api-key': opts.headscaleApiKey = next().trim(); break;
+      case '--derp-ts-authkey': opts.derpTsAuthKey = next().trim(); break;
+      case '--backup-age-recipient': opts.backupAgeRecipient = next().trim(); break;
       case '--allow-self-signup': opts.allowSelfSignup = next().trim(); break;
       case '--output': opts.output = next().trim(); break;
       case '--help':
@@ -144,7 +152,14 @@ function printHelp() {
   --s3-uri <s3://bucket/prefix> 异地备份目标路径（默认 s3://desk-remote-backups-<region>/postgres）
   --s3-access-key <id>          对象存储 AccessKeyId
   --s3-secret-key <secret>      对象存储 SecretAccessKey
-  --output <dir>                输出目录（默认 local/k3s-<region>）`);
+  --backup-age-recipient <age1…> 备份 age 公钥加密收件人（推荐；私钥离线保管，未设置时回退已弃用的口令加密）
+  --derp-ts-authkey <key>       DERP 鉴权边车的可复用 Headscale 预授权密钥（通常由 bootstrap-k3s.sh 自动签发）
+  --output <dir>                输出目录（默认 local/k3s-<region>）
+
+环境变量（优先级：命令行参数 > 环境变量 > 已有 credentials.env；以下取值均会写入 credentials.env 并在重复执行时保留）:
+  DESK_BASE_DOMAIN  DESK_ICP_NUMBER  DESK_PSB_NUMBER  DESK_MAIL_WEBHOOK_URL  DESK_MAIL_WEBHOOK_TOKEN
+  DESK_S3_ENDPOINT  DESK_S3_URI  DESK_S3_ACCESS_KEY  DESK_S3_SECRET_KEY  DESK_DERP_TS_AUTHKEY
+  DESK_BACKUP_AGE_RECIPIENT`);
 }
 
 function loadExistingEnv(envPath) {
@@ -157,12 +172,21 @@ function loadExistingEnv(envPath) {
     if (eq <= 0) continue;
     const key = line.slice(0, eq).trim();
     let val = line.slice(eq + 1).trim();
-    if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    if (val.length >= 2 && val.startsWith("'") && val.endsWith("'")) {
+      val = val.slice(1, -1).replaceAll("'\\''", "'");
+    } else if (val.length >= 2 && val.startsWith('"') && val.endsWith('"')) {
       val = val.slice(1, -1);
     }
     if (val) map.set(key, val);
   }
   return map;
+}
+
+// Shell-safe KEY=value line so `set -a && source credentials.env` works for values with spaces (e.g. PSB numbers).
+function envLine(key, value) {
+  const str = String(value ?? '');
+  if (/^[A-Za-z0-9_./:@%+=,-]*$/.test(str)) return `${key}=${str}`;
+  return `${key}='${str.replaceAll("'", "'\\''")}'`;
 }
 
 function yamlQuote(value) {
@@ -218,14 +242,31 @@ function main() {
     ? opts.replicas
     : (opts.region === 'cn' ? 3 : 2);
   const tlsSecret = opts.tlsSecret || `desk-${opts.region}-tls`;
-  const mailFrom = opts.mailFrom || `noreply@${opts.baseDomain || (ipMode ? 'deskremote.local' : opts.domain)}`;
-  const s3Uri = opts.s3Uri || `s3://desk-remote-backups-${opts.region}/postgres`;
   const outDir = resolve(process.cwd(), opts.output || `local/k3s-${opts.region}`);
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
   chmodSync(outDir, 0o700);
 
   const credentialsPath = resolve(outDir, 'credentials.env');
   const existing = loadExistingEnv(credentialsPath);
+  // Flag > environment variable > previously persisted credentials.env value.
+  const pick = (flagValue, envName, existingKey) =>
+    flagValue || String(process.env[envName] ?? '').trim() || existing.get(existingKey) || '';
+
+  const baseDomain = pick(opts.baseDomain, 'DESK_BASE_DOMAIN', 'DESK_BASE_DOMAIN').toLowerCase();
+  if (baseDomain && !validHostname(baseDomain)) throw new Error(`--base-domain 格式无效：${baseDomain}`);
+  const icp = pick(opts.icp, 'DESK_ICP_NUMBER', 'DESK_ICP_NUMBER');
+  const psb = pick(opts.psb, 'DESK_PSB_NUMBER', 'DESK_PSB_NUMBER');
+  const mailWebhookUrl = pick(opts.mailWebhookUrl, 'DESK_MAIL_WEBHOOK_URL', 'DESK_MAIL_WEBHOOK_URL');
+  const mailWebhookToken = pick(opts.mailWebhookToken, 'DESK_MAIL_WEBHOOK_TOKEN', 'DESK_MAIL_WEBHOOK_TOKEN');
+  const s3Endpoint = pick(opts.s3Endpoint, 'DESK_S3_ENDPOINT', 'DESK_BACKUP_S3_ENDPOINT');
+  const s3Uri = pick(opts.s3Uri, 'DESK_S3_URI', 'DESK_BACKUP_S3_URI') || `s3://desk-remote-backups-${opts.region}/postgres`;
+  // Headscale state archives go next to the PostgreSQL dumps: s3://bucket/postgres -> s3://bucket/headscale.
+  const headscaleS3Uri = `${s3Uri.replace(/\/+$/, '').replace(/\/postgres$/, '')}/headscale`;
+  const s3AccessKey = pick(opts.s3AccessKey, 'DESK_S3_ACCESS_KEY', 'AWS_ACCESS_KEY_ID');
+  const s3SecretKey = pick(opts.s3SecretKey, 'DESK_S3_SECRET_KEY', 'AWS_SECRET_ACCESS_KEY');
+  const backupAgeRecipient = pick(opts.backupAgeRecipient, 'DESK_BACKUP_AGE_RECIPIENT', 'DESK_BACKUP_AGE_RECIPIENT');
+  const derpTsAuthKey = pick(opts.derpTsAuthKey, 'DESK_DERP_TS_AUTHKEY', 'DERP_TS_AUTHKEY');
+  const mailFrom = opts.mailFrom || `noreply@${baseDomain || (ipMode ? 'deskremote.local' : opts.domain)}`;
 
   const pgPassword = existing.get('POSTGRES_PASSWORD') || urlSafeSecret(24);
   const adminKey = existing.get('DESK_ADMIN_KEY') || urlSafeSecret(36);
@@ -233,6 +274,7 @@ function main() {
   const metricsToken = existing.get('DESK_METRICS_TOKEN') || urlSafeSecret(28);
   const billingWebhookSecret = existing.get('DESK_BILLING_WEBHOOK_SECRET') || urlSafeSecret(32);
   const backupPassphrase = existing.get('DESK_BACKUP_PASSPHRASE') || urlSafeSecret(36);
+  const redisPassword = existing.get('REDIS_PASSWORD') || urlSafeSecret(24);
   const headscaleApiKey = opts.headscaleApiKey !== 'PENDING_HEADSCALE_BOOTSTRAP'
     ? opts.headscaleApiKey
     : (existing.get('HEADSCALE_API_KEY') || 'PENDING_HEADSCALE_BOOTSTRAP');
@@ -251,7 +293,8 @@ function main() {
   const secretEntries = [
     ['POSTGRES_PASSWORD', pgPassword],
     ['DATABASE_URL', databaseUrl],
-    ['REDIS_URL', 'redis://desk-redis:6379/0'],
+    ['REDIS_PASSWORD', redisPassword],
+    ['REDIS_URL', `redis://:${encodeURIComponent(redisPassword)}@desk-redis:6379/0`],
     ['DESK_ADMIN_KEY', adminKey],
     ['DESK_DATA_KEY', dataKey],
     ['DESK_METRICS_TOKEN', metricsToken],
@@ -269,11 +312,11 @@ function main() {
   const smsWebhookUrl = opts.smsWebhookUrl || existing.get('DESK_SMS_WEBHOOK_URL') || '';
   const smsWebhookToken = opts.smsWebhookToken || existing.get('DESK_SMS_WEBHOOK_TOKEN') || '';
 
-  if (opts.baseDomain) secretEntries.push(['DESK_BASE_DOMAIN', opts.baseDomain]);
-  if (opts.icp) secretEntries.push(['DESK_ICP_NUMBER', opts.icp]);
-  if (opts.psb) secretEntries.push(['DESK_PSB_NUMBER', opts.psb]);
-  if (opts.mailWebhookUrl) secretEntries.push(['DESK_MAIL_WEBHOOK_URL', opts.mailWebhookUrl]);
-  if (opts.mailWebhookToken) secretEntries.push(['DESK_MAIL_WEBHOOK_TOKEN', opts.mailWebhookToken]);
+  if (baseDomain) secretEntries.push(['DESK_BASE_DOMAIN', baseDomain]);
+  if (icp) secretEntries.push(['DESK_ICP_NUMBER', icp]);
+  if (psb) secretEntries.push(['DESK_PSB_NUMBER', psb]);
+  if (mailWebhookUrl) secretEntries.push(['DESK_MAIL_WEBHOOK_URL', mailWebhookUrl]);
+  if (mailWebhookToken) secretEntries.push(['DESK_MAIL_WEBHOOK_TOKEN', mailWebhookToken]);
   if (smsProvider) secretEntries.push(['DESK_SMS_PROVIDER', smsProvider]);
   if (aliyunKeyId) secretEntries.push(['DESK_ALIYUN_ACCESS_KEY_ID', aliyunKeyId]);
   if (aliyunKeySecret) secretEntries.push(['DESK_ALIYUN_ACCESS_KEY_SECRET', aliyunKeySecret]);
@@ -281,8 +324,10 @@ function main() {
   if (aliyunTemplateCode) secretEntries.push(['DESK_ALIYUN_SMS_TEMPLATE_CODE', aliyunTemplateCode]);
   if (smsWebhookUrl) secretEntries.push(['DESK_SMS_WEBHOOK_URL', smsWebhookUrl]);
   if (smsWebhookToken) secretEntries.push(['DESK_SMS_WEBHOOK_TOKEN', smsWebhookToken]);
-  if (opts.s3AccessKey) secretEntries.push(['AWS_ACCESS_KEY_ID', opts.s3AccessKey]);
-  if (opts.s3SecretKey) secretEntries.push(['AWS_SECRET_ACCESS_KEY', opts.s3SecretKey]);
+  if (s3AccessKey) secretEntries.push(['AWS_ACCESS_KEY_ID', s3AccessKey]);
+  if (s3SecretKey) secretEntries.push(['AWS_SECRET_ACCESS_KEY', s3SecretKey]);
+  if (derpTsAuthKey) secretEntries.push(['DERP_TS_AUTHKEY', derpTsAuthKey]);
+  if (backupAgeRecipient) secretEntries.push(['DESK_BACKUP_AGE_RECIPIENT', backupAgeRecipient]);
 
   const secretYaml = [
     '# Generated by scripts/render-k3s-config.mjs — DO NOT COMMIT TO GIT',
@@ -375,73 +420,53 @@ ${derpNodesYaml}
     '                - name: DESK_BACKUP_S3_URI',
     `                  value: ${yamlQuote(s3Uri)}`,
   ];
-  if (opts.s3Endpoint) {
-    backupEnv.push(
-      '                - name: DESK_BACKUP_S3_ENDPOINT',
-      `                  value: ${yamlQuote(opts.s3Endpoint)}`,
-    );
+  const headscaleBackupEnv = [
+    '                - name: DESK_REGION',
+    `                  value: ${yamlQuote(opts.region)}`,
+    '                - name: DESK_BACKUP_S3_URI',
+    `                  value: ${yamlQuote(headscaleS3Uri)}`,
+  ];
+  if (s3Endpoint) {
+    for (const list of [backupEnv, headscaleBackupEnv]) {
+      list.push(
+        '                - name: DESK_BACKUP_S3_ENDPOINT',
+        `                  value: ${yamlQuote(s3Endpoint)}`,
+      );
+    }
   }
 
+  // Only the Tailscale client/control endpoints of Headscale are published. Its admin REST API (/api/*) and
+  // /swagger stay cluster-internal (desk-api uses internalUrl http://desk-headscale:8080). Exact matches for
+  // /health and /verify so they cannot shadow desk-api routes such as /healthz in the multiplexed rule.
+  const headscalePublicPaths = [
+    ['/ts2021', 'Prefix'],
+    ['/key', 'Prefix'],
+    ['/machine', 'Prefix'],
+    ['/register', 'Prefix'],
+    ['/noise', 'Prefix'],
+    ['/health', 'Exact'],
+    ['/verify', 'Exact'],
+    ['/windows', 'Prefix'],
+    ['/apple', 'Prefix'],
+  ];
+  const pathYaml = (path, pathType, service, port) => `          - path: ${path}
+            pathType: ${pathType}
+            backend:
+              service:
+                name: ${service}
+                port:
+                  name: ${port}`;
+  const headscalePathsYaml = headscalePublicPaths
+    .map(([path, pathType]) => pathYaml(path, pathType, 'desk-headscale', 'http'))
+    .join('\n');
+
   // Hostless path-multiplexed rule lets pure-IP access (bypassing Mainland China IDC unfiled-domain SNI blocks)
-  // serve Desk Remote (/admin, /mobile, /status, /v1/*), Headscale (/key, /ts2021, /machine, /register, /noise, /api/*),
-  // and DERP (/derp*) simultaneously on one TCP port!
+  // serve Desk Remote (/admin, /mobile, /status, /v1/*), Headscale client endpoints (/key, /ts2021, /machine,
+  // /register, /noise, ...), and DERP (/derp*) simultaneously on one TCP port!
   const multiplexedPathsYaml = `        paths:
-          - path: /derp
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-derp
-                port:
-                  name: derp-https
-          - path: /key
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-headscale
-                port:
-                  name: http
-          - path: /ts2021
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-headscale
-                port:
-                  name: http
-          - path: /machine
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-headscale
-                port:
-                  name: http
-          - path: /register
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-headscale
-                port:
-                  name: http
-          - path: /noise
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-headscale
-                port:
-                  name: http
-          - path: /api
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-headscale
-                port:
-                  name: http
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-api
-                port:
-                  name: http`;
+${pathYaml('/derp', 'Prefix', 'desk-derp', 'derp-https')}
+${headscalePathsYaml}
+${pathYaml('/', 'Prefix', 'desk-api', 'http')}`;
 
   const hostRulesYaml = ipMode
     ? `    - http:\n${multiplexedPathsYaml}`
@@ -458,13 +483,7 @@ ${derpNodesYaml}
     - host: ${yamlQuote(meshDomain)}
       http:
         paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-headscale
-                port:
-                  name: http
+${headscalePathsYaml}
     - host: ${yamlQuote(derpDomain)}
       http:
         paths:
@@ -527,6 +546,22 @@ spec:
               env:
 ${backupEnv.join('\n')}
 ---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: desk-headscale-backup
+  namespace: desk-remote
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+            - name: headscale-backup
+              image: ${yamlQuote(opts.image)}
+              env:
+${headscaleBackupEnv.join('\n')}
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -579,10 +614,36 @@ patches:
     `DESK_METRICS_TOKEN=${metricsToken}`,
     `DESK_BILLING_WEBHOOK_SECRET=${billingWebhookSecret}`,
     `DESK_BACKUP_PASSPHRASE=${backupPassphrase}`,
+    `REDIS_PASSWORD=${redisPassword}`,
     `HEADSCALE_API_KEY=${headscaleApiKey}`,
-    '',
-  ].join('\n');
-  writePrivateFile(credentialsPath, credentialsEnv);
+  ];
+  // Operator-supplied settings: persisted so re-runs (e.g. bootstrap-k3s.sh re-rendering after minting keys)
+  // never silently drop them from desk-secrets.
+  const persisted = [
+    ['DERP_TS_AUTHKEY', derpTsAuthKey],
+    ['DESK_BACKUP_AGE_RECIPIENT', backupAgeRecipient],
+    ['DESK_BASE_DOMAIN', baseDomain],
+    ['DESK_ICP_NUMBER', icp],
+    ['DESK_PSB_NUMBER', psb],
+    ['DESK_MAIL_WEBHOOK_URL', mailWebhookUrl],
+    ['DESK_MAIL_WEBHOOK_TOKEN', mailWebhookToken],
+    ['DESK_BACKUP_S3_ENDPOINT', s3Endpoint],
+    ['DESK_BACKUP_S3_URI', s3Uri],
+    ['AWS_ACCESS_KEY_ID', s3AccessKey],
+    ['AWS_SECRET_ACCESS_KEY', s3SecretKey],
+    ['DESK_SMS_PROVIDER', smsProvider],
+    ['DESK_ALIYUN_ACCESS_KEY_ID', aliyunKeyId],
+    ['DESK_ALIYUN_ACCESS_KEY_SECRET', aliyunKeySecret],
+    ['DESK_ALIYUN_SMS_SIGN_NAME', aliyunSignName],
+    ['DESK_ALIYUN_SMS_TEMPLATE_CODE', aliyunTemplateCode],
+    ['DESK_SMS_WEBHOOK_URL', smsWebhookUrl],
+    ['DESK_SMS_WEBHOOK_TOKEN', smsWebhookToken],
+  ];
+  for (const [key, value] of persisted) {
+    if (value) credentialsEnv.push(envLine(key, value));
+  }
+  credentialsEnv.push('');
+  writePrivateFile(credentialsPath, credentialsEnv.join('\n'));
 
   console.log(JSON.stringify({
     ok: true,

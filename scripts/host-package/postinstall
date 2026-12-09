@@ -15,6 +15,9 @@ if [[ -f "/Library/Managed Preferences/com.deskremote.plist" || -f "/Library/App
         printf '%s\n' 'Desk Remote will retry managed device enrollment on first launch.'
     fi
 elif [[ -f "$resources/enrollment.json" ]]; then
+    # Shipped root:wheel 0600; only the enrolling console user may read the embedded invitation.
+    /usr/sbin/chown "$login_user" "$resources/enrollment.json"
+    /bin/chmod 600 "$resources/enrollment.json"
     if ! /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$login_user" \
       /usr/bin/env "DESK_AGENT_BINARY=$resources/desk-agent" \
       /bin/bash "$resources/install-agent.sh" "$resources/enrollment.json"; then

@@ -1,0 +1,24 @@
+# Lets Prometheus (namespace "monitoring") scrape desk-api :8787/metrics and Headscale :9090/metrics
+# through the base default-deny-ingress NetworkPolicy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-prometheus-scrape
+  namespace: desk-remote
+spec:
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: In
+        values: ["desk-api", "desk-headscale"]
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8787
+        - protocol: TCP
+          port: 9090

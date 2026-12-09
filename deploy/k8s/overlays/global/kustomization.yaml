@@ -1,4 +1,13 @@
 # Global region overlay — deployed on an overseas cloud VM running k3s, completely isolated from the cn database.
+#
+# The base requires ConfigMap/desk-headscale-config (Headscale config.yaml + derp.yaml) and Secret/desk-secrets.
+# scripts/render-k3s-config.mjs generates both (recommended). When applying this overlay directly, add them here,
+# e.g. copy local/k3s-global/headscale-config.yaml (rendered once) next to this file and list it under resources,
+# or generate it from plain files:
+#   configMapGenerator:
+#     - name: desk-headscale-config
+#       options: { disableNameSuffixHash: true }
+#       files: [config.yaml, derp.yaml]
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: desk-remote

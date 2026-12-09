@@ -1,0 +1,11 @@
+# Optional monitoring Component (requires the Prometheus Operator CRDs, e.g. kube-prometheus-stack).
+# Enable it from an overlay or the rendered local/k3s-<region>/kustomization.yaml:
+#   components:
+#     - <path-to-repo>/deploy/k8s/components/monitoring
+# Prometheus is expected in the "monitoring" namespace; adjust allow-prometheus-scrape.yaml otherwise.
+# Scrape desk-api GET /metrics with the DESK_METRICS_TOKEN bearer token from credentials.env.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+resources:
+  - prometheus-alerts.yaml
+  - allow-prometheus-scrape.yaml

@@ -6,7 +6,8 @@ umask 077
 temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/desk-enrollment.XXXXXX")"
 trap 'rm -rf "$temp_dir"' EXIT
 export DESK_DEFAULT_SERVER="${DESK_DEFAULT_SERVER:-http://127.0.0.1:8787}"
-export DESK_DEPLOY_LIMIT="${DESK_DEPLOY_LIMIT:-10}"
+# Every installed copy of the package carries the same invitation, so keep its device limit small by default.
+export DESK_DEPLOY_LIMIT="${DESK_DEPLOY_LIMIT:-3}"
 export DESK_ENROLLMENT_PROFILE="$temp_dir/enrollment.json"
 export DESK_APP_OUTPUT="${DESK_APP_OUTPUT:-$PWD/local/Desk Remote.app}"
 vendor="${DESK_VENDOR_DIR:-}"
@@ -53,7 +54,9 @@ if [[ -n "${DESK_PKG_OUTPUT:-}" ]]; then
     stage="$stage_root/Desk Remote.app"
     desk_pkg="$temp_dir/DeskRemote.pkg"
     /usr/bin/ditto "$DESK_APP_OUTPUT" "$stage"
-    chmod 644 "$stage/Contents/Resources/enrollment.json"
+    # The invitation is a bearer credential: ship it root-owned 0600 so other local accounts cannot read it.
+    # scripts/host-package/postinstall hands it to the console user that performs enrollment.
+    chmod 600 "$stage/Contents/Resources/enrollment.json"
     /usr/bin/codesign --force --sign - "$stage"
     mkdir -p "$(dirname "$DESK_PKG_OUTPUT")"
     version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$stage/Contents/Info.plist")"
@@ -61,7 +64,7 @@ if [[ -n "${DESK_PKG_OUTPUT:-}" ]]; then
     /usr/bin/pkgbuild --analyze --root "$stage_root" "$components"
     /usr/bin/plutil -replace 0.BundleIsRelocatable -bool NO "$components"
     /usr/bin/pkgbuild --root "$stage_root" --component-plist "$components" --install-location /Applications \
-      --identifier local.deskremote.app --version "$version" --scripts scripts/host-package "$desk_pkg"
+      --ownership recommended --identifier local.deskremote.app --version "$version" --scripts scripts/host-package "$desk_pkg"
     if [[ -z "$vendor" ]]; then
         mv "$desk_pkg" "$DESK_PKG_OUTPUT"
     else

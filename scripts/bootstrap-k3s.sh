@@ -16,6 +16,9 @@
 #     [--s3-uri "s3://desk-backups-cn/postgres"] \
 #     [--local-image] \
 #     [--dry-run]
+#
+# Environment:
+#   INSTALL_K3S_VERSION   k3s release to install (default pinned below; override to upgrade deliberately)
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -24,6 +27,10 @@ DOMAIN=""
 TLS_CERT=""
 TLS_KEY=""
 CONFIG_DIR=""
+TLS_SECRET=""
+K3S_VERSION="${INSTALL_K3S_VERSION:-v1.31.4+k3s1}"
+# STUN is exposed through NodePort 3478 (Service desk-derp-stun), so the NodePort range must include it.
+K3S_NODE_PORT_RANGE="3478-32767"
 LOCAL_IMAGE=0
 SKIP_SYSCTL=0
 SKIP_K3S_INSTALL=0
@@ -39,6 +46,7 @@ usage() {
   --domain <host>               控制面与后台主域名（例如 cn.deskremote.cn）
   --tls-cert <fullchain.pem>    涵盖 <domain> / mesh.<domain> / derp.<domain> 的 TLS 证书链路径
   --tls-key <privkey.pem>       TLS 私钥路径
+  --tls-secret <name>           Ingress TLS Secret 名称（默认 desk-<region>-tls；证书会写入该 Secret）
   --config-dir <dir>            生成的 Kustomize 配置输出目录（默认 local/k3s-<region>）
   --local-image                 在本机直接用 server/Dockerfile 构建镜像并导入 k3s containerd
   --skip-sysctl                 跳过 Linux 内核网络/文件句柄参数调优
@@ -48,7 +56,12 @@ usage() {
 透传给 render-k3s-config.mjs 的参数:
   --mesh-domain / --derp-domain / --extra-derp / --base-domain / --replicas / --image
   --icp / --psb / --mail-from / --mail-webhook-url / --mail-webhook-token
-  --s3-endpoint / --s3-uri / --s3-access-key / --s3-secret-key
+  --s3-endpoint / --s3-uri / --s3-access-key / --s3-secret-key / --backup-age-recipient
+  （对象存储密钥等敏感值也可通过环境变量 DESK_S3_ACCESS_KEY / DESK_S3_SECRET_KEY / DESK_MAIL_WEBHOOK_TOKEN 传入，
+   避免出现在 shell 历史中；需配合 sudo -E 或 sudo VAR=... 使用）
+
+环境变量:
+  INSTALL_K3S_VERSION           安装的 k3s 版本（默认 v1.31.4+k3s1）
 EOF
 }
 
@@ -70,6 +83,11 @@ while [[ $# -gt 0 ]]; do
       ;;
     --tls-key)
       TLS_KEY="$2"
+      shift 2
+      ;;
+    --tls-secret)
+      TLS_SECRET="$2"
+      RENDER_ARGS+=("$1" "$2")
       shift 2
       ;;
     --config-dir)
@@ -100,7 +118,7 @@ while [[ $# -gt 0 ]]; do
       RENDER_ARGS+=("$1")
       shift
       ;;
-    --mesh-domain|--derp-domain|--extra-derp|--https-port|--stun-port|--derp-ipv4|--base-domain|--replicas|--image|--tls-secret|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--allow-self-signup)
+    --mesh-domain|--derp-domain|--extra-derp|--https-port|--stun-port|--derp-ipv4|--base-domain|--replicas|--image|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--backup-age-recipient|--allow-self-signup)
       RENDER_ARGS+=("$1" "$2")
       shift 2
       ;;
@@ -175,27 +193,53 @@ else
 fi
 
 if [[ "$SKIP_K3S_INSTALL" -eq 0 ]]; then
-  echo "==> [3/7] 检查 / 安装单机多 Pod k3s 集群"
+  echo "==> [3/7] 检查 / 安装单机多 Pod k3s 集群（k3s ${K3S_VERSION}）"
+  K3S_DROPIN="/etc/rancher/k3s/config.yaml.d/90-desk-remote.yaml"
+  K3S_DROPIN_CONTENT="# Managed by desk-remote scripts/bootstrap-k3s.sh
+service-node-port-range: \"${K3S_NODE_PORT_RANGE}\"
+"
+  K3S_DROPIN_CHANGED=0
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] write $K3S_DROPIN (service-node-port-range: ${K3S_NODE_PORT_RANGE})"
+  elif [[ ! -f "$K3S_DROPIN" ]] || [[ "$(cat "$K3S_DROPIN")" != "$(printf '%s' "$K3S_DROPIN_CONTENT")" ]]; then
+    mkdir -p "$(dirname "$K3S_DROPIN")"
+    printf '%s' "$K3S_DROPIN_CONTENT" > "$K3S_DROPIN"
+    K3S_DROPIN_CHANGED=1
+  fi
+
   if [[ "$DRY_RUN" -eq 0 ]] && command -v k3s >/dev/null 2>&1 && systemctl is-active --quiet k3s; then
     echo "    检测到 k3s 已在运行，复用当前集群。"
+    if [[ "$K3S_DROPIN_CHANGED" -eq 1 ]]; then
+      echo "    已更新 NodePort 端口范围（${K3S_NODE_PORT_RANGE}），重启 k3s 使其生效..."
+      systemctl restart k3s
+    fi
   else
     if [[ "$REGION" == "cn" ]]; then
+      K3S_INSTALLER_URL="https://rancher-mirror.rancher.cn/k3s/k3s-install.sh"
+      K3S_INSTALL_ENV=(INSTALL_K3S_MIRROR=cn "INSTALL_K3S_VERSION=${K3S_VERSION}")
       echo "    使用国内镜像源安装 k3s（INSTALL_K3S_MIRROR=cn）..."
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "[dry-run] curl -sfL https://rancher-mirror.rancher.cn/k3s/k3s-install.sh | INSTALL_K3S_MIRROR=cn sh -s - --write-kubeconfig-mode 600"
-      else
-        curl -sfL https://rancher-mirror.rancher.cn/k3s/k3s-install.sh | INSTALL_K3S_MIRROR=cn sh -s - --write-kubeconfig-mode 600
-      fi
     else
-      if [[ "$DRY_RUN" -eq 1 ]]; then
-        echo "[dry-run] curl -sfL https://get.k3s.io | sh -s - --write-kubeconfig-mode 600"
-      else
-        curl -sfL https://get.k3s.io | sh -s - --write-kubeconfig-mode 600
+      K3S_INSTALLER_URL="https://get.k3s.io"
+      K3S_INSTALL_ENV=("INSTALL_K3S_VERSION=${K3S_VERSION}")
+    fi
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "[dry-run] curl -fsSL --proto =https --tlsv1.2 -o <tmp>/k3s-install.sh ${K3S_INSTALLER_URL}"
+      echo "[dry-run] env ${K3S_INSTALL_ENV[*]} sh <tmp>/k3s-install.sh --write-kubeconfig-mode 600"
+    else
+      # Download to a private temp file first (no curl | sh): a truncated download can never be half-executed.
+      K3S_INSTALLER_DIR="$(mktemp -d)"
+      trap 'rm -rf "$K3S_INSTALLER_DIR"' EXIT
+      curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$K3S_INSTALLER_DIR/k3s-install.sh" "$K3S_INSTALLER_URL"
+      if ! head -n 1 "$K3S_INSTALLER_DIR/k3s-install.sh" | grep -q '^#!/bin/sh'; then
+        echo "错误: 下载的 k3s 安装脚本格式异常（${K3S_INSTALLER_URL}）" >&2
+        exit 1
       fi
+      env "${K3S_INSTALL_ENV[@]}" sh "$K3S_INSTALLER_DIR/k3s-install.sh" --write-kubeconfig-mode 600
     fi
   fi
 else
   echo "==> [3/7] 已跳过 k3s 安装。"
+  echo "    提示: DERP STUN 使用 NodePort 3478，请确认 kube-apiserver 的 --service-node-port-range 包含 3478（例如 ${K3S_NODE_PORT_RANGE}）。"
 fi
 
 KUBECTL=(kubectl)
@@ -219,7 +263,7 @@ fi
 echo "==> [5/7] 创建命名空间、TLS 证书并部署 PostgreSQL / Redis / Headscale / DERP / API"
 run_cmd "${KUBECTL[@]}" apply -f "$REPO_ROOT/deploy/k8s/base/namespace.yaml"
 
-TLS_SECRET_NAME="desk-${REGION}-tls"
+TLS_SECRET_NAME="${TLS_SECRET:-desk-${REGION}-tls}"
 if [[ -n "$TLS_CERT" && -n "$TLS_KEY" ]]; then
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] kubectl -n desk-remote create secret tls $TLS_SECRET_NAME --cert=$TLS_CERT --key=$TLS_KEY --dry-run=client -o yaml | kubectl apply -f -"
@@ -237,7 +281,7 @@ echo "==> [6/7] 自动初始化 Headscale API 密钥与自建鉴权 DERP 节点�
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] kubectl -n desk-remote rollout status statefulset/desk-postgres statefulset/desk-redis statefulset/desk-headscale --timeout=180s"
   echo "[dry-run] 自动签发 Headscale API Key 写入 Secret/desk-secrets 并重启 deployment/desk-api"
-  echo "[dry-run] 自动将 deployment/desk-derp 的 tailscaled sidecar 接入 Headscale 以启用 -verify-clients 鉴权"
+  echo "[dry-run] 签发可复用 tag:desk-derp 预授权密钥写入 desk-secrets (DERP_TS_AUTHKEY)，校验 deployment/desk-derp 的 tailscaled 边车已登录 Headscale（失败即中止）"
 else
   "${KUBECTL[@]}" -n desk-remote rollout status statefulset/desk-postgres --timeout=180s
   "${KUBECTL[@]}" -n desk-remote rollout status statefulset/desk-redis --timeout=180s
@@ -254,29 +298,76 @@ else
     fi
   fi
 
-  # Ensure DERP verify-clients sidecar is joined to Headscale under system user 'desk-infra'
-  "${KUBECTL[@]}" -n desk-remote rollout status deployment/desk-derp --timeout=180s
-  "${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale users create desk-infra >/dev/null 2>&1 || true
-  DERP_PREAUTH="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale preauthkeys create --user desk-infra --expiration 24h 2>/dev/null | tail -n 1 | tr -d '\r\n ' || true)"
-  if [[ -z "$DERP_PREAUTH" ]]; then
-    INFRA_USER_ID="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale users list -o json | node -e '
+  # DERP verify-clients sidecar: joins Headscale as system user 'desk-infra' with a reusable tagged pre-auth key kept
+  # in desk-secrets (DERP_TS_AUTHKEY, persisted in credentials.env). Its node state lives in
+  # Secret/desk-derp-tailscale-state, so the key is minted only once and pod restarts re-use the existing login.
+  hs() { "${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale "$@"; }
+  infra_user_id() {
+    hs users list -o json | node -e '
       let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", () => {
         const list = JSON.parse(s || "[]");
         const u = list.find(x => x.name === "desk-infra");
         if (u && u.id !== undefined) process.stdout.write(String(u.id));
       });
-    ')"
-    if [[ -n "$INFRA_USER_ID" ]]; then
-      DERP_PREAUTH="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale preauthkeys create --user "$INFRA_USER_ID" --expiration 24h | tail -n 1 | tr -d '\r\n ')"
-    fi
-  fi
-  if [[ -n "$DERP_PREAUTH" ]]; then
+    '
+  }
+  derp_backend_state() {
     "${KUBECTL[@]}" -n desk-remote exec deployment/desk-derp -c tailscaled -- \
-      tailscale --socket=/var/run/tailscale/tailscaled.sock up \
-      --login-server="http://desk-headscale.desk-remote.svc.cluster.local:8080" \
-      --authkey="$DERP_PREAUTH" --hostname="desk-derp-${REGION}" --accept-dns=false >/dev/null 2>&1 || true
-    echo "    自建 DERP (-verify-clients) 节点已完成组网鉴权绑定。"
+      tailscale --socket=/var/run/tailscale/tailscaled.sock status --json 2>/dev/null | node -e '
+        let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", () => {
+          try { process.stdout.write(String(JSON.parse(s).BackendState || "")); } catch { /* not ready */ }
+        });
+      ' || true
+  }
+
+  INFRA_USER_ID="$(infra_user_id)"
+  if [[ -z "$INFRA_USER_ID" ]]; then
+    hs users create desk-infra >/dev/null
+    INFRA_USER_ID="$(infra_user_id)"
   fi
+  if [[ -z "$INFRA_USER_ID" ]]; then
+    echo "错误: 无法在 Headscale 中创建系统用户 desk-infra。" >&2
+    exit 1
+  fi
+
+  DERP_AUTHKEY="$(sed -n 's/^DERP_TS_AUTHKEY=//p' "$CONFIG_DIR/credentials.env" | head -n 1 | tr -d "'\"")"
+  if [[ -z "$DERP_AUTHKEY" ]]; then
+    # Headscale <= 0.25 accepts the user name, newer releases the numeric ID.
+    DERP_AUTHKEY="$(hs preauthkeys create --user desk-infra --reusable --expiration 8760h --tags tag:desk-derp 2>/dev/null | tail -n 1 | tr -d '\r\n ' || true)"
+    if [[ -z "$DERP_AUTHKEY" ]]; then
+      DERP_AUTHKEY="$(hs preauthkeys create --user "$INFRA_USER_ID" --reusable --expiration 8760h --tags tag:desk-derp | tail -n 1 | tr -d '\r\n ')"
+    fi
+    if [[ -z "$DERP_AUTHKEY" ]]; then
+      echo "错误: 无法为 DERP 鉴权边车签发 Headscale 预授权密钥。" >&2
+      exit 1
+    fi
+    node "$REPO_ROOT/scripts/render-k3s-config.mjs" "${RENDER_ARGS[@]}" --derp-ts-authkey "$DERP_AUTHKEY" --output "$CONFIG_DIR" >/dev/null
+    "${KUBECTL[@]}" apply -f "$CONFIG_DIR/desk-secrets.yaml"
+    "${KUBECTL[@]}" -n desk-remote rollout restart deployment/desk-derp
+    echo "    已签发 DERP 边车可复用预授权密钥（tag:desk-derp，有效期 365 天）并写入 desk-secrets / credentials.env。"
+  fi
+  "${KUBECTL[@]}" -n desk-remote rollout status deployment/desk-derp --timeout=180s
+
+  DERP_STATE=""
+  for _ in $(seq 1 24); do
+    DERP_STATE="$(derp_backend_state)"
+    [[ "$DERP_STATE" == "Running" ]] && break
+    sleep 5
+  done
+  if [[ "$DERP_STATE" != "Running" ]]; then
+    echo "    DERP 边车未自动登录（状态: ${DERP_STATE:-未知}），尝试显式登录..."
+    # No error suppression: a failed login aborts the bootstrap (set -e).
+    "${KUBECTL[@]}" -n desk-remote exec deployment/desk-derp -c tailscaled -- \
+      tailscale --socket=/var/run/tailscale/tailscaled.sock up --reset \
+      --login-server="http://desk-headscale.desk-remote.svc.cluster.local:8080" \
+      --authkey="$DERP_AUTHKEY" --hostname="desk-derp" --accept-dns=false --timeout=60s
+    DERP_STATE="$(derp_backend_state)"
+  fi
+  if [[ "$DERP_STATE" != "Running" ]]; then
+    echo "错误: DERP -verify-clients 边车未能加入 Headscale（状态: ${DERP_STATE:-未知}）；请检查 kubectl -n desk-remote logs deployment/desk-derp -c tailscaled" >&2
+    exit 1
+  fi
+  echo "    自建 DERP (-verify-clients) 节点已完成组网鉴权绑定。"
 fi
 
 echo "==> [7/7] 等待 desk-api 多副本滚动就绪并输出验收信息"

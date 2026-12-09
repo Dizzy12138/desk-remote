@@ -1,0 +1,137 @@
+# Default-deny ingress for every pod in the namespace, then explicit allow rules. Egress is not restricted.
+# Ingress controller: the k3s bundled Traefik (namespace kube-system, label app.kubernetes.io/name=traefik).
+# Prometheus scraping is allowed by the optional components/monitoring Component.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: desk-remote
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: desk-api-ingress
+  namespace: desk-remote
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: desk-api
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8787
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: desk-postgres-ingress
+  namespace: desk-remote
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: desk-postgres
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: desk-api
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: desk-postgres-backup
+      ports:
+        - protocol: TCP
+          port: 5432
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: desk-redis-ingress
+  namespace: desk-remote
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: desk-redis
+  policyTypes: ["Ingress"]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: desk-api
+      ports:
+        - protocol: TCP
+          port: 6379
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: desk-headscale-ingress
+  namespace: desk-remote
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: desk-headscale
+  policyTypes: ["Ingress"]
+  ingress:
+    # Admin REST API + metrics for the control plane.
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: desk-api
+      ports:
+        - protocol: TCP
+          port: 8080
+        - protocol: TCP
+          port: 9090
+    # Public Tailscale control endpoints via the ingress controller, and the DERP verify-clients sidecar login.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: desk-derp
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: desk-derp-ingress
+  namespace: desk-remote
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: desk-derp
+  policyTypes: ["Ingress"]
+  ingress:
+    # DERP over HTTPS is terminated by the ingress controller.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: traefik
+      ports:
+        - protocol: TCP
+          port: 8443
+    # STUN from anywhere (NodePort desk-derp-stun with externalTrafficPolicy: Local keeps client source IPs).
+    - ports:
+        - protocol: UDP
+          port: 3478

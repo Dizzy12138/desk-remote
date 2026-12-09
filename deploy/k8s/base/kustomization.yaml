@@ -10,3 +10,4 @@ resources:
   - api-deployment.yaml
   - ingress.yaml
   - backup-cronjob.yaml
+  - networkpolicy.yaml

@@ -156,14 +156,16 @@ Desk Remote 会在该实例发布根据设备分配生成的网络访问规则�
   set -a && source local/k3s-cn/credentials.env && set +a
   node scripts/loadtest-hosted.mjs --url "$DESK_PUBLIC_URL" --admin-key "$DESK_ADMIN_KEY" --metrics-token "$DESK_METRICS_TOKEN" --devices 100 --sessions 30
   ```
-  包含自建鉴权 DERP（`-verify-clients`）、`RollingUpdate (maxUnavailable: 0)`、`PodDisruptionBudget`、`/healthz` 与 `/readyz`（同时校验 PostgreSQL 与 Redis），以及 `deploy/k8s/base/prometheus-alerts.yaml` 告警规则（抓取 `GET /metrics`）。
+  包含自建鉴权 DERP（`-verify-clients`）、`RollingUpdate (maxUnavailable: 0)`、`PodDisruptionBudget`、`/healthz` 与 `/readyz`（同时校验 PostgreSQL 与 Redis），Pod Security（`baseline` 强制 / `restricted` 告警）、默认拒绝入站的 `NetworkPolicy`，以及可选的 Kustomize Component `deploy/k8s/components/monitoring`（`PrometheusRule` 告警规则，需集群已安装 Prometheus Operator CRD；告警依赖的 `GET /metrics` 抓取任务需自行在 Prometheus 中配置并携带 `DESK_METRICS_TOKEN`，本仓库不附带抓取配置）。
 - **加密异地备份与恢复演练**：
   ```sh
-  # 生成压缩 + AES-256 加密 + SHA-256 校验的 PostgreSQL 备份（配置 DESK_BACKUP_S3_URI 时自动上传 S3 兼容对象存储）
-  DATABASE_URL='postgres://...' DESK_REGION=cn DESK_BACKUP_PASSPHRASE='...' scripts/backup-db.sh
+  # 生成压缩 + age 公钥加密 + SHA-256 校验的 PostgreSQL 备份（配置 DESK_BACKUP_S3_URI 时自动上传 S3 兼容对象存储；
+  # 未配置加密时拒绝上传。DESK_BACKUP_PASSPHRASE 的 openssl 口令加密仍可用但已弃用）
+  DATABASE_URL='postgres://...' DESK_REGION=cn DESK_BACKUP_AGE_RECIPIENT='age1...' scripts/backup-db.sh
+  # Headscale 状态（db.sqlite + noise_private.key）由 desk-headscale-backup CronJob 以 DESK_BACKUP_TARGET=headscale 备份
 
-  # 校验 SHA-256、解密并单事务恢复校验
-  TARGET_DATABASE_URL='postgres://...' DESK_BACKUP_PASSPHRASE='...' scripts/restore-db.sh /path/to/desk-cn-*.dump.enc
+  # 校验 SHA-256、解密并单事务恢复校验（私钥仅保存在运维离线环境）
+  TARGET_DATABASE_URL='postgres://...' DESK_BACKUP_AGE_IDENTITY=/secure/backup-key.txt scripts/restore-db.sh /path/to/desk-cn-*.dump.age
   ```
 
 ## 构建通用签名安装包与运行时登记（推荐）

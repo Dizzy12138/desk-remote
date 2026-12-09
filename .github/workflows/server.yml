@@ -3,16 +3,44 @@ name: server
 on:
   push:
     branches: [main]
-    paths: ['server/**', 'scripts/*-db.sh', 'deploy/**', '.github/workflows/server.yml']
+    paths: ['server/**', 'scripts/*-db.sh', 'scripts/render-k3s-config.mjs', 'scripts/bootstrap-k3s.sh', 'deploy/**', '.github/workflows/server.yml']
   pull_request:
-    paths: ['server/**', 'scripts/*-db.sh', 'deploy/**', '.github/workflows/server.yml']
+    paths: ['server/**', 'scripts/*-db.sh', 'scripts/render-k3s-config.mjs', 'scripts/bootstrap-k3s.sh', 'deploy/**', '.github/workflows/server.yml']
+
+permissions:
+  contents: read
 
 jobs:
+  manifests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: azure/setup-kubectl@v4
+        with:
+          version: v1.31.4
+      - name: Build base, overlays and a rendered k3s config with kustomize
+        run: |
+          set -euo pipefail
+          kubectl kustomize deploy/k8s/base > /dev/null
+          kubectl kustomize deploy/k8s/overlays/cn > /dev/null
+          kubectl kustomize deploy/k8s/overlays/global > /dev/null
+          out="local/ci-k3s-cn"
+          node scripts/render-k3s-config.mjs --region cn --domain cn.desk.example.com --output "$out" > /dev/null
+          printf 'components:\n  - ../../deploy/k8s/components/monitoring\n' >> "$out/kustomization.yaml"
+          kubectl kustomize "$out" > /dev/null
+          node scripts/render-k3s-config.mjs --region global --domain 203.0.113.10 --https-port 44205 --output local/ci-k3s-ip > /dev/null
+          kubectl kustomize local/ci-k3s-ip > /dev/null
+      - name: Shell scripts parse
+        run: bash -n scripts/bootstrap-k3s.sh scripts/backup-db.sh scripts/restore-db.sh
+
   test:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: postgres:17-alpine
+        image: postgres:17.2-alpine
         env:
           POSTGRES_USER: desk
           POSTGRES_PASSWORD: desk
@@ -21,7 +49,7 @@ jobs:
         options: >-
           --health-cmd "pg_isready -U desk" --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: redis:7.4.1-alpine
         ports: ['6379:6379']
         options: >-
           --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 3s --health-retries 10
@@ -45,6 +73,8 @@ jobs:
       - run: npm test
       - name: OpenAPI document is up to date
         run: npm run openapi && git diff --exit-code openapi.json
-      - name: Container image builds cleanly
+      - name: Container images build cleanly
         working-directory: .
-        run: docker build -f server/Dockerfile -t desk-remote-server:ci .
+        run: |
+          docker build -f server/Dockerfile -t desk-remote-server:ci .
+          docker build -f deploy/derper/Dockerfile -t desk-remote-derper:ci deploy/derper

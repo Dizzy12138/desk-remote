@@ -57,3 +57,12 @@ spec:
           annotations:
             summary: "PostgreSQL 自动异地备份超过 30 小时未成功"
             description: "请检查 desk-postgres-backup CronJob 日志与对象存储凭据。"
+
+        - alert: DeskHeadscaleBackupStale
+          expr: time() - kube_cronjob_status_last_successful_time{namespace="desk-remote", cronjob="desk-headscale-backup"} > 108000
+          for: 15m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Headscale 状态库自动备份超过 30 小时未成功"
+            description: "请检查 desk-headscale-backup CronJob 日志（db.sqlite 与 noise_private.key 备份）。"

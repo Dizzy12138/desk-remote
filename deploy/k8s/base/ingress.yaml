@@ -28,10 +28,68 @@ spec:
                 name: desk-api
                 port:
                   name: http
+    # Headscale: only the Tailscale client/control endpoints are public. The admin REST API (/api/*) and
+    # /swagger stay cluster-internal (desk-api reaches them via http://desk-headscale:8080).
     - host: mesh.desk.example.com
       http:
         paths:
-          - path: /
+          - path: /ts2021
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /key
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /machine
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /register
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /noise
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /verify
+            pathType: Exact
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /windows
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /apple
             pathType: Prefix
             backend:
               service:

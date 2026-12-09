@@ -15,29 +15,41 @@ spec:
       backoffLimit: 2
       activeDeadlineSeconds: 1800
       template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: desk-postgres-backup
         spec:
           restartPolicy: OnFailure
+          automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
             runAsUser: 100
             runAsGroup: 101
             fsGroup: 101
+            seccompProfile:
+              type: RuntimeDefault
           containers:
             - name: pg-backup
               image: ghcr.io/dizzy12138/desk-remote-server:1.0.0
               imagePullPolicy: IfNotPresent
               command: ["/app/scripts/backup-db.sh"]
               env:
+                - name: DESK_BACKUP_TARGET
+                  value: postgres
                 - name: DESK_BACKUP_DIR
                   value: /backups
                 - name: DESK_BACKUP_RETENTION_DAYS
                   value: "14"
+                - name: HOME
+                  value: /tmp
               envFrom:
                 - secretRef:
                     name: desk-secrets
               volumeMounts:
                 - name: backups
                   mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
               resources:
                 requests:
                   cpu: 100m
@@ -45,10 +57,107 @@ spec:
                 limits:
                   cpu: "1"
                   memory: 512Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
           volumes:
             - name: backups
               persistentVolumeClaim:
                 claimName: desk-backups-pvc
+            - name: tmp
+              emptyDir: {}
+---
+# Headscale keeps its node registry (db.sqlite) and Noise protocol key (noise_private.key) on the RWO PVC of
+# desk-headscale-0. This job is pinned to the same node via podAffinity so it can mount that PVC alongside the
+# running Headscale pod (RWO allows multiple pods on one node; k3s local-path) and take an online sqlite3 `.backup`.
+# The PVC is mounted read-write only because SQLite needs the -shm file to read a WAL database; nothing is modified.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: desk-headscale-backup
+  namespace: desk-remote
+  labels:
+    app.kubernetes.io/name: desk-headscale-backup
+spec:
+  schedule: "45 19 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 7
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: desk-headscale-backup
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          securityContext:
+            # Same UID as Headscale so noise_private.key (0600) is readable.
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            fsGroup: 65532
+            seccompProfile:
+              type: RuntimeDefault
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: desk-headscale
+                  topologyKey: kubernetes.io/hostname
+          containers:
+            - name: headscale-backup
+              image: ghcr.io/dizzy12138/desk-remote-server:1.0.0
+              imagePullPolicy: IfNotPresent
+              command: ["/app/scripts/backup-db.sh"]
+              env:
+                - name: DESK_BACKUP_TARGET
+                  value: headscale
+                - name: DESK_HEADSCALE_DIR
+                  value: /var/lib/headscale
+                - name: DESK_BACKUP_DIR
+                  value: /backups/headscale
+                - name: DESK_BACKUP_RETENTION_DAYS
+                  value: "14"
+                - name: HOME
+                  value: /tmp
+              envFrom:
+                - secretRef:
+                    name: desk-secrets
+              volumeMounts:
+                - name: headscale-data
+                  mountPath: /var/lib/headscale
+                - name: backups
+                  mountPath: /backups
+                - name: tmp
+                  mountPath: /tmp
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+          volumes:
+            - name: headscale-data
+              persistentVolumeClaim:
+                claimName: headscale-data-desk-headscale-0
+            - name: backups
+              persistentVolumeClaim:
+                claimName: desk-backups-pvc
+            - name: tmp
+              emptyDir: {}
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim

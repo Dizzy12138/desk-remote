@@ -16,16 +16,50 @@ spec:
       labels:
         app.kubernetes.io/name: desk-redis
     spec:
+      securityContext:
+        # UID 999 / GID 1000 is the "redis" user of the official alpine image.
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: redis
-          image: redis:7-alpine
-          args: ["--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+          image: redis:7.4.1-alpine
+          args:
+            - "--appendonly"
+            - "yes"
+            - "--maxmemory"
+            - "256mb"
+            - "--maxmemory-policy"
+            - "allkeys-lru"
+            - "--requirepass"
+            - "$(REDIS_PASSWORD)"
+          env:
+            - name: REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: desk-secrets
+                  key: REDIS_PASSWORD
+            # Picked up by redis-cli in the probes below.
+            - name: REDISCLI_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: desk-secrets
+                  key: REDIS_PASSWORD
           ports:
             - name: redis
               containerPort: 6379
           volumeMounts:
             - name: redisdata
               mountPath: /data
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           resources:
             requests:
               cpu: 100m

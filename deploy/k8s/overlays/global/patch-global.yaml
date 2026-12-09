@@ -35,6 +35,24 @@ spec:
                 - name: DESK_BACKUP_S3_URI
                   value: "s3://desk-remote-backups-global/postgres"
 ---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: desk-headscale-backup
+  namespace: desk-remote
+spec:
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          containers:
+            - name: headscale-backup
+              env:
+                - name: DESK_REGION
+                  value: "global"
+                - name: DESK_BACKUP_S3_URI
+                  value: "s3://desk-remote-backups-global/headscale"
+---
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
@@ -58,10 +76,68 @@ spec:
                 name: desk-api
                 port:
                   name: http
+    # Headscale: only the Tailscale client/control endpoints are public. The admin REST API (/api/*) and
+    # /swagger stay cluster-internal (desk-api reaches them via http://desk-headscale:8080).
     - host: mesh.global.desk.example.com
       http:
         paths:
-          - path: /
+          - path: /ts2021
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /key
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /machine
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /register
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /noise
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /verify
+            pathType: Exact
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /windows
+            pathType: Prefix
+            backend:
+              service:
+                name: desk-headscale
+                port:
+                  name: http
+          - path: /apple
             pathType: Prefix
             backend:
               service:
