@@ -5,3 +5,6 @@ node_modules/
 
 Sources/DeskWindows/bin/
 Sources/DeskWindows/obj/
+mobile/android/.gradle/
+mobile/android/**/build/
+mobile/android/local.properties
