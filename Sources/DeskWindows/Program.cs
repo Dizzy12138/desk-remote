@@ -770,7 +770,6 @@ internal sealed class DeskWindow : Form
             return;
         }
 
-        string? ssoServerToLaunch = null;
         DirectAuthOutcome? completedOutcome = null;
         bool requestedBindHost = false;
 
@@ -801,7 +800,7 @@ internal sealed class DeskWindow : Form
             var submitBtn = new Button { Text = "立即登录", AutoSize = true };
             StylePrimary(submitBtn);
             var cancelBtn = new Button { Text = "取消", DialogResult = DialogResult.Cancel, AutoSize = true };
-            var advancedToggle = new Button { Text = "自定义服务器 / 企业 SSO…", AutoSize = true };
+            var advancedToggle = new Button { Text = "自定义服务器…", AutoSize = true };
 
             var advancedPanel = new FlowLayoutPanel
             {
@@ -819,10 +818,9 @@ internal sealed class DeskWindow : Form
             };
             var resetServerBtn = new Button { Text = "恢复官方服务器", AutoSize = true };
             resetServerBtn.Click += (_, _) => serverBox.Text = DeskClient.OfficialServer;
-            var ssoBtn = new Button { Text = "网页 SSO 授权登录", AutoSize = true };
-            advancedPanel.Controls.Add(new Label { Text = "服务器地址（默认无需修改）：", AutoSize = true, ForeColor = Muted });
+            advancedPanel.Controls.Add(new Label { Text = "服务器地址（私有部署选填，默认无需修改）：", AutoSize = true, ForeColor = Muted });
             advancedPanel.Controls.Add(serverBox);
-            advancedPanel.Controls.Add(Row(ssoBtn, resetServerBtn));
+            advancedPanel.Controls.Add(Row(resetServerBtn));
 
             void UpdateModeUi()
             {
@@ -841,14 +839,6 @@ internal sealed class DeskWindow : Form
             loginRadio.CheckedChanged += (_, _) => UpdateModeUi();
             registerRadio.CheckedChanged += (_, _) => UpdateModeUi();
             advancedToggle.Click += (_, _) => advancedPanel.Visible = !advancedPanel.Visible;
-
-            ssoBtn.Click += (_, _) =>
-            {
-                if (string.IsNullOrWhiteSpace(serverBox.Text)) return;
-                ssoServerToLaunch = serverBox.Text.Trim();
-                dialog.DialogResult = DialogResult.Retry;
-                dialog.Close();
-            };
 
             var switchModeBtn = new Button { AutoSize = true, Visible = false };
             switchModeBtn.Click += (_, _) =>
@@ -978,65 +968,7 @@ internal sealed class DeskWindow : Form
                 RefreshControls();
                 nextHostTick = default;
                 status.Text = $"已登录 {completedOutcome.User.DisplayAccount}，设备列表已同步。";
-                return;
             }
-            if (modalResult != DialogResult.Retry || string.IsNullOrWhiteSpace(ssoServerToLaunch))
-            {
-                return;
-            }
-        }
-
-        var draft = await client.BeginControllerSignIn(ssoServerToLaunch);
-        Process.Start(new ProcessStartInfo(draft.ApprovalUrl.AbsoluteUri) { UseShellExecute = true });
-
-        using var waitCts = new CancellationTokenSource();
-        using var waitDialog = new Form
-        {
-            Text = "等待浏览器确认绑定", ClientSize = new Size(440, 165),
-            StartPosition = FormStartPosition.CenterParent, FormBorderStyle = FormBorderStyle.FixedDialog,
-            MaximizeBox = false, MinimizeBox = false
-        };
-        var codeLabel = new Label { Text = $"审批码：{draft.Code}", Font = new Font("Consolas", 16, FontStyle.Bold), AutoSize = true };
-        var hintLabel = new Label { Text = "请在打开的网页中登录并点击「添加为我的个人控制端」…", AutoSize = true, MaximumSize = new Size(405, 0) };
-        var reopenBtn = new Button { Text = "重新打开网页", AutoSize = true };
-        reopenBtn.Click += (_, _) => Process.Start(new ProcessStartInfo(draft.ApprovalUrl.AbsoluteUri) { UseShellExecute = true });
-        var abortBtn = new Button { Text = "取消", DialogResult = DialogResult.Cancel, AutoSize = true };
-        waitDialog.FormClosed += (_, _) => waitCts.Cancel();
-        var waitPanel = new FlowLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(14), FlowDirection = FlowDirection.TopDown };
-        waitPanel.Controls.AddRange([codeLabel, hintLabel, Row(reopenBtn, abortBtn)]);
-        waitDialog.Controls.Add(waitPanel);
-
-        _ = Task.Run(async () =>
-        {
-            while (!waitCts.IsCancellationRequested)
-            {
-                try
-                {
-                    await Task.Delay(2000, waitCts.Token);
-                    if (await client.CompleteControllerSignInIfApproved(draft))
-                    {
-                        if (!waitDialog.IsDisposed)
-                            waitDialog.BeginInvoke(() => { waitDialog.DialogResult = DialogResult.OK; waitDialog.Close(); });
-                        return;
-                    }
-                }
-                catch (OperationCanceledException) { return; }
-                catch (DeskApiException ex) when (ex.StatusCode is 403 or 410)
-                {
-                    if (!waitDialog.IsDisposed)
-                        waitDialog.BeginInvoke(() => { waitDialog.Close(); });
-                    return;
-                }
-                catch { }
-            }
-        }, waitCts.Token);
-
-        if (waitDialog.ShowDialog(this) == DialogResult.OK)
-        {
-            UpdateDevices(await client.Devices());
-            await RefreshVersionInfo();
-            RefreshControls();
-            status.Text = "控制端账号已绑定，可访问授权给你的设备。";
         }
     }
 
@@ -1180,15 +1112,128 @@ internal sealed class DeskWindow : Form
 
     private async Task ShowPassword()
     {
-        if (MessageBox.Show(this, "长期连接密码仅对同一组织内的控制端有效。生成新密码会替换旧密码，继续？", "Desk Remote", MessageBoxButtons.OKCancel) != DialogResult.OK) return;
-        string value = await client.Password();
-        using var dialog = new Form { Text = "本机连接密码", ClientSize = new Size(420, 95), StartPosition = FormStartPosition.CenterParent };
-        var field = new TextBox { ReadOnly = true, Width = 220, Text = value };
-        var copy = new Button { Text = "复制密码", AutoSize = true };
-        copy.Click += (_, _) => Clipboard.SetText(value);
-        var row = Row(field, copy);
-        row.Padding = new Padding(12);
-        dialog.Controls.Add(row);
+        string value = await client.GetOrCreateConnectionPassword();
+        using var dialog = new Form
+        {
+            Text = "设置本机连接密码",
+            ClientSize = new Size(465, 250),
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            StartPosition = FormStartPosition.CenterParent,
+            FormBorderStyle = FormBorderStyle.FixedDialog,
+            MaximizeBox = false,
+            MinimizeBox = false,
+            Font = new Font("Segoe UI", 10),
+            BackColor = Color.White
+        };
+
+        var field = new TextBox
+        {
+            ReadOnly = true,
+            Width = 195,
+            Text = value,
+            UseSystemPasswordChar = true,
+            Font = new Font("Consolas", 11, FontStyle.Bold)
+        };
+        var revealBtn = new Button { Text = "显示", AutoSize = true };
+        revealBtn.Click += (_, _) =>
+        {
+            field.UseSystemPasswordChar = !field.UseSystemPasswordChar;
+            revealBtn.Text = field.UseSystemPasswordChar ? "显示" : "隐藏";
+        };
+        var copyBtn = new Button { Text = "复制密码", AutoSize = true };
+        copyBtn.Click += (_, _) => Clipboard.SetText(field.Text);
+        var randomBtn = new Button { Text = "本机随机刷新", AutoSize = true };
+
+        var customBox = new TextBox
+        {
+            PlaceholderText = "输入自定义连接密码（6～32 位）",
+            UseSystemPasswordChar = true,
+            Width = 285
+        };
+        var saveCustomBtn = new Button { Text = "保存自定义密码", AutoSize = true };
+        StylePrimary(saveCustomBtn);
+        var feedbackLabel = new Label { AutoSize = true, MaximumSize = new Size(425, 0), ForeColor = Muted };
+        var closeBtn = new Button { Text = "完成", DialogResult = DialogResult.OK, AutoSize = true };
+
+        randomBtn.Click += async (_, _) =>
+        {
+            randomBtn.Enabled = false;
+            saveCustomBtn.Enabled = false;
+            try
+            {
+                string rotated = await client.RotateLocalConnectionPassword();
+                field.Text = rotated;
+                feedbackLabel.ForeColor = Accent;
+                feedbackLabel.Text = "已在本机重新生成随机连接密码。";
+            }
+            catch (Exception ex)
+            {
+                feedbackLabel.ForeColor = Danger;
+                feedbackLabel.Text = ex.Message;
+            }
+            finally
+            {
+                randomBtn.Enabled = true;
+                saveCustomBtn.Enabled = true;
+            }
+        };
+
+        saveCustomBtn.Click += async (_, _) =>
+        {
+            string trimmed = customBox.Text.Trim();
+            if (trimmed.Length is < 6 or > 32)
+            {
+                feedbackLabel.ForeColor = Danger;
+                feedbackLabel.Text = "自定义连接密码长度需在 6～32 位之间。";
+                return;
+            }
+            randomBtn.Enabled = false;
+            saveCustomBtn.Enabled = false;
+            try
+            {
+                string saved = await client.SetConnectionPassword(trimmed);
+                field.Text = saved;
+                customBox.Clear();
+                feedbackLabel.ForeColor = Accent;
+                feedbackLabel.Text = "自定义连接密码已生效。";
+            }
+            catch (Exception ex)
+            {
+                feedbackLabel.ForeColor = Danger;
+                feedbackLabel.Text = ex.Message;
+            }
+            finally
+            {
+                randomBtn.Enabled = true;
+                saveCustomBtn.Enabled = true;
+            }
+        };
+
+        var root = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            Padding = new Padding(16),
+            FlowDirection = FlowDirection.TopDown,
+            WrapContents = false
+        };
+        root.Controls.Add(new Label
+        {
+            Text = "连接密码仅保存在本机客户端，服务端仅存储不可逆哈希，后台无法查看或生成。",
+            AutoSize = true,
+            MaximumSize = new Size(425, 0),
+            ForeColor = Muted
+        });
+        root.Controls.Add(new Label { Text = "当前本机连接密码：", AutoSize = true, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), Margin = new Padding(0, 8, 0, 2) });
+        root.Controls.Add(Row(field, revealBtn, copyBtn, randomBtn));
+        root.Controls.Add(new Label { Text = "自定义连接密码：", AutoSize = true, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), Margin = new Padding(0, 6, 0, 2) });
+        root.Controls.Add(Row(customBox, saveCustomBtn));
+        root.Controls.Add(feedbackLabel);
+        root.Controls.Add(Row(closeBtn));
+
+        dialog.Controls.Add(root);
+        dialog.CancelButton = closeBtn;
         dialog.ShowDialog(this);
     }
 

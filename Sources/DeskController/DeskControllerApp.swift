@@ -7,24 +7,59 @@ import SwiftUI
 final class HostSessionMonitor {
     var localDevice: DeskLocalDevice?
     var hostServer: String?
+    var localConnectionPassword: String?
     var actionBusy = false
     private var lastAlertedLease: String?
+    @ObservationIgnored private var embeddedAgent: Process?
+    @ObservationIgnored private var lastAgentEnsure = Date.distantPast
 
     func reload() async {
         if hostServer == nil {
             hostServer = try? await HostSetupView.existingServer()
         }
+        if hostServer != nil {
+            ensureAgentRunning(forceImmediateHeartbeat: localDevice?.statusDetail == "设备离线")
+            if localConnectionPassword == nil,
+               let pwd = try? await HostSetupView.localValue("get-connection-password"),
+               !pwd.isEmpty {
+                localConnectionPassword = pwd
+            }
+        }
         guard let value = try? await HostSetupView.localValue("device-health"),
               let device = try? JSONDecoder().decode(DeskLocalDevice.self, from: Data(value.utf8)) else {
             return
         }
-        localDevice = device
-        if let pending = device.pendingSession, pending.lease != lastAlertedLease {
+        if device.statusDetail == "设备离线" {
+            _ = try? await HostSetupView.localValue("once")
+            if let refreshed = try? await HostSetupView.localValue("device-health"),
+               let updated = try? JSONDecoder().decode(DeskLocalDevice.self, from: Data(refreshed.utf8)) {
+                localDevice = updated
+            } else {
+                localDevice = device
+            }
+        } else {
+            localDevice = device
+        }
+        if let pending = localDevice?.pendingSession, pending.lease != lastAlertedLease {
             lastAlertedLease = pending.lease
             NSApplication.shared.activate(ignoringOtherApps: true)
-        } else if device.pendingSession == nil {
+        } else if localDevice?.pendingSession == nil {
             lastAlertedLease = nil
         }
+    }
+
+    private func ensureAgentRunning(forceImmediateHeartbeat: Bool) {
+        if let embeddedAgent, embeddedAgent.isRunning { return }
+        guard forceImmediateHeartbeat || Date().timeIntervalSince(lastAgentEnsure) > 15 else { return }
+        lastAgentEnsure = Date()
+        embeddedAgent = HostSetupView.spawnBackgroundAgent()
+    }
+
+    func stopEmbeddedAgent() {
+        if let embeddedAgent, embeddedAgent.isRunning {
+            embeddedAgent.terminate()
+        }
+        embeddedAgent = nil
     }
 
     func decide(lease: String, approve: Bool, onError: (String) -> Void) async {
@@ -69,6 +104,7 @@ struct DeskControllerApp: App {
                 .frame(minWidth: 760, minHeight: 545)
                 .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
                     model.disconnect()
+                    hostMonitor.stopEmbeddedAgent()
                 }
         }
         .defaultSize(width: 960, height: 650)
@@ -146,6 +182,8 @@ private struct ControllerView: View {
     @State private var statusBanner: String?
     @State private var directCode = ""
     @State private var directPassword = ""
+    @State private var showLocalPassword = false
+    @State private var customPasswordInput = ""
     @State private var generatedPassword: String?
     @State private var assistance: DeskAssistance?
     @State private var generating = false
@@ -600,14 +638,43 @@ private struct ControllerView: View {
                     }
                     .help("复制设备码")
                 }
+
+                Text("本机连接密码").font(.caption).foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text(showLocalPassword ? (hostMonitor.localConnectionPassword ?? "正在生成…") : "••••••••")
+                        .font(.system(.title3, design: .monospaced).weight(.semibold))
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button {
+                        showLocalPassword.toggle()
+                    } label: {
+                        Label(showLocalPassword ? "隐藏密码" : "显示密码", systemImage: showLocalPassword ? "eye.slash" : "eye")
+                            .labelStyle(.iconOnly)
+                    }
+                    .help(showLocalPassword ? "隐藏连接密码" : "显示连接密码")
+                    if let pwd = hostMonitor.localConnectionPassword, !pwd.isEmpty {
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(pwd, forType: .string)
+                        } label: {
+                            Label("复制连接密码", systemImage: "document.on.document").labelStyle(.iconOnly)
+                        }
+                        .help("复制本机连接密码")
+                    }
+                }
+
                 if let detail = localDevice.statusDetail {
-                    Label(detail, systemImage: localDevice.healthReason == nil ? "desktopcomputer" : "exclamationmark.circle")
+                    Label(detail, systemImage: localDevice.healthReason == nil && detail != "设备离线" ? "desktopcomputer" : "exclamationmark.circle")
                         .font(.callout)
-                        .foregroundStyle(localDevice.healthReason == nil ? Color.secondary : .orange)
+                        .foregroundStyle(localDevice.healthReason == nil && detail != "设备离线" ? Color.secondary : .orange)
                 }
                 HStack {
+                    Button("自定义密码") {
+                        customPasswordInput = ""
+                        generatedPassword = hostMonitor.localConnectionPassword
+                        panel = .password
+                    }
                     Button("临时协助") { panel = .assistance }
-                    Button("连接密码") { panel = .password }
                 }
                 if let reason = localDevice.healthReason,
                    ["capture-permission", "accessibility-permission", "capture", "stream"].contains(reason) {
@@ -696,33 +763,76 @@ private struct ControllerView: View {
 
     private var passwordSheet: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text("本机连接密码").font(.title2.bold())
-            Text("长期连接密码仅对同一组织内的控制端有效。生成新密码会替换旧密码，并结束由旧密码开启的连接。")
+            Text("设置本机连接密码").font(.title2.bold())
+            Text("连接密码由你在此 Mac 本地自定义或随机生成，服务端仅存储不可逆哈希，后台无法查看或生成。修改密码会立即断开旧密码发起的连接。")
+                .font(.callout)
                 .foregroundStyle(.secondary)
-            if let generatedPassword {
-                Text(generatedPassword).font(.title3.monospaced()).textSelection(.enabled)
-                Button("复制密码") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(generatedPassword, forType: .string)
+
+            if let current = generatedPassword ?? hostMonitor.localConnectionPassword, !current.isEmpty {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("当前本机连接密码").font(.caption).foregroundStyle(.secondary)
+                        Text(current).font(.title3.monospaced().bold()).textSelection(.enabled)
+                    }
+                    Spacer()
+                    Button("复制密码") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(current, forType: .string)
+                    }
+                    Button("本机随机刷新") {
+                        Task {
+                            generating = true
+                            passwordError = nil
+                            defer { generating = false }
+                            do {
+                                let fresh = try await HostSetupView.localValue("connection-password")
+                                generatedPassword = fresh
+                                hostMonitor.localConnectionPassword = fresh
+                            } catch {
+                                passwordError = error.localizedDescription
+                            }
+                        }
+                    }
+                    .disabled(generating)
+                }
+                .padding(10)
+                .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10))
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("自定义专属连接密码（6～32 位）").font(.subheadline.weight(.medium))
+                HStack {
+                    SecureField("输入你自己的连接密码", text: $customPasswordInput)
+                        .textFieldStyle(.roundedBorder)
+                    Button("保存自定义密码") {
+                        let candidate = customPasswordInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task {
+                            generating = true
+                            passwordError = nil
+                            defer { generating = false }
+                            do {
+                                let saved = try await HostSetupView.setLocalConnectionPassword(candidate)
+                                generatedPassword = saved
+                                hostMonitor.localConnectionPassword = saved
+                                customPasswordInput = ""
+                            } catch {
+                                passwordError = error.localizedDescription
+                            }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(generating || customPasswordInput.trimmingCharacters(in: .whitespacesAndNewlines).count < 6)
                 }
             }
+
             if let passwordError { Text(passwordError).foregroundStyle(.orange) }
             HStack {
-                Button("关闭") { panel = nil }.disabled(generating)
                 Spacer()
-                Button(generatedPassword == nil ? "生成连接密码" : "重新生成") {
-                    Task {
-                        generating = true
-                        passwordError = nil
-                        defer { generating = false }
-                        do { generatedPassword = try await HostSetupView.localValue("connection-password") }
-                        catch { passwordError = error.localizedDescription }
-                    }
-                }.disabled(generating)
+                Button("完成") { panel = nil }.disabled(generating)
             }
         }
         .padding(24)
-        .frame(width: 400)
+        .frame(width: 440)
         .interactiveDismissDisabled(generating)
     }
 
@@ -807,7 +917,7 @@ private struct DeviceList: View {
                     ContentUnavailableView(
                         monitorUnavailable ? "无法获取设备" : (search.isEmpty ? "暂无设备" : "没有匹配的设备"),
                         systemImage: "macmini",
-                        description: Text(search.isEmpty && !monitorUnavailable ? "管理员在后台为你或你所在的用户组授权设备后，它们会出现在这里。" : "")
+                        description: Text(search.isEmpty && !monitorUnavailable ? "在其他电脑登录同一账号并勾选绑定本机后，设备会自动出现在这里。" : "")
                     )
                 }
             } else {

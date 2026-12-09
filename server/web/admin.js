@@ -163,7 +163,7 @@ function showIdentity() {
 function applyPermissions() {
   const manage = can('manage');
   for (const id of ['invite', 'deployment-profile', 'open-enrollment', 'device-approval-form', 'create-controller', 'controller-approval-form',
-    'create-grant', 'create-device-group', 'create-user-group', 'generate-connection-password', 'password-hint']) {
+    'create-grant', 'create-device-group', 'create-user-group', 'password-hint']) {
     byID(id).hidden = !manage;
   }
   if (!manage) {
@@ -658,24 +658,10 @@ const checkedValues = container => [...container.querySelectorAll('input:checked
 // ---- Devices ----
 
 let displayedDevice = null;
-let passwordDialogVersion = 0;
 const passwordDialog = byID('device-details');
-
-function clearConnectionPassword() {
-  byID('connection-password').value = '';
-  byID('connection-password-result').hidden = true;
-  passwordMessage('');
-}
-
-function passwordMessage(message) {
-  byID('password-message').textContent = message;
-  byID('password-message').hidden = !message;
-}
 
 function closePasswordView() {
   displayedDevice = null;
-  passwordDialogVersion += 1;
-  clearConnectionPassword();
 }
 passwordDialog.querySelector('form').addEventListener('submit', closePasswordView);
 passwordDialog.addEventListener('cancel', closePasswordView);
@@ -683,41 +669,8 @@ passwordDialog.addEventListener('close', () => {
   if (!passwordDialog.open) closePasswordView();
 });
 
-byID('generate-connection-password').addEventListener('click', async event => {
-  const button = event.currentTarget;
-  const device = displayedDevice;
-  const version = passwordDialogVersion;
-  if (!device) return;
-  button.disabled = true;
-  clearConnectionPassword();
-  try {
-    const { password } = await request(`/v1/admin/devices/${device.id}/connection-password`, 'POST');
-    if (version !== passwordDialogVersion || !passwordDialog.open) return;
-    byID('connection-password').value = password;
-    byID('connection-password-result').hidden = false;
-    byID('copy-connection-password').focus();
-  } catch (error) {
-    if (version === passwordDialogVersion && passwordDialog.open) passwordMessage(error.message);
-  } finally {
-    button.disabled = false;
-  }
-});
-
-byID('copy-connection-password').addEventListener('click', async () => {
-  const field = byID('connection-password');
-  try {
-    await navigator.clipboard.writeText(field.value);
-    if (passwordDialog.open) passwordMessage('已复制连接密码。');
-  } catch {
-    field.select();
-    passwordMessage('请按 ⌘C 或 Ctrl+C 复制。');
-  }
-});
-
 function details(device) {
   displayedDevice = device;
-  passwordDialogVersion += 1;
-  clearConnectionPassword();
   byID('detail-title').textContent = device.name;
   const platformLabel = device.platform === 'macos' ? 'macOS' : device.platform === 'windows' ? 'Windows' : (device.platform ?? '');
   const versionText = [platformLabel, device.clientVersion].filter(Boolean).join(' ') || '—';
