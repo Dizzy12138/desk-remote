@@ -283,6 +283,9 @@ byID('sign-in').addEventListener('submit', event => {
       } else if (error.code === 'MULTIPLE_ORGANIZATIONS') {
         byID('login-org-box').open = true;
         byID('login-org').focus();
+      } else if (error.code === 'ACCOUNT_NOT_FOUND') {
+        byID('direct-reg-account').value = account;
+        byID('direct-reg-password').value = body.password;
       }
       throw error;
     }
@@ -303,12 +306,19 @@ byID('direct-register-form').addEventListener('submit', event => {
     };
     const name = byID('direct-reg-name').value.trim();
     if (name) body.name = name;
-    const result = await request('/v1/auth/direct/register', 'POST', body);
-    csrf = result.csrf;
-    form.reset();
-    setAuthTab('login');
-    await loadSession();
-    await enterConsole();
+    try {
+      const result = await request('/v1/auth/direct/register', 'POST', body);
+      csrf = result.csrf;
+      form.reset();
+      setAuthTab('login');
+      await loadSession();
+      await enterConsole();
+    } catch (error) {
+      if (error.code === 'ACCOUNT_EXISTS') {
+        byID('login-email').value = body.account;
+      }
+      throw error;
+    }
   }, event.submitter);
 });
 
