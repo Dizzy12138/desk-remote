@@ -1669,10 +1669,30 @@
     },
     "/v1/connection-password": {
       "post": {
-        "summary": "Rotate the long-term connection password",
+        "summary": "Save a client-computed SHA-256 connection password hash (plaintext never leaves the host)",
         "tags": [
           "host"
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "passwordHash"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "passwordHash": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{64}$"
+                  }
+                }
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Default Response"
@@ -2124,7 +2144,7 @@
     },
     "/v1/direct-session": {
       "post": {
-        "summary": "Start a session with a device code and password",
+        "summary": "Start a session with a device code and password (or client SHA-256 passwordHash)",
         "tags": [
           "controller"
         ],
@@ -2135,8 +2155,7 @@
               "schema": {
                 "type": "object",
                 "required": [
-                  "code",
-                  "password"
+                  "code"
                 ],
                 "properties": {
                   "code": {
@@ -2145,7 +2164,12 @@
                   },
                   "password": {
                     "type": "string",
-                    "pattern": "^[A-Za-z0-9_-]{12}$"
+                    "minLength": 6,
+                    "maxLength": 64
+                  },
+                  "passwordHash": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{64}$"
                   },
                   "displayIndex": {
                     "type": "integer",
@@ -2893,7 +2917,7 @@
     },
     "/v1/admin/devices/{id}/connection-password": {
       "post": {
-        "summary": "Rotate a device connection password",
+        "summary": "Disabled: connection passwords are local to the host client",
         "tags": [
           "admin"
         ],
