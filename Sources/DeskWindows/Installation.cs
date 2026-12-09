@@ -28,7 +28,10 @@ internal static class Installation
     private const string SetupMarker = "setup-complete";
     private static readonly Assembly Bundle = typeof(Installation).Assembly;
 
+    // Components next to a copy in Downloads or %LOCALAPPDATA% are user-writable and must never be launched by SYSTEM,
+    // so only a Program Files installation counts.
     internal static bool IsMsiInstalled =>
+        MachineSecurity.UnderProgramFiles(InstalledBase) &&
         File.Exists(Path.Combine(InstalledBase, "Sunshine", "sunshine.exe")) &&
         File.Exists(Path.Combine(InstalledBase, "Moonlight", "Moonlight.exe"));
 
@@ -59,6 +62,8 @@ internal static class Installation
                 if (key.GetValue("Server") is string s && !string.IsNullOrWhiteSpace(s)) server = s.Trim();
                 if (key.GetValue("Ticket") is string t && !string.IsNullOrWhiteSpace(t)) ticket = t.Trim();
                 if (key.GetValue("Mode") is string m && !string.IsNullOrWhiteSpace(m)) mode = m.Trim().ToLowerInvariant();
+                // Update source and update switch are machine policy only: HKCU is writable by any process of the user.
+                if (hive == Registry.CurrentUser) continue;
                 if (key.GetValue("UpdateUrl") is string u && !string.IsNullOrWhiteSpace(u)) updateUrl = u.Trim();
                 if (key.GetValue("DisableAutoUpdate") is int d) disableUpdate = d != 0;
                 else if (key.GetValue("DisableAutoUpdate") is string ds && bool.TryParse(ds, out bool db)) disableUpdate = db;
@@ -73,7 +78,8 @@ internal static class Installation
         {
             string programDataProfile = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "DeskRemote", "enrollment.json");
-            if (File.Exists(programDataProfile))
+            // Standard users can create files in ProgramData, so only trust a profile placed there by an administrator.
+            if (File.Exists(programDataProfile) && MachineSecurity.IsAdminOwnedFile(programDataProfile))
             {
                 try
                 {
@@ -94,6 +100,23 @@ internal static class Installation
 
         string resolvedMode = mode is "invite" or "deploy" or "controller" ? mode : "deploy";
         return new ManagedPolicy(server, ticket, resolvedMode, updateUrl, disableUpdate);
+    }
+
+    /// <summary>
+    /// Removes the one-time enrollment ticket the MSI stored under HKLM once it has been used: the key is readable by
+    /// every local user, and a deployment ticket could otherwise be reused to enroll other machines.
+    /// </summary>
+    internal static void ForgetInstallTicket()
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\DeskRemote", writable: true);
+            key?.DeleteValue("Ticket", throwOnMissingValue: false);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+        {
+            // Best effort; the server also limits and expires deployment tickets.
+        }
     }
 
     internal static void EnsureProtocolRegistered()
@@ -289,13 +312,18 @@ internal static class Installation
         }
     }
 
-    internal static async Task InstallUnattendedService()
+    internal static async Task InstallUnattendedService(string exportedIdentity)
     {
         string exe = Environment.ProcessPath ?? throw new InvalidOperationException("无法定位当前程序路径。");
+        // The service runs as LocalSystem, so its binary must not be replaceable by a standard user.
+        if (!IsMsiInstalled || !MachineSecurity.UnderProgramFiles(exe))
+            throw new InvalidOperationException("无人值守服务需要使用 MSI 安装版（安装到 Program Files）后再启用。");
         static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
         string binCmd = $"\"{exe}\" --host-service";
         string script = $$"""
             $ErrorActionPreference = 'Stop'
+            $helper = Start-Process -FilePath {{Quote(exe)}} -ArgumentList @('--install-machine-identity', {{Quote("\"" + exportedIdentity + "\"")}}) -Wait -PassThru -WindowStyle Hidden
+            if ($helper.ExitCode -ne 0) { throw "写入本机登记信息失败（$($helper.ExitCode)）。" }
             $svc = Get-Service -Name '{{HostService.ServiceName}}' -ErrorAction SilentlyContinue
             if ($svc) {
                 if ($svc.Status -ne 'Stopped') { Stop-Service -Name '{{HostService.ServiceName}}' -Force }

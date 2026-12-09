@@ -67,8 +67,15 @@ internal record StreamLease(
     long? Expires = null,
     int DisplayIndex = 0,
     DisplayInfo[]? Displays = null,
-    SessionCapabilities? Capabilities = null
+    SessionCapabilities? Capabilities = null,
+    StreamNegotiation? Stream = null
 );
+
+/// <summary>One rung of the stream quality ladder negotiated by the server.</summary>
+internal record StreamProfile(string Tier, int Width, int Height, int Fps, string Codec, int BitrateKbps);
+
+/// <summary>Server-negotiated profiles for a direct (peer-to-peer) path and for a relayed path.</summary>
+internal record StreamNegotiation(string Quality, string Codec, StreamProfile Direct, StreamProfile Relay);
 
 internal record Pairing(string Lease, string Source, string Pin);
 internal record Assistance(string Code, string Password, long Expires);
@@ -238,7 +245,11 @@ internal sealed class DeskClient
 
     internal void ReloadIdentity()
     {
-        Identity? machineHost = TryReadIdentity(MachineIdentityFile, DataProtectionScope.LocalMachine);
+        // A machine identity is only trusted from the protected folder: in a folder standard users can write to it
+        // could have been planted to point the SYSTEM service at someone else's server.
+        Identity? machineHost = MachineSecurity.IsPrivateDirectory(MachineData)
+            ? TryReadIdentity(MachineIdentityFile, DataProtectionScope.LocalMachine)
+            : null;
         Identity? userEntry = machineScopeOnly ? null : TryReadIdentity(IdentityFile, DataProtectionScope.CurrentUser);
 
         if (machineHost is not null && userEntry is not null)
@@ -258,15 +269,63 @@ internal sealed class DeskClient
         }
     }
 
-    internal void PromoteHostIdentityToMachineScope()
+    /// <summary>
+    /// Writes the host identity into the protected machine folder so the LocalSystem service can use it before
+    /// sign-in. Only SYSTEM or an elevated process may do this; returns false (and writes nothing) otherwise.
+    /// </summary>
+    internal bool PromoteHostIdentityToMachineScope()
     {
-        if (Local is not { Registered: true } current) return;
+        if (Local is not { Registered: true } current || !MachineSecurity.IsPrivileged) return false;
+        WriteMachineIdentity(new Identity(current.Server, current.Id, current.DeviceKey, null, true, null));
+        return true;
+    }
+
+    /// <summary>
+    /// Exports the host identity (without controller secrets) to a private temporary file for an elevated helper
+    /// (<c>--install-machine-identity</c>) to install. The caller deletes the file.
+    /// </summary>
+    internal string ExportHostIdentityForElevation()
+    {
+        if (Local is not { Registered: true } current) throw new InvalidOperationException("请先完成本机被控登记。");
         var hostOnly = new Identity(current.Server, current.Id, current.DeviceKey, null, true, null);
-        Directory.CreateDirectory(MachineData);
-        var encrypted = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(hostOnly, Json), null, DataProtectionScope.LocalMachine);
+        string path = Path.Combine(Path.GetTempPath(), $"desk-identity-{Guid.NewGuid():N}.dpapi");
+        File.WriteAllBytes(path, ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(hostOnly, Json), null,
+            DataProtectionScope.LocalMachine));
+        return path;
+    }
+
+    /// <summary>Elevated helper entry point: validates an exported identity and installs it for the service.</summary>
+    internal static void InstallMachineIdentity(string exportPath)
+    {
+        if (!MachineSecurity.IsPrivileged) throw new UnauthorizedAccessException("需要管理员权限。");
+        var identity = TryReadIdentity(exportPath, DataProtectionScope.LocalMachine)
+            ?? throw new InvalidDataException("无效的本机登记信息。");
+        if (!identity.Registered || string.IsNullOrEmpty(identity.DeviceKey) || identity.ControllerKey is not null)
+            throw new InvalidDataException("无效的本机登记信息。");
+        SecureServer(identity.Server);
+        // Rebinding an already installed machine identity to a different server is an explicit admin decision.
+        if (TryReadIdentity(MachineIdentityFile, DataProtectionScope.LocalMachine) is { } existing &&
+            !string.Equals(existing.Server, identity.Server, StringComparison.OrdinalIgnoreCase))
+        {
+            AppendMachineLog($"machine identity moved from {existing.Server} to {identity.Server}");
+        }
+        WriteMachineIdentity(identity);
+    }
+
+    private static void WriteMachineIdentity(Identity identity)
+    {
+        MachineSecurity.EnsurePrivateDirectory(MachineData);
+        var encrypted = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(identity, Json), null, DataProtectionScope.LocalMachine);
         string temp = MachineIdentityFile + ".new";
         File.WriteAllBytes(temp, encrypted);
         File.Move(temp, MachineIdentityFile, overwrite: true);
+    }
+
+    private static void AppendMachineLog(string message)
+    {
+        try { File.AppendAllText(Path.Combine(MachineData, "security.log"), $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}"); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     private static Identity? TryReadIdentity(string path, DataProtectionScope scope)
@@ -583,11 +642,11 @@ internal sealed class DeskClient
 
     internal async Task<Device[]> Devices() => (await Control(HttpMethod.Get, "v1/devices")).Deserialize<Device[]>(Json) ?? [];
 
-    internal async Task<StreamLease> Acquire(string? id, string code, string password, int displayIndex = 0)
+    internal async Task<StreamLease> Acquire(string? id, string code, string password, int displayIndex = 0, string quality = "auto")
     {
         var payload = id is null
-            ? await Control(HttpMethod.Post, "v1/direct-session", new { code, password, displayIndex })
-            : await Control(HttpMethod.Post, $"v1/devices/{Guid.Parse(id):D}/session", new { displayIndex });
+            ? await Control(HttpMethod.Post, "v1/direct-session", new { code, password, displayIndex, quality })
+            : await Control(HttpMethod.Post, $"v1/devices/{Guid.Parse(id):D}/session", new { displayIndex, quality });
         return payload.Deserialize<StreamLease>(Json) ?? throw new InvalidDataException("会话未创建。");
     }
 
@@ -843,7 +902,8 @@ internal sealed class DeskClient
         }
     }
 
-    internal Task Heartbeat(string? issue, string? address, bool unattended = false, DisplayInfo[]? displays = null) =>
+    internal Task Heartbeat(string? issue, string? address, bool unattended = false, DisplayInfo[]? displays = null,
+        IReadOnlyCollection<string>? encoders = null) =>
         Host(HttpMethod.Post, "v1/heartbeat", new
         {
             ready = issue is null,
@@ -852,7 +912,9 @@ internal sealed class DeskClient
             platform = ClientPlatform,
             clientVersion = Installation.Revision,
             unattended,
-            displays = displays ?? ScreenInventory()
+            displays = displays ?? ScreenInventory(),
+            // Hardware encoders Sunshine reported; the server negotiates codec and bitrate from them.
+            media = encoders is { Count: > 0 } ? new { encoders = encoders.ToArray(), maxFps = 60 } : null
         });
 
     internal Task Complete(string lease) => Control(HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/pairing-complete");
@@ -889,6 +951,14 @@ internal sealed class DeskClient
         await using (var output = File.Create(msiPath))
         {
             await response.Content.CopyToAsync(output);
+        }
+        // msiexec runs elevated; only hand it a package signed by the same publisher as this build. Anything else
+        // (including every package for unsigned development builds) is offered as a manual download instead.
+        if (!MachineSecurity.SignedBySamePublisher(msiPath))
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
+            throw new InvalidOperationException("更新包未通过发布者签名校验，已改为在浏览器中打开下载页面，请确认来源后手动安装。");
         }
         Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "msiexec.exe"))
         {

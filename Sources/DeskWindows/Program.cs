@@ -7,7 +7,10 @@ namespace DeskWindows;
 
 internal static class Program
 {
-    internal static string PipeName => "DeskRemote.IPC." + Environment.UserName;
+    // Scoped to the user SID and logon session: a user-name-only name is global, so another signed-in user could
+    // create the pipe first and receive this user's forwarded enrollment links.
+    internal static string PipeName =>
+        $"DeskRemote.IPC.{System.Security.Principal.WindowsIdentity.GetCurrent().User?.Value}.{Process.GetCurrentProcess().SessionId}";
 
     [STAThread]
     private static void Main(string[] args)
@@ -15,6 +18,21 @@ internal static class Program
         if (args.Contains("--host-service", StringComparer.OrdinalIgnoreCase))
         {
             HostService.Run();
+            return;
+        }
+        if (args.Length == 2 && string.Equals(args[0], "--install-machine-identity", StringComparison.OrdinalIgnoreCase))
+        {
+            // Elevated helper launched by InstallUnattendedService; exit code reports success.
+            try
+            {
+                DeskClient.InstallMachineIdentity(args[1]);
+                Environment.ExitCode = 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error.Message);
+                Environment.ExitCode = 1;
+            }
             return;
         }
         ApplicationConfiguration.Initialize();
@@ -33,7 +51,7 @@ internal static class Program
     {
         try
         {
-            using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.Out);
+            using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.Out, PipeOptions.CurrentUserOnly);
             pipe.Connect(1500);
             byte[] bytes = Encoding.UTF8.GetBytes(payload);
             pipe.Write(bytes, 0, bytes.Length);
@@ -148,7 +166,8 @@ internal sealed class DeskWindow : Form
         var brandIcon = (Icon)resourceIcon.Clone();
         Icon = brandIcon;
         tray.Icon = brandIcon;
-        quality.Items.AddRange(["1080p 60 FPS", "4K 60 FPS"]);
+        // "Auto" lets the server pick the best tier the host display, its encoders and the measured path allow.
+        quality.Items.AddRange(["自动（最高 4K 60）", "4K 60 FPS", "1440p 60 FPS", "1080p 60 FPS"]);
         quality.SelectedIndex = 0;
 
         enrollLinkButton = MakeButton("粘贴登记链接", PromptEnrollmentLink);
@@ -308,7 +327,7 @@ internal sealed class DeskWindow : Form
             await Execute(Initialize);
             if (!string.IsNullOrWhiteSpace(initialLaunchUri))
             {
-                await Execute(() => EnrollFromLink(initialLaunchUri));
+                await Execute(() => EnrollFromLink(initialLaunchUri, external: true));
             }
             if (!closing)
             {
@@ -356,7 +375,7 @@ internal sealed class DeskWindow : Form
             try
             {
                 await using var server = new NamedPipeServerStream(Program.PipeName, PipeDirection.In, 1,
-                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+                    PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
                 await server.WaitForConnectionAsync(token);
                 using var reader = new StreamReader(server, Encoding.UTF8);
                 string message = (await reader.ReadToEndAsync(token)).Trim();
@@ -367,7 +386,7 @@ internal sealed class DeskWindow : Form
                         ShowDeskWindow();
                         if (message.StartsWith("deskremote://", StringComparison.OrdinalIgnoreCase))
                         {
-                            await Execute(() => EnrollFromLink(message));
+                            await Execute(() => EnrollFromLink(message, external: true));
                         }
                     });
                 }
@@ -602,8 +621,15 @@ internal sealed class DeskWindow : Form
         if (confirm != DialogResult.OK) return;
 
         streaming.StopHost();
-        client.PromoteHostIdentityToMachineScope();
-        await Installation.InstallUnattendedService();
+        string exported = client.ExportHostIdentityForElevation();
+        try
+        {
+            await Installation.InstallUnattendedService(exported);
+        }
+        finally
+        {
+            try { File.Delete(exported); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+        }
         localHealth.Text = "无人值守服务运行中（支持锁屏与 UAC）";
         status.Text = "已启用 Windows 无人值守远控服务。";
         RefreshControls();
@@ -732,9 +758,44 @@ internal sealed class DeskWindow : Form
         }
     }
 
-    private async Task EnrollFromLink(string rawLink)
+    private bool ConfirmExternalEnrollment(Enrollment profile)
+    {
+        var server = DeskClient.SecureServer(profile.Server);
+        string current = profile.Mode == "controller" ? client.ControllerOrigin ?? "" : client.HostOrigin ?? "";
+        bool switching = current.Length > 0 &&
+            !string.Equals(DeskClient.SecureServer(current).GetLeftPart(UriPartial.Authority),
+                server.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase);
+        string mode = profile.Mode switch
+        {
+            "controller" => "登记为控制端（可用该服务的账号远程控制其他设备）",
+            "deploy" => "部署为被控设备（该服务的管理员可以远程控制这台电脑）",
+            _ => "登记为被控设备（该服务的管理员可以远程控制这台电脑）"
+        };
+        string message = $"一个外部链接请求登记这台电脑。\n\n管理服务：{server.Host}{(server.IsDefaultPort ? "" : ":" + server.Port)}\n登记方式：{mode}\n\n" +
+            (switching
+                ? $"警告：这台电脑当前由 {current} 管理，继续将改为由上述服务管理。如果不是你主动打开的链接，请点击“取消”。"
+                : "只有在你信任该服务并主动打开此链接时才继续。");
+        return MessageBox.Show(this, message, switching ? "警告：将更换管理服务" : "确认登记",
+            MessageBoxButtons.OKCancel, switching ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
+            MessageBoxDefaultButton.Button2) == DialogResult.OK;
+    }
+
+    private string SelectedQuality => quality.SelectedIndex switch
+    {
+        1 => "2160p60",
+        2 => "1440p60",
+        3 => "1080p60",
+        _ => "auto"
+    };
+
+    /// <summary>
+    /// Links opened from a browser or another app (<paramref name="external"/>) are never acted on silently: any web
+    /// page can fire deskremote://enroll, so the user must see and approve the server first.
+    /// </summary>
+    private async Task EnrollFromLink(string rawLink, bool external = false)
     {
         var profile = EnrollmentLink.Parse(rawLink);
+        if (external && !ConfirmExternalEnrollment(profile)) return;
         if (!Installation.Ready) await Initialize();
         if (!Installation.Ready) return;
         await client.Enroll(profile);
@@ -1287,7 +1348,7 @@ internal sealed class DeskWindow : Form
         };
         if (failure != null) localHealth.Text += " · " + failure;
         RefreshControls();
-        await client.Heartbeat(issue, address, unattended: false, displays: DeskClient.ScreenInventory());
+        await client.Heartbeat(issue, address, unattended: false, displays: DeskClient.ScreenInventory(), encoders: streaming.Encoders);
     }
 
     private void UpdateDevices(Device[] latest)
@@ -1369,7 +1430,7 @@ internal sealed class DeskWindow : Form
         status.Text = "建立组网通道";
         await streaming.Join(forController: true);
         status.Text = "验证设备访问权限";
-        var session = await client.Acquire(deviceID, remoteCode, remotePassword);
+        var session = await client.Acquire(deviceID, remoteCode, remotePassword, quality: SelectedQuality);
         stopStream = new CancellationTokenSource();
         try
         {
@@ -1391,10 +1452,12 @@ internal sealed class DeskWindow : Form
                     RefreshControls();
                 }
             }
-            player = await streaming.OpenStream(session, quality.SelectedIndex == 1, stage => status.Text = stage);
+            player = await streaming.OpenStream(session, SelectedQuality, stage => status.Text = stage);
             ConfigureActiveSessionToolbar(session);
             _ = MonitorStream(player, session.Lease, stopStream);
-            status.Text = "远控会话已启动";
+            status.Text = streaming.LastProfile is { } profile && streaming.LastPath is { } path
+                ? $"远控会话已启动 · {StreamProfiles.Describe(profile, path)}"
+                : "远控会话已启动";
         }
         catch (OperationCanceledException)
         {

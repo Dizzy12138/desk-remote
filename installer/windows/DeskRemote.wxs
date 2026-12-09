@@ -19,7 +19,8 @@
 
     <!-- Enterprise deployment properties: msiexec /i DeskRemote.msi SERVER="https://..." TICKET="..." MODE="deploy" /qn -->
     <Property Id="SERVER" Secure="yes" />
-    <Property Id="TICKET" Secure="yes" />
+    <!-- Hidden keeps the ticket out of verbose MSI logs; the service deletes the stored value after enrolling. -->
+    <Property Id="TICKET" Secure="yes" Hidden="yes" />
     <Property Id="MODE" Value="deploy" Secure="yes" />
     <Property Id="UPDATEURL" Secure="yes" />
     <Property Id="DISABLEAUTOUPDATE" Value="0" Secure="yes" />
@@ -102,7 +103,9 @@
       </Component>
 
       <Component Id="EnterpriseTicketProperty" Bitness="always64" Condition="TICKET &lt;&gt; &quot;&quot;">
-        <RegistryValue Root="HKLM" Key="SOFTWARE\DeskRemote" Name="Ticket" Type="string" Value="[TICKET]" KeyPath="yes" />
+        <!-- The ticket itself is not the key path, so removing it after enrollment does not trigger an MSI repair. -->
+        <RegistryValue Root="HKLM" Key="SOFTWARE\DeskRemote" Name="TicketProvisioned" Type="integer" Value="1" KeyPath="yes" />
+        <RegistryValue Root="HKLM" Key="SOFTWARE\DeskRemote" Name="Ticket" Type="string" Value="[TICKET]" />
       </Component>
 
       <Component Id="EnterpriseUpdateProperty" Bitness="always64" Condition="UPDATEURL &lt;&gt; &quot;&quot;">

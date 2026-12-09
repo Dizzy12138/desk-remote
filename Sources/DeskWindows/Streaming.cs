@@ -46,6 +46,20 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
     private string? lastPairing;
     private long startupLogOffset;
     private string? captureIssue;
+    // The service's 14 s loop and its SSE watcher both drive Sunshine; without a lock two StartHost calls could each
+    // launch a SYSTEM Sunshine and orphan one of them.
+    private readonly SemaphoreSlim hostLock = new(1, 1);
+    // StopHost must never wait for hostLock: it is called on the UI thread while a StartHost continuation may need
+    // that thread. It bumps the generation instead, and a start that finishes afterwards discards its process.
+    private readonly object stateGate = new();
+    private long hostGeneration;
+    private readonly HashSet<string> encoders = [];
+
+    /// <summary>Hardware encoders the running Sunshine reported (h264, hevc, av1).</summary>
+    internal IReadOnlyCollection<string> Encoders
+    {
+        get { lock (encoders) return encoders.ToArray(); }
+    }
 
     internal async Task<string> Join(bool forController = false)
     {
@@ -224,11 +238,22 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         int? displayIndex = null,
         Func<string, IEnumerable<string>, Process>? customLauncher = null)
     {
+        await hostLock.WaitAsync();
+        try { await StartHostCore(address, displayIndex, customLauncher); }
+        finally { hostLock.Release(); }
+    }
+
+    private async Task StartHostCore(
+        string address,
+        int? displayIndex,
+        Func<string, IEnumerable<string>, Process>? customLauncher)
+    {
         if (!DeskClient.TailnetAddress(address)) throw new InvalidDataException("被控端需要有效的组网地址。");
         if (customLauncher is not null) hostLauncher = customLauncher;
         int targetDisplay = Math.Max(0, displayIndex ?? currentDisplayIndex);
         if (host is { HasExited: false } && hostAddress == address && currentDisplayIndex == targetDisplay) return;
-        StopHost();
+        StopHostCore();
+        long generation = Interlocked.Read(ref hostGeneration);
         currentDisplayIndex = targetDisplay;
         Directory.CreateDirectory(sunshineData);
         string config = FileInHost("sunshine.conf");
@@ -257,35 +282,68 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         var log = new FileInfo(FileInHost("sunshine.log"));
         startupLogOffset = log.Exists ? log.Length : 0;
         captureIssue = "starting";
-        host = hostLauncher is not null
+        lock (encoders) encoders.Clear();
+        var launched = hostLauncher is not null
             ? hostLauncher(SunshineExe, [config])
             : DeskClient.Launch(SunshineExe, [config]);
-        hostAddress = address;
+        lock (stateGate)
+        {
+            if (generation != Interlocked.Read(ref hostGeneration))
+            {
+                // StopHost ran while this start was in progress.
+                try { launched.Kill(); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
+                launched.Dispose();
+                return;
+            }
+            host = launched;
+            hostAddress = address;
+        }
     }
 
     internal async Task SwitchHostDisplay(int displayIndex)
     {
-        int clamped = Math.Max(0, displayIndex);
-        if (clamped == currentDisplayIndex) return;
-        currentDisplayIndex = clamped;
-        if (hostAddress is { } address)
+        await hostLock.WaitAsync();
+        try
         {
-            StopHost();
-            await StartHost(address, clamped);
+            int clamped = Math.Max(0, displayIndex);
+            if (clamped == currentDisplayIndex) return;
+            currentDisplayIndex = clamped;
+            if (hostAddress is { } address)
+            {
+                StopHostCore();
+                await StartHostCore(address, clamped, null);
+            }
         }
+        finally { hostLock.Release(); }
     }
 
     internal async Task RestartHostIfRunning()
     {
-        string? address = hostAddress;
-        StopHost();
-        if (address is not null)
+        await hostLock.WaitAsync();
+        try
         {
-            await StartHost(address, currentDisplayIndex);
+            string? address = hostAddress;
+            StopHostCore();
+            if (address is not null)
+            {
+                await StartHostCore(address, currentDisplayIndex, null);
+            }
         }
+        finally { hostLock.Release(); }
     }
 
     internal void StopHost()
+    {
+        Interlocked.Increment(ref hostGeneration);
+        StopHostCore();
+    }
+
+    private void StopHostCore()
+    {
+        lock (stateGate) StopHostLocked();
+    }
+
+    private void StopHostLocked()
     {
         if (host is { HasExited: false })
         {
@@ -316,7 +374,18 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
             while (lines.ReadLine() is { } line)
             {
                 if (line.Contains("Found H.264 encoder:", StringComparison.Ordinal))
+                {
                     captureIssue = null;
+                    lock (encoders) encoders.Add("h264");
+                }
+                else if (line.Contains("Found HEVC encoder:", StringComparison.Ordinal))
+                {
+                    lock (encoders) encoders.Add("hevc");
+                }
+                else if (line.Contains("Found AV1 encoder:", StringComparison.Ordinal))
+                {
+                    lock (encoders) encoders.Add("av1");
+                }
                 else if (line.Contains("Unable to find display or encoder", StringComparison.Ordinal) ||
                          line.Contains("Video failed to find working encoder", StringComparison.Ordinal))
                     captureIssue = "capture";
@@ -338,6 +407,13 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
     }
 
     internal async Task AcceptPairing(Pairing? pushedJob = null)
+    {
+        await hostLock.WaitAsync();
+        try { await AcceptPairingCore(pushedJob); }
+        finally { hostLock.Release(); }
+    }
+
+    private async Task AcceptPairingCore(Pairing? pushedJob)
     {
         if (hostAddress is null || host is not { HasExited: false } || !File.Exists(FileInHost("cert.pem"))) return;
         Pairing? job = pushedJob;
@@ -370,7 +446,7 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
             lastPairing = job.Lease;
     }
 
-    internal async Task<Process> OpenStream(StreamLease session, bool ultra, Action<string> reportStage)
+    internal async Task<Process> OpenStream(StreamLease session, string quality, Action<string> reportStage)
     {
         if (!DeskClient.TailnetAddress(session.Address))
             throw new InvalidDataException("串流会话缺少有效的组网地址。");
@@ -385,9 +461,36 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
             }
             await client.Complete(session.Lease);
         }
-        reportStage("正在打开远程画面");
-        return DeskClient.Launch(MoonlightExe, ["stream", session.Address!, "Desktop", "--resolution", ultra ? "3840x2160" : "1920x1080", "--fps", "60",
-            "--bitrate", ultra ? "40000" : "15000", "--display-mode", "windowed", "--absolute-mouse", "--no-game-optimization"]);
+        reportStage("正在检测网络路径");
+        var path = await ProbePath(session.Address!);
+        var profile = StreamProfiles.Choose(session.Stream, quality, path.Direct);
+        LastPath = path;
+        LastProfile = profile;
+        reportStage($"正在打开远程画面（{StreamProfiles.Describe(profile, path)}）");
+        return DeskClient.Launch(MoonlightExe, StreamProfiles.MoonlightArguments(session.Address!, profile));
+    }
+
+    /// <summary>Network path measured for the last stream (direct peer-to-peer or relayed) and its latency.</summary>
+    internal NetworkPath? LastPath { get; private set; }
+
+    /// <summary>Profile the last stream was opened with.</summary>
+    internal StreamProfile? LastProfile { get; private set; }
+
+    /// <summary>
+    /// Asks the mesh daemon to reach the host directly. <c>tailscale ping</c> keeps trying until NAT traversal yields a
+    /// direct path (or gives up), so the last pong says whether traffic will flow peer-to-peer or through DERP.
+    /// </summary>
+    internal static async Task<NetworkPath> ProbePath(string address)
+    {
+        try
+        {
+            var result = await DeskClient.Run(Installation.NetworkCLI, ["ping", "--c", "8", "--timeout", "2s", address], 20);
+            return NetworkPath.Parse(result.Output);
+        }
+        catch (Exception error) when (error is TimeoutException or FileNotFoundException or InvalidOperationException)
+        {
+            return new NetworkPath(Direct: false, Relay: null, LatencyMs: null);
+        }
     }
 
     private static async Task<bool> ReadPaired(string address)
@@ -397,6 +500,69 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
     }
 
     private string FileInHost(string name) => Path.Combine(sunshineData, name);
+}
+
+/// <summary>Result of a mesh ping: whether the path is direct, the DERP region when relayed, and round-trip time.</summary>
+internal sealed record NetworkPath(bool Direct, string? Relay, int? LatencyMs)
+{
+    private static readonly System.Text.RegularExpressions.Regex Pong = new(
+        @"pong from .* via (?<via>\S+(?:\([^)]*\))?)(?: in (?<ms>\d+(?:\.\d+)?)ms)?",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    internal static NetworkPath Parse(string output)
+    {
+        NetworkPath result = new(false, null, null);
+        foreach (string line in output.Split('\n'))
+        {
+            var match = Pong.Match(line);
+            if (!match.Success) continue;
+            string via = match.Groups["via"].Value;
+            int? latency = double.TryParse(match.Groups["ms"].Value, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out double ms) ? (int)Math.Round(ms) : null;
+            bool relayed = via.StartsWith("DERP(", StringComparison.OrdinalIgnoreCase);
+            result = new NetworkPath(!relayed, relayed ? via[5..].TrimEnd(')') : null, latency);
+        }
+        return result;
+    }
+}
+
+/// <summary>Turns a negotiated profile into Moonlight arguments, with a local fallback for older servers.</summary>
+internal static class StreamProfiles
+{
+    private static readonly Dictionary<string, StreamProfile> Fallback = new()
+    {
+        ["2160p60"] = new("2160p60", 3840, 2160, 60, "h264", 80_000),
+        ["1440p60"] = new("1440p60", 2560, 1440, 60, "h264", 40_000),
+        ["1080p60"] = new("1080p60", 1920, 1080, 60, "h264", 20_000),
+    };
+
+    internal static StreamProfile Choose(StreamNegotiation? negotiated, string quality, bool direct)
+    {
+        if (negotiated is not null) return direct ? negotiated.Direct : negotiated.Relay;
+        // Server predates negotiation: honour an explicit tier, otherwise 4K on direct paths and 1080p when relayed.
+        string tier = quality != "auto" && Fallback.ContainsKey(quality) ? quality : direct ? "2160p60" : "1080p60";
+        var profile = Fallback[tier];
+        return direct ? profile : profile with { BitrateKbps = Math.Min(profile.BitrateKbps, 12_000) };
+    }
+
+    internal static string Describe(StreamProfile profile, NetworkPath path)
+    {
+        string route = path.Direct ? "直连" : path.Relay is { } region ? $"中继 {region}" : "中继";
+        string latency = path.LatencyMs is { } ms ? $" {ms} ms" : "";
+        return $"{profile.Height}p{profile.Fps} · {profile.Codec.ToUpperInvariant()} · {route}{latency}";
+    }
+
+    internal static string[] MoonlightArguments(string address, StreamProfile profile) =>
+    [
+        "stream", address, "Desktop",
+        "--resolution", $"{profile.Width}x{profile.Height}",
+        "--fps", profile.Fps.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        "--bitrate", profile.BitrateKbps.ToString(System.Globalization.CultureInfo.InvariantCulture),
+        // Let Moonlight pick the best codec both ends decode in hardware (AV1 > HEVC > H.264); the bitrate above was
+        // sized for the best codec the host can encode.
+        "--video-codec", "auto",
+        "--display-mode", "windowed", "--absolute-mouse", "--no-game-optimization"
+    ];
 }
 
 internal sealed class NetworkServiceException(string message, Exception? inner = null) : InvalidOperationException(message, inner);

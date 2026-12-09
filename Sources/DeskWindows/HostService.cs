@@ -240,7 +240,9 @@ internal static class HostService
 
     private static async Task RunServiceLoopAsync(CancellationToken token)
     {
-        Directory.CreateDirectory(DeskClient.MachineData);
+        // Lock ProgramData\DeskRemote to SYSTEM and Administrators before reading anything from it (repairs folders
+        // created by older builds with the default, user-writable ProgramData ACL).
+        MachineSecurity.EnsurePrivateDirectory(DeskClient.MachineData);
         await Installation.PrepareComponents();
         var client = new DeskClient(machineScopeOnly: true);
         var streaming = new Streaming(client, DeskClient.MachineData);
@@ -259,6 +261,7 @@ internal static class HostService
                     if (!client.Registered && await Installation.Profile() is { } profile && profile.Mode != "controller")
                     {
                         await client.Enroll(profile);
+                        if (client.Registered) Installation.ForgetInstallTicket();
                     }
 
                     if (client.Registered)
@@ -290,7 +293,7 @@ internal static class HostService
                             issue = address is null ? "network" : "stream";
                         }
 
-                        await client.Heartbeat(issue, address, unattended: true, displays: DeskClient.ScreenInventory());
+                        await client.Heartbeat(issue, address, unattended: true, displays: DeskClient.ScreenInventory(), encoders: streaming.Encoders);
                         if (!sseConnected && address is not null)
                         {
                             await streaming.AcceptPairing();
@@ -355,7 +358,10 @@ internal static class HostService
                         {
                             string safeName = Path.GetFileName(envelope.Name ?? "received.bin");
                             if (string.IsNullOrWhiteSpace(safeName)) safeName = "received.bin";
-                            string target = Path.Combine(DeskClient.MachineData, "Transfers", safeName);
+                            string transfers = Path.Combine(DeskClient.MachineData, "Transfers");
+                            // Received files are for the person at the console: readable by interactive users only.
+                            MachineSecurity.EnsurePrivateDirectory(transfers, interactiveRead: true);
+                            string target = Path.Combine(transfers, safeName);
                             try { await client.DownloadSessionFile(lease, fileId, target, asHost: true); }
                             catch (Exception ex) { LogService($"File receive failed: {ex.Message}"); }
                         }
@@ -455,7 +461,6 @@ internal static class HostService
     {
         try
         {
-            Directory.CreateDirectory(DeskClient.MachineData);
             File.AppendAllText(
                 Path.Combine(DeskClient.MachineData, "host-service.log"),
                 $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}");
