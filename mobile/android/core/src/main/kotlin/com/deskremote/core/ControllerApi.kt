@@ -59,8 +59,13 @@ class ControllerApi(
 
     fun session(lease: String): SessionState = http.execute(http.request("GET", "v1/sessions/$lease"), SessionState.serializer())
 
-    fun renew(lease: String) {
-        http.execute(http.request("PATCH", "v1/sessions/$lease"), OkResult.serializer())
+    /**
+     * Renews the lease. [holdSeconds] (45–600) keeps it alive while the app is in the background behind
+     * Moonlight and may be stopped by Android; a later plain renew never shortens the hold.
+     */
+    fun renew(lease: String, holdSeconds: Int? = null) {
+        val body = holdSeconds?.let { http.jsonBody(RenewRequest.serializer(), RenewRequest(it.coerceIn(45, 600))) }
+        http.execute(http.request("PATCH", "v1/sessions/$lease", body), OkResult.serializer())
     }
 
     fun endSession(lease: String) {

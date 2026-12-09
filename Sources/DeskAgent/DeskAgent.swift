@@ -204,7 +204,7 @@ enum DeskAgent {
                 // Child process started by `run` while privacy screen / input blocking is on (HostSessionGuard.swift).
                 let privacy = arguments.contains("--privacy")
                 let blockInput = arguments.contains("--block-input")
-                await MainActor.run { SessionGuardHelper.run(privacy: privacy, blockInput: blockInput) }
+                await MainActor.run { () -> Void in SessionGuardHelper.run(privacy: privacy, blockInput: blockInput) }
             case "run", "once":
                 let state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先完成设备注册。") }

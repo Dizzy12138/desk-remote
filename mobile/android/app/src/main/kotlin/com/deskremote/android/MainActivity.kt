@@ -21,6 +21,11 @@ class MainActivity : ComponentActivity() {
             DeskTheme { DeskApp(model) }
         }
     }
+
+    override fun onStop() {
+        super.onStop()
+        model.holdSessionInBackground()
+    }
 }
 
 @Composable

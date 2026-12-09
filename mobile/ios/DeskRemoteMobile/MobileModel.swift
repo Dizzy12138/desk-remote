@@ -312,9 +312,11 @@ final class MobileModel {
     // MARK: Background
 
     /// iOS suspends the app soon after Moonlight comes to the front; ask for the extra background time so the
-    /// lease keeps renewing as long as the system allows (see README: sessions end ~45 s after suspension).
+    /// lease keeps renewing as long as the system allows (and holds the lease for 10 minutes server-side).
     func didEnterBackground() {
-        guard session != nil, backgroundTask == .invalid else { return }
+        guard let lease = session?.lease, backgroundTask == .invalid else { return }
+        // Renewals stop once iOS suspends us; ask the server to hold the session for 10 minutes.
+        if let api { Task { try? await api.renew(lease, holdSeconds: 600) } }
         backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "DeskRemoteLease") { [weak self] in
             MainActor.assumeIsolated { self?.endBackgroundTask() }
         }

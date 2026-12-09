@@ -274,3 +274,6 @@ data class OkResult(val ok: Boolean = true)
 data class ErrorBody(val code: String = "UNKNOWN", val message: String = "", val offset: Long? = null)
 
 internal typealias RawJson = JsonObject
+
+@Serializable
+data class RenewRequest(val holdSeconds: Int)

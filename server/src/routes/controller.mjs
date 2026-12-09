@@ -182,13 +182,24 @@ export default async function controllerRoutes(app) {
   });
 
   app.patch('/v1/sessions/:id', {
-    schema: { tags: ['controller'], summary: 'Renew a session lease', params: idParams },
+    config: { invalidMessage: '保持时长需在 45–600 秒之间' },
+    schema: {
+      tags: ['controller'],
+      summary: 'Renew a session lease; mobile controllers may hold it up to 10 minutes while suspended behind Moonlight',
+      params: idParams,
+      body: {
+        type: ['object', 'null'], additionalProperties: false,
+        properties: { holdSeconds: { type: 'integer', minimum: 45, maximum: 600 } },
+      },
+    },
   }, async request => {
     const controller = await controllerContext(app, request);
     const timestamp = now();
+    const hold = request.body?.holdSeconds ? request.body.holdSeconds * 1000 : durations.lease;
+    // GREATEST: a plain renew never shortens a hold granted earlier.
     const result = await db.query(`
-      UPDATE leases SET expires = $1 WHERE id = $2 AND controller_id = $3 AND state = 'active' AND expires > $4
-    `, [timestamp + durations.lease, request.params.id, controller.id, timestamp]);
+      UPDATE leases SET expires = GREATEST(expires, $1) WHERE id = $2 AND controller_id = $3 AND state = 'active' AND expires > $4
+    `, [timestamp + hold, request.params.id, controller.id, timestamp]);
     if (!result.rowCount) throw issue(409, 'SESSION_EXPIRED', '会话已过期');
     return { ok: true };
   });

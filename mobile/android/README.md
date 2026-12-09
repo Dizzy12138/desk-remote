@@ -111,7 +111,8 @@ invalidates the first one. The app returns to the login screen on `CONTROLLER_UN
 ## Known limitations and follow-ups
 
 - **Renewal runs in the ViewModel.** If Android kills the app process while Moonlight is in the foreground, the lease
-  lapses after about 45 s. A foreground service (`dataSync` / `connectedDevice` type) is the robust fix.
+  would lapse; `MainActivity.onStop` therefore asks the server to hold the lease for 10 minutes (`holdSeconds: 600`).
+  A foreground service (`dataSync` / `connectedDevice` type) would remove the 10-minute bound.
 - **Uploads also run in the foreground coroutine.** A checkpoint (upload id + content URI) is persisted, so picking
   the same file again in the same session resumes it. WorkManager would make uploads survive process death on their
   own.

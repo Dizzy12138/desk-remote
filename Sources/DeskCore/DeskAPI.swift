@@ -937,9 +937,12 @@ public struct DeskAPI: Sendable {
                           body: ["code": code, "password": password, "quality": quality.tier])
     }
 
-    public func renew(_ lease: String) async throws {
+    /// Renews the lease. `holdSeconds` (45–600) keeps it alive while a mobile controller is suspended
+    /// behind Moonlight and cannot renew; a later plain renew never shortens the hold.
+    public func renew(_ lease: String, holdSeconds: Int? = nil) async throws {
         guard let uuid = UUID(uuidString: lease) else { throw DeskError.response("会话标识无效。") }
-        let _: OK = try await request("v1/sessions/\(uuid.uuidString.lowercased())", method: "PATCH")
+        let body: [String: any Sendable]? = holdSeconds.map { ["holdSeconds": min(max($0, 45), 600)] }
+        let _: OK = try await request("v1/sessions/\(uuid.uuidString.lowercased())", method: "PATCH", body: body)
     }
 
     public func release(_ lease: String) async throws {

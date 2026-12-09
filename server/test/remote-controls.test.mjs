@@ -187,3 +187,17 @@ test('resumable upload survives an interrupted chunk and verifies SHA-256; downl
   });
   assert.equal((await badPut.json()).code, 'FILE_CHECKSUM_MISMATCH');
 });
+
+test('mobile controllers can hold a lease while suspended, bounded to 10 minutes', async context => {
+  let now = 9_000_000;
+  const { app, request, lease, ctrl } = await activeSession(context, { now: () => now });
+  assert.equal((await request('PATCH', `/v1/sessions/${lease}`, ctrl.key, { holdSeconds: 900 })).status, 400);
+  assert.equal((await request('PATCH', `/v1/sessions/${lease}`, ctrl.key, { holdSeconds: 300 })).status, 200);
+  assert.equal((await request('PATCH', `/v1/sessions/${lease}`, ctrl.key)).status, 200, 'plain renew still works');
+  const { rows: [row] } = await app.desk.db.query('SELECT expires FROM leases WHERE id = $1', [lease]);
+  assert.equal(row.expires, now + 300_000, 'a plain renew does not shorten the hold');
+  now += 240_000;
+  assert.equal((await request('GET', `/v1/sessions/${lease}`, ctrl.key)).data.state, 'active');
+  now += 120_000;
+  assert.equal((await request('GET', `/v1/sessions/${lease}`, ctrl.key)).status, 409);
+});

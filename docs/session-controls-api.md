@@ -27,6 +27,11 @@
   - 若上一次的 `controls.lockOnEnd` 为 true，则锁屏。
 - 收到 `lock-requested` 时立即锁屏。
 
+## 移动端后台保持
+
+- `PATCH /v1/sessions/:id` 可带请求体 `{ "holdSeconds": 45–600 }`。服务端把租约延长到当前时间加上 `holdSeconds`，之后的普通续期不会把它缩短。
+- 移动控制端切到 Moonlight、进入后台前调用一次，避免系统挂起应用后会话过期。
+
 ## 移动端配对
 
 - 移动版 Moonlight 会自己生成 PIN。

@@ -428,6 +428,13 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
 
     fun cancelWaiting() = endSession()
 
+    /** Called when the app goes to the background (usually behind Moonlight): hold the lease for 10 minutes. */
+    fun holdSessionInBackground() {
+        val lease = session?.lease ?: return
+        val client = api ?: return
+        viewModelScope.launch { runCatching { io { client.renew(lease, holdSeconds = 600) } } }
+    }
+
     // ---- controls
 
     fun setControl(update: ControlsUpdate) {
