@@ -87,7 +87,7 @@ curl -sX POST https://desk.example.org/v1/platform/organizations \
 
 - **Windows 开机无人值守服务（`DeskRemoteHost`）**：MSI 安装包默认安装 `LocalSystem` 系统服务 `DeskRemoteHost`（`Desk Remote.exe --host-service`，单文件 EXE 也可在界面一键启用）。开机未登录前自动接入组网并在当前物理/控制台会话（`winsta0\default`）内拉起画面采集，完整支持**登录界面、锁屏界面与 UAC 权限提升弹窗**远控；用户登录后的托盘程序自动切换为连接确认、一键断开与控制端界面。
 - **多显示器识别与会话内实时切屏**：macOS 与 Windows 被控端自动上报显示器列表（分辨率、主副屏标识），控制端（桌面与移动端）可在会话进行中随时通过 `PATCH /v1/sessions/:id/display` 实时切换远端屏幕。
-- **双向剪贴板同步与 SHA-256 安全文件传输（DLP 策略管控）**：仅限当前活跃会话的参与双方读写剪贴板（`GET/POST /v1/sessions/:id/clipboard`）与流式收发文件（`GET/POST /v1/sessions/:id/files`，强制文件名安全净化、端到端 SHA-256 校验与 `session.file-transfer` 审计留痕，会话结束立即清理中转文件）。组织管理员可在「组织设置」独立开关 `allowClipboard`、`allowFileTransfer` 并配置单文件上限 `maxFileTransferMb`（1–500 MB）。
+- **双向剪贴板同步与 SHA-256 安全文件传输（DLP 策略管控）**：仅限当前活跃会话的参与双方读写剪贴板（`GET/POST /v1/sessions/:id/clipboard`）与流式收发文件（`GET/POST /v1/sessions/:id/files`，强制文件名安全净化、端到端 SHA-256 校验与 `session.file-transfer` 审计留痕，会话结束立即清理中转文件）。组织管理员可在「组织设置」独立开关 `allowClipboard`、`allowFileTransfer` 并配置单文件上限 `maxFileTransferMb`（1–102400 MB，大文件走断点续传）。
 - **移动端远控工作台（`/mobile` PWA）**：手机与平板浏览器打开 `/mobile`（可添加到主屏幕），使用成员账号登录后自动签发个人移动控制端身份（`POST /v1/me/mobile-controller`），支持授权设备直连、9 位设备码连接、远端切屏、双向剪贴板、文件上传下载及一键唤起 Moonlight 画面。
 
 ### 人员、角色与登录
