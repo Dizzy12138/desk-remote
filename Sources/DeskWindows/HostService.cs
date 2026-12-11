@@ -346,6 +346,19 @@ internal static class HostService
         var streaming = new Streaming(client, DeskClient.MachineData);
         using var sseCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         var sse = new WatcherState();
+        // Direct (mesh) file port. The service owns the heartbeat, so it also owns port 47900 while it hosts; files
+        // received over it are saved where relayed files go.
+        using var peer = new PeerFileServer(
+            receiveDirectory: TransfersDirectory,
+            targetPath: DeskClient.AvailableFilePath,
+            log: LogService,
+            onReceived: async file =>
+            {
+                await client.ReportPeerFile(file.Lease, file.FileId, file.Name, file.Size, file.Sha256, "delivered", asHost: true,
+                    token: token);
+                LogService($"P2P file received: {file.SavedPath}");
+            });
+        sse.Peer = peer;
         Task? sseTask = null;
         DisplayInfo[]? displays = null;
         uint displaysSession = uint.MaxValue;
@@ -422,7 +435,9 @@ internal static class HostService
 
                         // Session-0 display data would be wrong (one virtual 1024x768 screen) and would cap the stream
                         // profile the server negotiates, so displays are only sent when the console helper read them.
-                        await client.Heartbeat(issue, address, unattended: true, displays: displays, encoders: streaming.Encoders);
+                        bool p2pFiles = peer.Ensure(address);
+                        await client.Heartbeat(issue, address, unattended: true, displays: displays, encoders: streaming.Encoders,
+                            p2pFiles: p2pFiles);
                         if (code is null || codeFor != client.Local?.Id || Environment.TickCount64 - codeAt > 600_000)
                         {
                             code = (await client.LocalDeviceStatus()).Code;
@@ -432,6 +447,12 @@ internal static class HostService
                         if (!sse.Connected && address is not null)
                         {
                             await streaming.AcceptPairing();
+                        }
+                        if (!sse.Connected)
+                        {
+                            // Without the event stream the direct-transfer token would go stale: poll the session.
+                            var local = await client.LocalDeviceStatus();
+                            peer.UpdateSession(local.ActiveSession?.Lease, local.ActiveSession?.Transfer);
                         }
                     }
                 }
@@ -465,6 +486,15 @@ internal static class HostService
         private volatile bool connected;
         internal bool Connected { get => connected; set => connected = value; }
         internal readonly SemaphoreSlim Downloads = new(2, 2);
+        internal PeerFileServer? Peer { get; set; }
+    }
+
+    /// <summary>Received files are for the person at the console: readable by interactive users only.</summary>
+    private static string TransfersDirectory()
+    {
+        string transfers = Path.Combine(DeskClient.MachineData, "Transfers");
+        MachineSecurity.EnsurePrivateDirectory(transfers, interactiveRead: true);
+        return transfers;
     }
 
     /// <summary>
@@ -551,6 +581,8 @@ internal static class HostService
                     onEvent: async envelope =>
                     {
                         backoff = 1;
+                        var activeSession = envelope.LocalDevice.ActiveSession;
+                        state.Peer?.UpdateSession(activeSession?.Lease, activeSession?.Transfer);
                         if (envelope.DisplayIndex is int nextDisplay)
                         {
                             try { await streaming.SwitchHostDisplay(nextDisplay); }
@@ -605,10 +637,7 @@ internal static class HostService
             await state.Downloads.WaitAsync(token);
             try
             {
-                string transfers = Path.Combine(DeskClient.MachineData, "Transfers");
-                // Received files are for the person at the console: readable by interactive users only.
-                MachineSecurity.EnsurePrivateDirectory(transfers, interactiveRead: true);
-                string target = DeskClient.AvailableFilePath(transfers, name);
+                string target = DeskClient.AvailableFilePath(TransfersDirectory(), name);
                 await client.DownloadSessionFile(lease, fileId, target, asHost: true, token: token);
             }
             finally { state.Downloads.Release(); }

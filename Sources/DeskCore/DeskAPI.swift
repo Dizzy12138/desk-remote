@@ -129,6 +129,8 @@ public struct DeskHostSession: Codable, Equatable, Sendable {
     public let displayIndex: Int?
     /// Privacy screen / input blocking / lock-on-end state; always complete on servers with session controls.
     public let controls: DeskSessionControls?
+    /// Token the controller presents to this host's mesh file port; nil refuses every peer-to-peer request.
+    public let transfer: DeskHostTransfer?
 
     public var displayCaller: String {
         if controllerOrgName.isEmpty { return controllerName }
@@ -313,6 +315,8 @@ public struct DeskLease: Decodable, Sendable {
     public let controls: DeskSessionControls?
     /// Last mesh path the controller reported: `direct`, `relay` or `local`.
     public let streamPath: String?
+    /// Host mesh file port for peer-to-peer session files; nil means use the server relay only.
+    public let p2p: DeskPeerEndpoint?
 
     public var isPending: Bool { state == "pending" }
 }
@@ -786,7 +790,9 @@ public struct DeskAPI: Sendable {
         issue: DeskHostIssue? = nil,
         unattended: Bool? = nil,
         displays: [DeskDisplayInfo]? = nil,
-        encoders: [String]? = nil
+        encoders: [String]? = nil,
+        p2pFilePort: Int? = nil,
+        reportsP2PFilePort: Bool = false
     ) async throws {
         let value: any Sendable = address.map { $0 as any Sendable } ?? NSNull()
         var body: [String: any Sendable] = [
@@ -812,6 +818,11 @@ public struct DeskAPI: Sendable {
         if let encoders, !encoders.isEmpty {
             // Hardware encoders Sunshine found; the server negotiates codec and bitrate from them.
             body["media"] = ["encoders": encoders, "maxFps": 60] as [String: any Sendable]
+        }
+        if reportsP2PFilePort {
+            // Sent only by agents that run the mesh file listener: the server keeps the last reported value, so a
+            // stopped listener must report null explicitly (older servers never see the key).
+            body["p2pFilePort"] = p2pFilePort.map { $0 as any Sendable } ?? NSNull()
         }
         let _: OK = try await request("v1/heartbeat", method: "POST", body: body)
     }
@@ -996,7 +1007,7 @@ public struct DeskAPI: Sendable {
         throw URLError(.networkConnectionLost)
     }
 
-    private func readServerSentEvents<R>(
+    func readServerSentEvents<R>(
         url: URL,
         onConnected: (@Sendable () async -> Void)?,
         handle: (String, String) async throws -> R?

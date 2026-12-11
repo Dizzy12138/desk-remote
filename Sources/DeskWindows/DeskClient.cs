@@ -61,9 +61,6 @@ internal record SessionControls(bool PrivacyScreen = false, bool BlockInput = fa
     internal bool AnyActive => PrivacyScreen || BlockInput;
 }
 
-/// <summary>Progress of a file transfer: bytes done of total and the current stage text.</summary>
-internal readonly record struct TransferProgress(long Done, long Total, string Stage);
-
 /// <summary>
 /// State of a resumable upload kept by the UI so a transfer that ran out of retries can be continued later from the
 /// offset the server already holds.
@@ -77,6 +74,8 @@ internal sealed class PendingUpload(string lease, string filePath)
     internal string? Sha256 { get; set; }
     internal long Size { get; set; }
     internal DateTime LastWriteUtc { get; set; }
+    /// <summary>Set once the direct (mesh) attempt failed: the transfer continues through the relay only.</summary>
+    internal bool PeerFailed { get; set; }
 }
 internal record ClipboardState(int Sequence, string? Direction, string? Text, bool Unchanged = false);
 internal record TransferredFile(string Id, string Direction, string Name, long Size, string Sha256, long CreatedAt);
@@ -102,7 +101,9 @@ internal record StreamLease(
     DisplayInfo[]? Displays = null,
     SessionCapabilities? Capabilities = null,
     StreamNegotiation? Stream = null,
-    SessionControls? Controls = null
+    SessionControls? Controls = null,
+    // Host's mesh file port for direct transfer; null = relay only.
+    PeerEndpoint? P2p = null
 );
 
 /// <summary>One rung of the stream quality ladder negotiated by the server.</summary>
@@ -123,7 +124,9 @@ internal record HostSessionInfo(
     long? Expires,
     long? StartedAt,
     int DisplayIndex = 0,
-    SessionControls? Controls = null
+    SessionControls? Controls = null,
+    // Direct-transfer token for this session; null = direct transfer refused.
+    SessionTransfer? Transfer = null
 )
 {
     internal string DisplayCaller =>
@@ -161,6 +164,17 @@ internal record HostEventEnvelope(
     string? FileId = null,
     string? Name = null,
     SessionControls? Controls = null
+);
+
+/// <summary>Controller event stream <c>update</c> during a session (<c>file-offered</c>, <c>file-transferred</c>, …).</summary>
+internal record ControllerSessionEvent(
+    string? Type,
+    string? FileId = null,
+    string? Name = null,
+    long? Size = null,
+    string? Sha256 = null,
+    string? Direction = null,
+    string? Via = null
 );
 
 internal static class EnrollmentLink
@@ -855,7 +869,7 @@ internal sealed class DeskClient
     private static TimeSpan Backoff(int attempt) =>
         TimeSpan.FromMilliseconds(Math.Min(30_000, 1000 * Math.Pow(2, Math.Max(0, attempt - 1))) + Random.Shared.Next(0, 400));
 
-    private static async Task<string> HashFile(string path, long size, IProgress<TransferProgress>? progress, CancellationToken token)
+    internal static async Task<string> HashFile(string path, long size, IProgress<TransferProgress>? progress, CancellationToken token)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true);
@@ -1149,6 +1163,72 @@ internal sealed class DeskClient
         (await Control(HttpMethod.Get, $"v1/sessions/{Guid.Parse(lease):D}")).Deserialize<StreamLease>(Json)
             ?? throw new InvalidDataException("无法读取会话确认状态。");
 
+    /// <summary>Direct (mesh) transfer client used by the controller side.</summary>
+    internal PeerTransferClient Peer { get; } = new();
+
+    /// <summary>
+    /// Peer-to-peer bookkeeping (<c>POST /v1/sessions/:id/p2p-files</c>): <c>offered</c> by the host for a file the
+    /// controller may pull, <c>delivered</c> by the receiver once the SHA-256 matched.
+    /// </summary>
+    internal async Task ReportPeerFile(string lease, string fileId, string name, long size, string sha256, string stage,
+        bool asHost, CancellationToken token = default)
+    {
+        var (origin, key) = Endpoint(asHost);
+        await SendJson(origin, key, HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/p2p-files",
+            new { fileId = Guid.Parse(fileId).ToString("D"), name, size, sha256 = sha256.ToLowerInvariant(), stage }, token);
+    }
+
+    /// <summary>Controller: an offered file could not be pulled directly; the host sends it through the relay instead.</summary>
+    internal async Task RequestPeerRelay(string lease, string fileId, CancellationToken token = default)
+    {
+        var (origin, key) = Endpoint(asHost: false);
+        await SendJson(origin, key, HttpMethod.Post,
+            $"v1/sessions/{Guid.Parse(lease):D}/p2p-files/{Guid.Parse(fileId):D}/relay", null, token);
+    }
+
+    /// <summary>
+    /// Direct upload to the host, after the 2 s probe. Computes the SHA-256 into <paramref name="upload"/> (the relay
+    /// fallback reuses it). Throws <see cref="PeerTransferException"/> when the relay should be used instead.
+    /// </summary>
+    internal async Task<TransferredFile> UploadSessionFilePeer(PendingUpload upload, PeerEndpoint endpoint, string fileId,
+        IProgress<TransferProgress>? progress = null, CancellationToken token = default)
+    {
+        var info = new FileInfo(upload.FilePath);
+        if (!info.Exists || info.Length == 0) throw new InvalidDataException("请选择有效的非空文件。");
+        progress?.Report(new TransferProgress(0, info.Length, "正在探测直连线路"));
+        if (!await Peer.Ping(endpoint, token)) throw new PeerTransferException("无法直连被控端。");
+        if (upload.Sha256 is null || info.Length != upload.Size || info.LastWriteTimeUtc != upload.LastWriteUtc)
+        {
+            upload.Size = info.Length;
+            upload.LastWriteUtc = info.LastWriteTimeUtc;
+            upload.UploadId = null;
+            upload.Sha256 = await HashFile(upload.FilePath, info.Length, progress, token);
+        }
+        string sha = await Peer.Upload(endpoint, fileId, upload.FilePath, upload.Name, upload.Size, upload.Sha256, progress, token);
+        return new TransferredFile(fileId, "controller-to-host", upload.Name, upload.Size, sha,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+    }
+
+    /// <summary>
+    /// Controller event stream for an active session; <paramref name="onUpdate"/> gets each <c>update</c> event.
+    /// Returns when the stream closes or the session ended.
+    /// </summary>
+    internal async Task WatchControllerSession(string lease, Func<ControllerSessionEvent, Task> onUpdate, CancellationToken token)
+    {
+        var (origin, key) = Endpoint(asHost: false);
+        await ReadSseStream(origin, $"v1/controller/events?lease={Guid.Parse(lease):D}", key, onConnected: null,
+            onFrame: async (eventType, data) =>
+            {
+                if (eventType == "ended") return true;
+                if (eventType != "update") return false;
+                ControllerSessionEvent? update;
+                try { update = JsonSerializer.Deserialize<ControllerSessionEvent>(data, Json); }
+                catch (JsonException) { return false; }
+                if (update is not null) await onUpdate(update);
+                return false;
+            }, token);
+    }
+
     internal async Task WatchHostEvents(
         Func<HostEventEnvelope, Task> onEvent,
         Action<bool>? onStateChanged,
@@ -1295,7 +1375,7 @@ internal sealed class DeskClient
     /// as null: the server schema types <c>displays</c> and <c>media</c> as array/object and rejects null with 400.
     /// </summary>
     internal Task Heartbeat(string? issue, string? address, bool unattended = false, DisplayInfo[]? displays = null,
-        IReadOnlyCollection<string>? encoders = null)
+        IReadOnlyCollection<string>? encoders = null, bool p2pFiles = false)
     {
         var body = new Dictionary<string, object?>
         {
@@ -1305,6 +1385,8 @@ internal sealed class DeskClient
             ["platform"] = ClientPlatform,
             ["clientVersion"] = Installation.Revision,
             ["unattended"] = unattended,
+            // Always sent: an omitted value keeps the last one on the server, so a closed port must be reported as null.
+            ["p2pFilePort"] = p2pFiles ? PeerProtocol.Port : null,
         };
         if (displays is { Length: > 0 }) body["displays"] = displays.Take(16).ToArray();
         // Hardware encoders Sunshine reported; the server negotiates codec and bitrate from them.

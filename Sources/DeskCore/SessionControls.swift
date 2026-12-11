@@ -405,12 +405,14 @@ extension DeskAPI {
         fileURL: URL,
         chunkSize preferredChunk: Int = DeskTransferPlan.defaultChunkSize,
         resumeUploadID: String? = nil,
+        sha256 knownDigest: String? = nil,
         progress: (@Sendable (_ sent: Int, _ total: Int) -> Void)? = nil
     ) async throws -> DeskTransferredFile {
         guard let size = Self.fileSize(fileURL) else { throw DeskError.response("无法读取要发送的文件。") }
         guard size > 0 else { throw DeskError.response("不能传输空文件。") }
         progress?(0, size)
-        let digest = try Self.sha256Hex(of: fileURL)
+        // A caller that already hashed the file (the peer-to-peer attempt before falling back) passes the digest.
+        let digest = try knownDigest?.lowercased() ?? Self.sha256Hex(of: fileURL)
 
         var ticket: DeskUploadTicket
         if let resumeUploadID, let existing = try? await uploadStatus(lease: lease, uploadID: resumeUploadID) {
@@ -570,7 +572,7 @@ extension DeskAPI {
     }
 
     /// Writes the response body to `part` in 1 MiB blocks, flushing what arrived even when the stream fails.
-    private static func write(
+    static func write(
         _ bytes: URLSession.AsyncBytes, to part: URL, append: Bool, start: Int, total: Int?,
         progress: (@Sendable (_ received: Int, _ total: Int?) -> Void)?
     ) async throws -> Int {
