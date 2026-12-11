@@ -185,8 +185,22 @@ actor HostSessionControls {
         let running = helper?.isRunning == true
         if wantPrivacy == helperPrivacy, wantBlock == helperBlock, running == (wantPrivacy || wantBlock) { return }
         if let helper, helper.isRunning {
+            // Bounded: `waitUntilExit` would block this actor (and so the end-of-session restore) forever if the
+            // helper hung; escalate to SIGKILL so the overlay and the event tap always go away.
             helper.terminate()
-            helper.waitUntilExit()
+            var waited = 0
+            while helper.isRunning && waited < 100 {
+                usleep(20_000)
+                waited += 1
+            }
+            if helper.isRunning {
+                kill(helper.processIdentifier, SIGKILL)
+                waited = 0
+                while helper.isRunning && waited < 50 {
+                    usleep(20_000)
+                    waited += 1
+                }
+            }
         }
         helper = nil
         helperPrivacy = wantPrivacy

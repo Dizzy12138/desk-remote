@@ -1,3 +1,5 @@
+import CoreGraphics
+import Darwin
 import DeskCore
 import Foundation
 import Security
@@ -55,8 +57,10 @@ final class ManagedSunshine {
             "file_apps = \(file("apps.json").path)", "log_path = \(file("sunshine.log").path)",
             "cert = \(file("cert.pem").path)", "pkey = \(file("key.pem").path)",
         ]
-        if currentDisplayIndex > 0 {
-            definitions.append("output_name = \(currentDisplayIndex)")
+        // Sunshine on macOS selects a display by its CGDirectDisplayID, not by position; the server speaks in
+        // positions of CGGetActiveDisplayList (index 0 is the main display, Sunshine's default).
+        if currentDisplayIndex > 0, let displayID = Self.displayID(atIndex: currentDisplayIndex) {
+            definitions.append("output_name = \(displayID)")
         }
         try Data((definitions.joined(separator: "\n") + "\n").utf8).write(to: config, options: .atomic)
         let desktop = Data(#"{"env":{},"apps":[{"name":"Desktop","exclude-global-prep-cmd":true}]}"#.utf8)
@@ -98,6 +102,23 @@ final class ManagedSunshine {
         while process.isRunning && ContinuousClock.now < deadline && !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(100))
         }
+        // A Sunshine that ignores SIGTERM would keep the stream ports, and `start` would then neither restart it
+        // (still running) nor apply a display switch.
+        if process.isRunning {
+            kill(process.processIdentifier, SIGKILL)
+            for _ in 0..<10 where process.isRunning {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+        }
+    }
+
+    /// The CGDirectDisplayID at `index` in the active display list (the order the agent reports displays in).
+    private static func displayID(atIndex index: Int) -> CGDirectDisplayID? {
+        var count: UInt32 = 0
+        guard CGGetActiveDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        guard CGGetActiveDisplayList(count, &ids, &count) == .success, index >= 0, index < Int(count) else { return nil }
+        return ids[index]
     }
 
     func issue() async -> DeskHostIssue? {

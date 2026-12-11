@@ -261,23 +261,39 @@ final class MobileModel {
         }
     }
 
-    /// Renews the lease every 15 s and refreshes controls / path from the session status.
+    /// Renews the lease every 15 s and refreshes controls / path from the session status. Transient failures
+    /// (no network right after a resume, a 5xx) are retried after 3 s a few times; only a definite answer
+    /// (409 expired, 401) or repeated failures end the session.
     private func keepAlive(api: DeskAPI, lease: String) {
         renewal?.cancel()
         renewal = Task { [weak self] in
+            var failures = 0
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: .seconds(15))
-                    try await self?.renewOnce(api: api, lease: lease)
-                } catch is CancellationError {
+                    try await Task.sleep(for: .seconds(failures == 0 ? 15 : 3))
+                } catch {
                     return
+                }
+                do {
+                    try await self?.renewOnce(api: api, lease: lease)
+                    failures = 0
                 } catch {
                     guard !Task.isCancelled else { return }
+                    failures += 1
+                    if failures < 3, MobileModel.isTransientRenewFailure(error) { continue }
                     self?.sessionEnded("远控会话已结束：\(error.localizedDescription)")
                     return
                 }
             }
         }
+    }
+
+    nonisolated private static func isTransientRenewFailure(_ error: any Error) -> Bool {
+        if let urlError = error as? URLError { return urlError.code != .cancelled }
+        if let deskError = error as? DeskError, case .response(_, let status?) = deskError {
+            return status == 408 || status == 429 || (500...599).contains(status)
+        }
+        return false
     }
 
     private func renewOnce(api: DeskAPI, lease: String) async throws {
@@ -343,6 +359,8 @@ final class MobileModel {
         do {
             try await renewOnce(api: api, lease: lease)
         } catch {
+            // The network is often not back yet right after a resume; the renewal loop keeps retrying those.
+            guard !MobileModel.isTransientRenewFailure(error), session?.lease == lease else { return }
             sessionEnded("远控会话已结束：\(error.localizedDescription)")
         }
     }

@@ -118,7 +118,7 @@ enum DeskAgent {
                 }
                 FileHandle.standardOutput.write(try JSONEncoder().encode(payload))
             case "device-code", "device-health", "get-connection-password", "connection-password", "set-connection-password", "assistance-password":
-                var state = try load()
+                let state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
                 let api = try deviceAPI(state)
                 if arguments.first == "device-code" {
@@ -128,30 +128,18 @@ enum DeskAgent {
                 } else if arguments.first == "assistance-password" {
                     FileHandle.standardOutput.write(try await JSONEncoder().encode(api.generateAssistance()))
                 } else if arguments.first == "get-connection-password" {
-                    if let existing = state.localConnectionPassword, !existing.isEmpty {
-                        print(existing)
-                    } else {
-                        let pwd = try generateLocalPassword()
-                        try await api.setConnectionPassword(password: pwd)
-                        state.localConnectionPassword = pwd
-                        try save(state)
-                        print(pwd)
-                    }
+                    print(try await ensureLocalConnectionPassword(api: api))
                 } else if arguments.first == "set-connection-password" {
                     let raw = (environment["DESK_NEW_CONNECTION_PASSWORD"] ?? (arguments.count >= 2 ? arguments[1] : ""))
                         .trimmingCharacters(in: .whitespacesAndNewlines)
                     guard (6...64).contains(raw.count) else {
                         throw DeskError.response("本机连接密码长度需为 6 至 64 位字符。")
                     }
-                    try await api.setConnectionPassword(password: raw)
-                    state.localConnectionPassword = raw
-                    try save(state)
+                    try await replaceLocalConnectionPassword(raw, api: api)
                     print(raw)
                 } else {
                     let pwd = try generateLocalPassword()
-                    try await api.setConnectionPassword(password: pwd)
-                    state.localConnectionPassword = pwd
-                    try save(state)
+                    try await replaceLocalConnectionPassword(pwd, api: api)
                     print(pwd)
                 }
             case "approve-session", "reject-session", "disconnect-session":
@@ -245,11 +233,11 @@ enum DeskAgent {
                         close(runLock)
                         return
                     }
-                    if state.localConnectionPassword == nil || state.localConnectionPassword?.isEmpty == true,
-                       let pwd = try? generateLocalPassword(),
-                       (try? await api.setConnectionPassword(password: pwd)) != nil {
-                        state.localConnectionPassword = pwd
-                        try? save(state)
+                    if state.localConnectionPassword?.isEmpty != false {
+                        // Under the state lock: the app may run `get-connection-password` at the same moment.
+                        if let pwd = try? await ensureLocalConnectionPassword(api: api) {
+                            state.localConnectionPassword = pwd
+                        }
                     }
                     try await monitor(state: state, api: api)
                 }
@@ -829,6 +817,42 @@ enum DeskAgent {
         }
         if FileManager.default.fileExists(atPath: stateFile.path) {
             LocalSecretStorage.restrictPermissions(atPath: stateFile.path, mode: 0o600)
+        }
+    }
+
+    /// Serializes read-modify-write cycles of the state file across agent processes (the LaunchAgent or the
+    /// app's embedded `run`, plus one-shot commands the app starts), so two of them can never register
+    /// different connection passwords and leave the saved one out of step with the server's hash.
+    private static func withStateLock<T>(_ body: () async throws -> T) async throws -> T {
+        let directory = stateFile.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let lock = open(directory.appending(path: "state.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lock >= 0 else { throw DeskError.response("无法锁定本机状态文件。") }
+        defer { close(lock) }
+        guard flock(lock, LOCK_EX) == 0 else { throw DeskError.response("无法锁定本机状态文件。") }
+        return try await body()
+    }
+
+    /// The saved local connection password; when there is none yet, one is generated, registered with the server
+    /// (as a SHA-256 hash) and saved, all under the state lock.
+    private static func ensureLocalConnectionPassword(api: DeskAPI) async throws -> String {
+        try await withStateLock { () async throws -> String in
+            var current = try load()
+            if let existing = current.localConnectionPassword, !existing.isEmpty { return existing }
+            let pwd = try generateLocalPassword()
+            try await api.setConnectionPassword(password: pwd)
+            current.localConnectionPassword = pwd
+            try save(current)
+            return pwd
+        }
+    }
+
+    private static func replaceLocalConnectionPassword(_ pwd: String, api: DeskAPI) async throws {
+        try await withStateLock { () async throws -> Void in
+            var current = try load()
+            try await api.setConnectionPassword(password: pwd)
+            current.localConnectionPassword = pwd
+            try save(current)
         }
     }
 

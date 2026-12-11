@@ -559,6 +559,9 @@ extension DeskAPI {
                     return destination
                 }
             } catch {
+                // Bytes that reached the `.part` file before the drop count as progress: a long download over a
+                // flaky link may be interrupted many times and must only give up after attempts that got nowhere.
+                if (Self.fileSize(part) ?? 0) > existing { failures = 0 }
                 guard Self.isTransient(error), failures < DeskTransferPlan.maxAttempts else { throw error }
                 try await Task.sleep(for: DeskTransferPlan.retryDelay(attempt: failures))
                 failures += 1

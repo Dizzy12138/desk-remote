@@ -100,6 +100,8 @@ final class ControllerModel {
     @ObservationIgnored private var activeNegotiation: DeskStreamNegotiation?
     @ObservationIgnored private var endRequested = false
     @ObservationIgnored private var renewal: Task<Void, Never>?
+    /// The host-consent wait of the connection in progress, cancelled by 「取消请求」.
+    @ObservationIgnored private var consentWait: Task<DeskLease, any Error>?
     @ObservationIgnored private var lastClipboardSequence = 0
 
     init(settings: ControllerSettings? = ControllerSettings.load()) {
@@ -394,9 +396,14 @@ final class ControllerModel {
         guard let remote = files.first(where: { $0.direction == "host-to-controller" }) ?? files.first else {
             return nil
         }
-        let target = directory.appending(path: remote.name.replacingOccurrences(of: "/", with: "_"))
-        try await api.downloadSessionFile(lease: lease, fileId: remote.id, destination: target)
-        return target
+        var name = remote.name.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        if name.isEmpty || name.hasPrefix(".") { name = "received-\(name)" }
+        let target = DeskTransferPlan.uniqueDestination(directory.appending(path: name)) {
+            FileManager.default.fileExists(atPath: $0.path)
+        }
+        // Streams to a `.part` file with Range resume and SHA-256 verification instead of buffering the whole
+        // file in memory (session files can be up to 100 GB).
+        return try await api.downloadSessionFileResumable(lease: lease, fileId: remote.id, destination: target)
     }
 
     private func startConnection(quality: StreamQuality, deviceID: String? = nil,
@@ -473,25 +480,42 @@ final class ControllerModel {
         }
     }
 
+    /// Waits for the host's decision in a child task that `disconnect()` cancels: the SSE request can stay open
+    /// until the host answers, so merely clearing `waitingConsentLease` would leave the UI waiting and could even
+    /// open the stream after the user had cancelled.
     private func waitForHostConsent(api: DeskAPI, lease: String) async throws -> DeskLease {
-        while !Task.isCancelled {
+        let wait = Task { try await ControllerModel.awaitHostConsent(api: api, lease: lease) }
+        consentWait = wait
+        defer { if consentWait == wait { consentWait = nil } }
+        do {
+            let status = try await withTaskCancellationHandler {
+                try await wait.value
+            } onCancel: {
+                wait.cancel()
+            }
             guard waitingConsentLease == lease else { throw CancellationError() }
+            return status
+        } catch {
+            if waitingConsentLease != lease || wait.isCancelled { throw CancellationError() }
+            throw error
+        }
+    }
+
+    nonisolated private static func awaitHostConsent(api: DeskAPI, lease: String) async throws -> DeskLease {
+        while true {
+            try Task.checkCancellation()
             do {
                 return try await api.awaitSessionConsent(lease: lease)
             } catch let error as DeskError {
                 throw error
-            } catch is CancellationError {
-                throw CancellationError()
             } catch {
-                // Fallback to HTTP polling if an intermediate proxy drops or buffers SSE.
-                guard waitingConsentLease == lease else { throw CancellationError() }
+                // Fallback to HTTP polling if an intermediate proxy drops or buffers SSE (or the stream ended).
+                try Task.checkCancellation()
                 try await Task.sleep(for: .seconds(2))
-                guard waitingConsentLease == lease else { throw CancellationError() }
                 let status = try await api.sessionStatus(lease: lease)
                 if !status.isPending { return status }
             }
         }
-        throw CancellationError()
     }
 
     private func pair(executable: URL, address: String, pin: String) async throws {
@@ -509,6 +533,7 @@ final class ControllerModel {
     func disconnect() {
         if waitingConsentLease != nil {
             waitingConsentLease = nil
+            consentWait?.cancel()
         }
         if activeLease != nil { endRequested = true }
         if let player, player.isRunning { player.terminate() }
@@ -596,6 +621,8 @@ final class ControllerModel {
             for _ in 0..<30 where previous.isRunning {
                 try? await Task.sleep(for: .milliseconds(100))
             }
+            // Never run two Moonlight windows against the same host.
+            if previous.isRunning { kill(previous.processIdentifier, SIGKILL) }
         }
         guard activeLease == lease else { return }
         if endRequested {
@@ -611,20 +638,40 @@ final class ControllerModel {
         }
     }
 
+    /// Renews the 45 s lease every 12 s. A transient failure (network blip, 5xx) is retried a few times after
+    /// 3 s instead of tearing down a stream that is still flowing over the mesh; a definite answer (409 expired,
+    /// 401) or repeated failures end the session.
     private func keepAlive(api: DeskAPI, lease: String) {
+        renewal?.cancel()
         renewal = Task { [weak self] in
+            var failures = 0
             while !Task.isCancelled {
                 do {
-                    try await Task.sleep(for: .seconds(12))
+                    try await Task.sleep(for: .seconds(failures == 0 ? 12 : 3))
+                } catch {
+                    return
+                }
+                do {
                     try await api.renew(lease)
+                    failures = 0
                 } catch {
                     guard !Task.isCancelled else { return }
+                    failures += 1
+                    if failures < 3, ControllerModel.isTransientRenewFailure(error) { continue }
                     self?.sessionError = "远控会话已结束：\(error.localizedDescription)"
                     self?.disconnect()
                     return
                 }
             }
         }
+    }
+
+    nonisolated private static func isTransientRenewFailure(_ error: any Error) -> Bool {
+        if let urlError = error as? URLError { return urlError.code != .cancelled }
+        if let deskError = error as? DeskError, case .response(_, let status?) = deskError {
+            return status == 408 || status == 429 || (500...599).contains(status)
+        }
+        return false
     }
 
     private func finished(api: DeskAPI, lease: String, failed: Bool) async {

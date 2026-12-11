@@ -941,9 +941,10 @@ public struct DeskAPI: Sendable {
     }
 
     public func acquire(code: String, password: String, quality: StreamQuality = .auto) async throws -> DeskLease {
+        // Normalized exactly like `setConnectionPassword`, so a pasted password with a stray newline still matches.
         try await request("v1/direct-session", method: "POST", body: [
             "code": code,
-            "passwordHash": Self.sha256Hex(password),
+            "passwordHash": Self.sha256Hex(password.trimmingCharacters(in: .whitespacesAndNewlines)),
             "quality": quality.tier,
         ])
     }
