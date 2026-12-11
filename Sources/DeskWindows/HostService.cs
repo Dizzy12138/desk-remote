@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
 
 namespace DeskWindows;
 
@@ -27,6 +28,12 @@ internal static class HostService
 
     private const uint SC_MANAGER_CONNECT = 0x0001;
     private const uint SERVICE_QUERY_STATUS = 0x0004;
+    private const uint SERVICE_CHANGE_CONFIG = 0x0002;
+    private const uint SERVICE_START = 0x0010;
+    private const uint ERROR_SERVICE_SPECIFIC_ERROR = 1066;
+    private const uint SERVICE_CONFIG_FAILURE_ACTIONS = 2;
+    private const uint SERVICE_CONFIG_FAILURE_ACTIONS_FLAG = 4;
+    private const int SC_ACTION_RESTART = 1;
 
     private const uint TOKEN_DUPLICATE = 0x0002;
     private const uint TOKEN_ASSIGN_PRIMARY = 0x0001;
@@ -88,6 +95,29 @@ internal static class HostService
         public int dwThreadId;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private readonly struct SC_ACTION(int type, uint delay)
+    {
+        public readonly int Type = type;
+        public readonly uint Delay = delay;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_FAILURE_ACTIONS
+    {
+        public uint dwResetPeriod;
+        public IntPtr lpRebootMsg;
+        public IntPtr lpCommand;
+        public uint cActions;
+        public IntPtr lpsaActions;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct SERVICE_FAILURE_ACTIONS_FLAG
+    {
+        public int fFailureActionsOnNonCrashFailures;
+    }
+
     private delegate void ServiceMainProc(int argc, IntPtr argv);
     private delegate uint ServiceControlHandlerEx(uint control, uint eventType, IntPtr eventData, IntPtr context);
 
@@ -111,6 +141,14 @@ internal static class HostService
 
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool CloseServiceHandle(IntPtr hSCObject);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ChangeServiceConfig2W(IntPtr hService, uint dwInfoLevel, ref SERVICE_FAILURE_ACTIONS lpInfo);
+
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool ChangeServiceConfig2W(IntPtr hService, uint dwInfoLevel, ref SERVICE_FAILURE_ACTIONS_FLAG lpInfo);
 
     [DllImport("kernel32.dll")]
     private static extern uint WTSGetActiveConsoleSessionId();
@@ -143,6 +181,17 @@ internal static class HostService
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr hObject);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeProcess(IntPtr hProcess, out uint lpExitCode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool TerminateProcess(IntPtr hProcess, uint uExitCode);
 
     private static IntPtr statusHandle;
     private static ServiceMainProc? pinnedMain;
@@ -198,7 +247,9 @@ internal static class HostService
 
         ReportStatus(SERVICE_START_PENDING, 0, 5000);
         ReportStatus(SERVICE_RUNNING, SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN, 0);
+        EnsureRecoveryActions();
 
+        uint exitCode = 0;
         try
         {
             RunServiceLoopAsync(serviceCts.Token).GetAwaiter().GetResult();
@@ -206,10 +257,13 @@ internal static class HostService
         catch (Exception ex)
         {
             LogService($"Fatal error: {ex}");
+            // A non-zero exit code makes the SCM apply the restart actions; exiting "cleanly" would leave an
+            // unattended machine unreachable until someone signs in.
+            exitCode = 1;
         }
         finally
         {
-            ReportStatus(SERVICE_STOPPED, 0, 0);
+            ReportStatus(SERVICE_STOPPED, 0, 0, exitCode);
         }
     }
 
@@ -224,7 +278,7 @@ internal static class HostService
         return 0;
     }
 
-    private static void ReportStatus(uint state, uint controlsAccepted, uint waitHint)
+    private static void ReportStatus(uint state, uint controlsAccepted, uint waitHint, uint serviceSpecificExitCode = 0)
     {
         if (statusHandle == IntPtr.Zero) return;
         var status = new SERVICE_STATUS
@@ -232,10 +286,53 @@ internal static class HostService
             dwServiceType = SERVICE_WIN32_OWN_PROCESS,
             dwCurrentState = state,
             dwControlsAccepted = controlsAccepted,
-            dwWin32ExitCode = 0,
+            dwWin32ExitCode = serviceSpecificExitCode == 0 ? 0 : ERROR_SERVICE_SPECIFIC_ERROR,
+            dwServiceSpecificExitCode = serviceSpecificExitCode,
             dwWaitHint = waitHint
         };
         SetServiceStatus(statusHandle, ref status);
+    }
+
+    /// <summary>
+    /// Restart the service after a crash or failed start (5 s, 10 s, then every 60 s), also when it stops with an
+    /// error code. Applied by the service itself so MSI and in-app installs get the same recovery policy.
+    /// </summary>
+    private static void EnsureRecoveryActions()
+    {
+        IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
+        if (scm == IntPtr.Zero) return;
+        IntPtr actions = IntPtr.Zero;
+        try
+        {
+            IntPtr svc = OpenServiceW(scm, ServiceName, SERVICE_CHANGE_CONFIG | SERVICE_START);
+            if (svc == IntPtr.Zero) return;
+            try
+            {
+                var steps = new[] { new SC_ACTION(SC_ACTION_RESTART, 5000), new SC_ACTION(SC_ACTION_RESTART, 10_000), new SC_ACTION(SC_ACTION_RESTART, 60_000) };
+                int size = Marshal.SizeOf<SC_ACTION>();
+                actions = Marshal.AllocHGlobal(size * steps.Length);
+                for (int i = 0; i < steps.Length; i++) Marshal.StructureToPtr(steps[i], actions + i * size, false);
+                var failure = new SERVICE_FAILURE_ACTIONS
+                {
+                    dwResetPeriod = 86_400, lpRebootMsg = IntPtr.Zero, lpCommand = IntPtr.Zero,
+                    cActions = (uint)steps.Length, lpsaActions = actions
+                };
+                if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS, ref failure))
+                    LogService($"Setting service recovery actions failed: {Marshal.GetLastWin32Error()}");
+                var flag = new SERVICE_FAILURE_ACTIONS_FLAG { fFailureActionsOnNonCrashFailures = 1 };
+                if (!ChangeServiceConfig2W(svc, SERVICE_CONFIG_FAILURE_ACTIONS_FLAG, ref flag))
+                    LogService($"Setting service recovery flag failed: {Marshal.GetLastWin32Error()}");
+            }
+            finally
+            {
+                CloseServiceHandle(svc);
+            }
+        }
+        finally
+        {
+            if (actions != IntPtr.Zero) Marshal.FreeHGlobal(actions);
+            CloseServiceHandle(scm);
+        }
     }
 
     private static async Task RunServiceLoopAsync(CancellationToken token)
@@ -247,9 +344,14 @@ internal static class HostService
         var client = new DeskClient(machineScopeOnly: true);
         var streaming = new Streaming(client, DeskClient.MachineData);
         using var sseCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        var sse = new WatcherState();
         Task? sseTask = null;
-        bool sseConnected = false;
-        uint trackedSessionId = uint.MaxValue;
+        DisplayInfo[]? displays = null;
+        uint displaysSession = uint.MaxValue;
+        long displaysAt = 0;
+        string? code = null;
+        string? codeFor = null;
+        long codeAt = 0;
 
         try
         {
@@ -268,16 +370,28 @@ internal static class HostService
                     {
                         if (sseTask is null || sseTask.IsCompleted)
                         {
-                            sseTask = StartHostEventWatcher(client, streaming, v => sseConnected = v, sseCts.Token);
+                            sseTask = StartHostEventWatcher(client, streaming, sse, sseCts.Token);
                         }
 
                         uint activeConsole = WTSGetActiveConsoleSessionId();
-                        if (trackedSessionId != uint.MaxValue && activeConsole != uint.MaxValue && activeConsole != trackedSessionId)
+                        uint launched = sunshineSession;
+                        if (activeConsole != uint.MaxValue && launched != uint.MaxValue && launched != activeConsole)
                         {
-                            // Console session switched (login/logout/Fast User Switching): respawn Sunshine into the new active desktop.
+                            // Sunshine runs in another session than the physical console (login/logout, Fast User
+                            // Switching, or it was started in session 0 before a console session existed): respawn it
+                            // into the active desktop.
                             streaming.StopHost();
+                            sunshineSession = uint.MaxValue;
                         }
-                        trackedSessionId = activeConsole;
+
+                        if (activeConsole != displaysSession || Environment.TickCount64 - displaysAt > 300_000)
+                        {
+                            var inventory = await QueryConsoleDisplays(activeConsole, token);
+                            displays = inventory?.Select(entry => entry.Info).ToArray();
+                            streaming.DisplayDevices = inventory?.Select(entry => entry.Device).ToArray();
+                            displaysSession = activeConsole;
+                            displaysAt = Environment.TickCount64;
+                        }
 
                         string? address = null;
                         string? issue;
@@ -287,14 +401,22 @@ internal static class HostService
                             await streaming.StartHost(address, customLauncher: LaunchInActiveConsoleSession);
                             issue = await streaming.HostIssue(address);
                         }
-                        catch (Exception ex)
+                        catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
                         {
                             LogService($"Host stream cycle warning: {ex.Message}");
                             issue = address is null ? "network" : "stream";
                         }
 
-                        await client.Heartbeat(issue, address, unattended: true, displays: DeskClient.ScreenInventory(), encoders: streaming.Encoders);
-                        if (!sseConnected && address is not null)
+                        // Session-0 display data would be wrong (one virtual 1024x768 screen) and would cap the stream
+                        // profile the server negotiates, so displays are only sent when the console helper read them.
+                        await client.Heartbeat(issue, address, unattended: true, displays: displays, encoders: streaming.Encoders);
+                        if (code is null || codeFor != client.Local?.Id || Environment.TickCount64 - codeAt > 600_000)
+                        {
+                            code = (await client.LocalDeviceStatus()).Code;
+                            codeFor = client.Local?.Id;
+                            codeAt = Environment.TickCount64;
+                        }
+                        if (!sse.Connected && address is not null)
                         {
                             await streaming.AcceptPairing();
                         }
@@ -309,6 +431,7 @@ internal static class HostService
                     LogService($"Heartbeat cycle error: {ex.Message}");
                 }
 
+                PublishState(client, code);
                 await Task.Delay(TimeSpan.FromSeconds(14), token);
             }
         }
@@ -320,13 +443,90 @@ internal static class HostService
         {
             sseCts.Cancel();
             streaming.StopHost();
+            HostServiceState.Delete();
+        }
+    }
+
+    private sealed class WatcherState
+    {
+        private volatile bool connected;
+        internal bool Connected { get => connected; set => connected = value; }
+        internal readonly SemaphoreSlim Downloads = new(2, 2);
+    }
+
+    /// <summary>
+    /// Tells the signed-in user's tray app which device this service hosts (no secrets: id, server, device code), so
+    /// the tray only stands down when the service really hosts the same device and can offer to hand its own
+    /// enrollment over otherwise.
+    /// </summary>
+    private static void PublishState(DeskClient client, string? code)
+    {
+        try
+        {
+            var local = client.Registered ? client.Local : null;
+            HostServiceState.Write(new HostServiceState(local is not null, local?.Id, local?.Server, local is null ? null : code,
+                DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            LogService($"Publishing service state failed: {error.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Reads the console session's monitors by running this executable with <c>--display-inventory</c> inside that
+    /// session (the service itself only sees session 0). Null when there is no console session or the helper fails.
+    /// </summary>
+    private static async Task<DisplayInventory.Entry[]?> QueryConsoleDisplays(uint consoleSession, CancellationToken token)
+    {
+        if (consoleSession == uint.MaxValue || Environment.ProcessPath is not { } exe) return null;
+        string output = Path.Combine(DeskClient.MachineData, "console-displays.json");
+        try
+        {
+            File.Delete(output);
+            int? exit = await Task.Run(() => RunInConsoleSession(exe, ["--display-inventory", output], 15_000), token);
+            if (exit != 0) return null;
+            if (!File.Exists(output)) return null;
+            var entries = JsonSerializer.Deserialize<DisplayInventoryFile[]>(await File.ReadAllBytesAsync(output, token), DeskClient.Json);
+            if (entries is not { Length: > 0 }) return null;
+            return entries.Take(16).Select((entry, index) => new DisplayInventory.Entry(
+                new DisplayInfo(index, string.IsNullOrWhiteSpace(entry.Name) ? $"显示器 {index + 1}" : entry.Name[..Math.Min(80, entry.Name.Length)],
+                    Math.Clamp(entry.Width, 1, 32768), Math.Clamp(entry.Height, 1, 32768), entry.Primary),
+                entry.Device ?? "")).ToArray();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or Win32Exception
+            or InvalidOperationException or ArgumentException)
+        {
+            LogService($"Console display inventory failed: {error.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>File format written by <see cref="WriteDisplayInventory"/>.</summary>
+    private sealed record DisplayInventoryFile(int Index, string Name, int Width, int Height, bool Primary, string? Device);
+
+    /// <summary><c>--display-inventory &lt;path&gt;</c>: writes this session's monitors as JSON (run by the service).</summary>
+    internal static int WriteDisplayInventory(string path)
+    {
+        try
+        {
+            var entries = DisplayInventory.Query()
+                .Select(entry => new DisplayInventoryFile(entry.Info.Index, entry.Info.Name ?? "", entry.Info.Width,
+                    entry.Info.Height, entry.Info.Primary, entry.Device))
+                .ToArray();
+            File.WriteAllBytes(path, JsonSerializer.SerializeToUtf8Bytes(entries, DeskClient.Json));
+            return 0;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            return 1;
         }
     }
 
     private static Task StartHostEventWatcher(
         DeskClient client,
         Streaming streaming,
-        Action<bool> setConnected,
+        WatcherState state,
         CancellationToken token) => Task.Run(async () =>
     {
         int backoff = 1;
@@ -337,18 +537,22 @@ internal static class HostService
                 await client.WatchHostEvents(
                     onEvent: async envelope =>
                     {
+                        backoff = 1;
                         if (envelope.DisplayIndex is int nextDisplay)
                         {
-                            try { await streaming.SwitchHostDisplay(nextDisplay); } catch { }
+                            try { await streaming.SwitchHostDisplay(nextDisplay); }
+                            catch (Exception ex) { LogService($"Display switch failed: {ex.Message}"); }
                         }
                         else if (envelope.LocalDevice.ActiveSession?.DisplayIndex is int sessionDisplay)
                         {
-                            try { await streaming.SwitchHostDisplay(sessionDisplay); } catch { }
+                            try { await streaming.SwitchHostDisplay(sessionDisplay); }
+                            catch (Exception ex) { LogService($"Display switch failed: {ex.Message}"); }
                         }
 
                         if (envelope.PairingJob is { } job)
                         {
-                            try { await streaming.AcceptPairing(job); } catch { }
+                            try { await streaming.AcceptPairing(job); }
+                            catch (Exception ex) { LogService($"Pairing failed: {ex.Message}"); }
                         }
 
                         if (envelope.Type == "file-transferred" &&
@@ -356,17 +560,12 @@ internal static class HostService
                             envelope.FileId is { } fileId &&
                             (envelope.Lease ?? envelope.LocalDevice.ActiveSession?.Lease) is { } lease)
                         {
-                            string safeName = Path.GetFileName(envelope.Name ?? "received.bin");
-                            if (string.IsNullOrWhiteSpace(safeName)) safeName = "received.bin";
-                            string transfers = Path.Combine(DeskClient.MachineData, "Transfers");
-                            // Received files are for the person at the console: readable by interactive users only.
-                            MachineSecurity.EnsurePrivateDirectory(transfers, interactiveRead: true);
-                            string target = Path.Combine(transfers, safeName);
-                            try { await client.DownloadSessionFile(lease, fileId, target, asHost: true, token: token); }
-                            catch (Exception ex) { LogService($"File receive failed: {ex.Message}"); }
+                            // Downloads run beside the event stream: a large file must not stall consent, display
+                            // and pairing events for its whole duration.
+                            _ = ReceiveFile(client, state, lease, fileId, envelope.Name, token);
                         }
                     },
-                    onStateChanged: setConnected,
+                    onStateChanged: connected => state.Connected = connected,
                     token: token);
                 backoff = 1;
             }
@@ -374,50 +573,135 @@ internal static class HostService
             {
                 return;
             }
-            catch
+            catch (Exception ex)
             {
+                LogService($"Host event stream error: {ex.Message}");
                 backoff = Math.Min(backoff * 2, 15);
             }
-            setConnected(false);
+            state.Connected = false;
             try { await Task.Delay(TimeSpan.FromSeconds(backoff), token); }
             catch (OperationCanceledException) { return; }
         }
     }, token);
 
+    private static async Task ReceiveFile(DeskClient client, WatcherState state, string lease, string fileId, string? name,
+        CancellationToken token)
+    {
+        try
+        {
+            await state.Downloads.WaitAsync(token);
+            try
+            {
+                string transfers = Path.Combine(DeskClient.MachineData, "Transfers");
+                // Received files are for the person at the console: readable by interactive users only.
+                MachineSecurity.EnsurePrivateDirectory(transfers, interactiveRead: true);
+                string target = DeskClient.AvailableFilePath(transfers, name);
+                await client.DownloadSessionFile(lease, fileId, target, asHost: true, token: token);
+            }
+            finally { state.Downloads.Release(); }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception ex) { LogService($"File receive failed: {ex.Message}"); }
+    }
+
+    private static volatile uint sunshineSession = uint.MaxValue;
+
     /// <summary>
-    /// Spawns <paramref name="binary"/> inside the active console session as <c>SYSTEM</c> on <c>winsta0\default</c>
-    /// by duplicating <c>winlogon.exe</c>'s primary token, allowing capture of login screen, lock screen, and UAC prompts.
-    /// Falls back to direct process launch if no console session is attached yet.
+    /// Sunshine launcher for <see cref="Streaming.StartHost"/>: inside the active console session when there is one,
+    /// otherwise directly (session 0, retried in the console session once one appears).
     /// </summary>
     private static Process LaunchInActiveConsoleSession(string binary, IEnumerable<string> args)
     {
-        uint sessionId = WTSGetActiveConsoleSessionId();
-        if (sessionId == 0xFFFFFFFF) return DeskClient.Launch(binary, args);
+        var arguments = args.ToArray();
+        var process = TryLaunchInConsoleSession(binary, arguments, out uint session);
+        if (process is not null)
+        {
+            sunshineSession = session;
+            return process;
+        }
+        process = DeskClient.Launch(binary, arguments);
+        sunshineSession = 0;
+        return process;
+    }
 
-        Process? winlogon = Process.GetProcessesByName("winlogon")
-            .FirstOrDefault(p => (uint)p.SessionId == sessionId);
-        if (winlogon is null) return DeskClient.Launch(binary, args);
+    private static Process? TryLaunchInConsoleSession(string binary, IEnumerable<string> args, out uint sessionId)
+    {
+        if (CreateInConsoleSession(binary, args, out sessionId) is not { } pi) return null;
+        try
+        {
+            // Look the process up while its handle is still open, so the PID cannot have been reused by an unrelated
+            // process that a later Kill() would then terminate as SYSTEM.
+            return Process.GetProcessById(pi.dwProcessId);
+        }
+        catch (ArgumentException)
+        {
+            throw new InvalidOperationException($"{Path.GetFileName(binary)} 启动后立即退出。");
+        }
+        finally
+        {
+            CloseHandle(pi.hProcess);
+        }
+    }
+
+    /// <summary>Runs a short-lived helper in the console session; its exit code, or null if it could not run in time.</summary>
+    private static int? RunInConsoleSession(string binary, IEnumerable<string> args, uint timeoutMilliseconds)
+    {
+        if (CreateInConsoleSession(binary, args, out _) is not { } pi) return null;
+        try
+        {
+            if (WaitForSingleObject(pi.hProcess, timeoutMilliseconds) != 0)
+            {
+                TerminateProcess(pi.hProcess, 1);
+                return null;
+            }
+            return GetExitCodeProcess(pi.hProcess, out uint code) ? (int)code : null;
+        }
+        finally
+        {
+            CloseHandle(pi.hProcess);
+        }
+    }
+
+    /// <summary>
+    /// Spawns <paramref name="binary"/> inside the active console session as <c>SYSTEM</c> on <c>winsta0\default</c>
+    /// by duplicating <c>winlogon.exe</c>'s primary token, allowing capture of login screen, lock screen, and UAC prompts.
+    /// Returns null when no console session (or its winlogon) is available; the caller owns <c>hProcess</c>.
+    /// </summary>
+    private static PROCESS_INFORMATION? CreateInConsoleSession(string binary, IEnumerable<string> args, out uint sessionId)
+    {
+        sessionId = WTSGetActiveConsoleSessionId();
+        if (sessionId == 0xFFFFFFFF) return null;
+        uint target = sessionId;
+
+        var candidates = Process.GetProcessesByName("winlogon");
+        Process? winlogon = candidates.FirstOrDefault(p => (uint)p.SessionId == target);
+        foreach (var other in candidates)
+        {
+            if (!ReferenceEquals(other, winlogon)) other.Dispose();
+        }
+        if (winlogon is null) return null;
 
         using (winlogon)
         {
-            if (!OpenProcessToken(winlogon.Handle, TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, out IntPtr procToken))
+            IntPtr procToken;
+            try
             {
-                return DeskClient.Launch(binary, args);
+                if (!OpenProcessToken(winlogon.Handle, TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY, out procToken))
+                    return null;
+            }
+            catch (Exception error) when (error is Win32Exception or InvalidOperationException)
+            {
+                // winlogon exited (logoff) between enumeration and opening it.
+                return null;
             }
             try
             {
                 if (!DuplicateTokenEx(procToken, MAXIMUM_ALLOWED, IntPtr.Zero, SecurityIdentification, TokenPrimary, out IntPtr primaryToken))
-                {
-                    return DeskClient.Launch(binary, args);
-                }
+                    return null;
                 try
                 {
-                    var cmd = new StringBuilder();
-                    cmd.Append('"').Append(binary).Append('"');
-                    foreach (string arg in args)
-                    {
-                        cmd.Append(" \"").Append(arg.Replace("\"", "\\\"")).Append('"');
-                    }
+                    var cmd = new StringBuilder(QuoteArgument(binary));
+                    foreach (string arg in args) cmd.Append(' ').Append(QuoteArgument(arg));
 
                     var si = new STARTUPINFO
                     {
@@ -440,10 +724,8 @@ internal static class HostService
                     {
                         throw new Win32Exception(Marshal.GetLastWin32Error());
                     }
-
                     CloseHandle(pi.hThread);
-                    CloseHandle(pi.hProcess);
-                    return Process.GetProcessById(pi.dwProcessId);
+                    return pi;
                 }
                 finally
                 {
@@ -457,17 +739,95 @@ internal static class HostService
         }
     }
 
+    /// <summary>Quotes one argument for CommandLineToArgvW / the MSVC runtime (backslashes before quotes doubled).</summary>
+    internal static string QuoteArgument(string argument)
+    {
+        if (argument.Length > 0 && argument.IndexOfAny([' ', '\t', '\n', '\v', '"']) < 0) return argument;
+        var quoted = new StringBuilder("\"");
+        int backslashes = 0;
+        foreach (char ch in argument)
+        {
+            if (ch == '\\')
+            {
+                backslashes++;
+                continue;
+            }
+            if (ch == '"')
+            {
+                quoted.Append('\\', backslashes * 2 + 1).Append('"');
+            }
+            else
+            {
+                quoted.Append('\\', backslashes).Append(ch);
+            }
+            backslashes = 0;
+        }
+        quoted.Append('\\', backslashes * 2).Append('"');
+        return quoted.ToString();
+    }
+
+    private static readonly object LogGate = new();
+
     private static void LogService(string message)
     {
         try
         {
-            File.AppendAllText(
-                Path.Combine(DeskClient.MachineData, "host-service.log"),
-                $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}");
+            lock (LogGate)
+            {
+                string path = Path.Combine(DeskClient.MachineData, "host-service.log");
+                // The loop logs every 14 s while something is wrong; keep one rotated generation instead of
+                // growing without bound on a machine nobody looks at.
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length > 2 * 1024 * 1024) File.Move(path, path + ".1", overwrite: true);
+                File.AppendAllText(path, $"{DateTimeOffset.UtcNow:O} {message}{Environment.NewLine}");
+            }
         }
         catch
         {
             // Ignore logging I/O errors.
+        }
+    }
+}
+
+/// <summary>
+/// Non-secret status the SYSTEM service publishes for the signed-in user's tray app in an interactive-readable
+/// folder: whether it hosts a device, which one, and its device code.
+/// </summary>
+internal sealed record HostServiceState(bool Registered, string? Id, string? Server, string? Code, long UpdatedAt)
+{
+    private static string Folder => Path.Combine(DeskClient.MachineData, "Public");
+    private static string FilePath => Path.Combine(Folder, "service-state.json");
+
+    /// <summary>The service writes every 14 s; older state belongs to a service that hung or stopped.</summary>
+    internal bool Fresh => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - UpdatedAt < 90_000;
+
+    internal static void Write(HostServiceState state)
+    {
+        MachineSecurity.EnsurePrivateDirectory(Folder, interactiveRead: true);
+        string temporary = FilePath + ".new";
+        File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(state, DeskClient.Json));
+        File.Move(temporary, FilePath, overwrite: true);
+    }
+
+    internal static void Delete()
+    {
+        try { File.Delete(FilePath); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    /// <summary>Current state, or null when the service publishes none (not installed, stopped, or older build).</summary>
+    internal static HostServiceState? Read()
+    {
+        try
+        {
+            // Only trust state SYSTEM/Administrators wrote: the folder is protected, but check the file too.
+            if (!File.Exists(FilePath) || !MachineSecurity.IsAdminOwnedFile(FilePath)) return null;
+            var state = JsonSerializer.Deserialize<HostServiceState>(File.ReadAllBytes(FilePath), DeskClient.Json);
+            return state is { Fresh: true } ? state : null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            return null;
         }
     }
 }

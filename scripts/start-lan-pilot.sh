@@ -25,13 +25,21 @@ for port in 8787 8843 8443; do
     fi
 done
 
-if [[ ! -s "$root/Desk Remote 试点 CA.cer" ]]; then
+# The pilot certificates are short-lived (30 days): re-issue them when they are about to expire instead of letting
+# a long-running pilot fail TLS one month later. A new CA has to be trusted again on the client machines.
+ca_cert="$root/Desk Remote 试点 CA.cer"
+expiring() { [[ ! -s "$1" ]] || ! openssl x509 -checkend 86400 -noout -in "$1" >/dev/null 2>&1; }
+if expiring "$ca_cert"; then
+    if [[ -s "$ca_cert" ]]; then
+        printf '%s\n' '试点 CA 证书即将过期，已重新签发；请在 Windows / Mac 客户端重新信任新的 CA 证书。' >&2
+    fi
+    rm -f "$root/server.pem"
     openssl req -new -newkey rsa:3072 -nodes -x509 -sha256 -days 30 \
         -subj '/CN=Desk Remote LAN Pilot' -addext 'basicConstraints=critical,CA:TRUE' \
         -addext 'keyUsage=critical,keyCertSign,cRLSign' \
         -keyout "$root/ca.key" -out "$root/Desk Remote 试点 CA.cer"
 fi
-if [[ "$(cat "$root/cert-ip" 2>/dev/null || true)" != "$lan_ip" ]] || [[ ! -s "$root/server.pem" ]]; then
+if [[ "$(cat "$root/cert-ip" 2>/dev/null || true)" != "$lan_ip" ]] || expiring "$root/server.pem"; then
     openssl req -new -newkey rsa:2048 -nodes -subj '/CN=Desk Remote LAN' \
         -keyout "$root/server.key" -out "$root/server.csr"
     printf 'subjectAltName=IP:%s\nextendedKeyUsage=serverAuth\nbasicConstraints=critical,CA:FALSE\n' "$lan_ip" > "$root/server.ext"
@@ -83,7 +91,7 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 mesh_url="https://$lan_ip:8443"
-for attempt in {1..30}; do
+for _ in {1..30}; do
     if curl -fsS --connect-timeout 1 --cacert "$root/Desk Remote 试点 CA.cer" "$mesh_url/health" >/dev/null 2>&1; then break; fi
     kill -0 "$mesh_pid" 2>/dev/null || { tail -15 "$root/headscale.log" >&2; exit 1; }
     sleep 1
@@ -93,9 +101,11 @@ if [[ ! -s "$root/headscale.key" ]]; then
     "$headscale" -c "$root/headscale.json" apikeys create --expiration 30d > "$root/headscale.key"
 fi
 if [[ ! -s local/admin.key ]]; then openssl rand -hex 32 > local/admin.key; fi
-export DESK_ADMIN_KEY="$(cat local/admin.key)"
+DESK_ADMIN_KEY="$(cat local/admin.key)"
+export DESK_ADMIN_KEY
 export DESK_HEADSCALE_URL="$mesh_url"
-export DESK_HEADSCALE_API_KEY="$(cat "$root/headscale.key")"
+DESK_HEADSCALE_API_KEY="$(cat "$root/headscale.key")"
+export DESK_HEADSCALE_API_KEY
 export DESK_LAN_TLS_BIND="$lan_ip"
 export DESK_LAN_TLS_CERT="$root/server.pem"
 export DESK_LAN_TLS_KEY="$root/server.key"

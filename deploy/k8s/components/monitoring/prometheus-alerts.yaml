@@ -41,7 +41,8 @@ spec:
             description: "新建立或撤销的远控会话可能无法同步 WireGuard ACL，请立即检查对应 Headscale 分片。"
 
         - alert: DeskApiSinglePodRemaining
-          expr: count(up{job=~".*desk-api.*"} == 1) < 2
+          # "or vector(0)": with every pod down, count() of an empty set returns nothing and would never fire.
+          expr: (count(up{job=~".*desk-api.*"} == 1) or vector(0)) < 2
           for: 2m
           labels:
             severity: warning

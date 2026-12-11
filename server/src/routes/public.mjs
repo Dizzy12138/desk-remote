@@ -148,6 +148,11 @@ export default async function publicRoutes(app) {
     const problem = passwordProblem(password);
     if (problem) throw issue(400, 'WEAK_PASSWORD', problem);
 
+    // Links in real mail must not be built from the attacker-controlled Host header. Checked before anything is
+    // stored, so a misconfigured server does not fill the per-address pending quota with undeliverable requests.
+    if (!app.desk.publicUrl && app.desk.mailer.mode === 'webhook') {
+      throw issue(503, 'PUBLIC_URL_REQUIRED', '服务端未配置 DESK_PUBLIC_URL，暂时无法发送验证邮件');
+    }
     const timestamp = now();
     await db.query('DELETE FROM signup_verifications WHERE expires <= $1', [timestamp]);
     const { pendingFromIp } = await one(db, `
@@ -169,10 +174,6 @@ export default async function publicRoutes(app) {
       ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
     `, [hash(rawToken), organizationName.trim(), slug, ownerName.trim(), email, passwordHash, request.ip, timestamp, expires]);
 
-    // Links in real mail must not be built from the attacker-controlled Host header.
-    if (!app.desk.publicUrl && app.desk.mailer.mode === 'webhook') {
-      throw issue(503, 'PUBLIC_URL_REQUIRED', '服务端未配置 DESK_PUBLIC_URL，暂时无法发送验证邮件');
-    }
     const origin = app.desk.publicUrl ?? `${request.protocol}://${request.host}`;
     const verifyUrl = `${origin}/admin#verify-signup=${rawToken}`;
     const esc = value => String(value).replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]);

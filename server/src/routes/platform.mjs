@@ -4,7 +4,7 @@ import { adminActor, audit } from '../audit.mjs';
 import { all, isUniqueViolation, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { DAY_MS, DEFAULT_GRACE_DAYS, evaluateEntitlement } from '../services/billing.mjs';
-import { endSessions } from '../services/sessions.mjs';
+import { endSessions, notifyLeasesRevoked } from '../services/sessions.mjs';
 import { hash, token, uuidPattern } from '../util.mjs';
 import { insertUser, issueSetupToken, normalizeEmail } from './users.mjs';
 
@@ -212,7 +212,7 @@ export default async function platformRoutes(app) {
     const body = request.body;
     const requestedShard = body.networkShard !== undefined ? validateShard(body.networkShard) : undefined;
     try {
-      const touchedShards = await transaction(db, async client => {
+      const { touchedShards, revoked } = await transaction(db, async client => {
         const current = await one(client, 'SELECT * FROM organizations WHERE id = $1 FOR UPDATE', [id]);
         if (!current) throw issue(404, 'ORGANIZATION_NOT_FOUND', '组织不存在');
         if (id === app.desk.defaultOrgId && body.disabled) throw issue(409, 'DEFAULT_ORGANIZATION', '不能暂停默认组织');
@@ -259,11 +259,13 @@ export default async function platformRoutes(app) {
 
         const hardExpired = (nextExpires != null && (nextGrace ?? nextExpires) <= now()) ||
           (nextBillingStatus === 'canceled' && (nextExpires == null || nextExpires <= now()));
+        let leases = [];
         if (body.disabled || shardChanged || hardExpired) {
-          await client.query(`
+          leases = (await client.query(`
             DELETE FROM leases WHERE device_id IN (SELECT id FROM devices WHERE org_id = $1)
               OR controller_id IN (SELECT id FROM controllers WHERE org_id = $1)
-          `, [id]);
+            RETURNING id, device_id
+          `, [id])).rows;
           const reason = body.disabled
             ? 'organization-disabled'
             : (shardChanged ? 'network-shard-changed' : 'subscription-expired');
@@ -280,9 +282,10 @@ export default async function platformRoutes(app) {
         }
         await audit(client, now(), { ...adminActor(context, request), orgId: id, action: 'organization.update',
           targetType: 'organization', targetId: id, detail: body });
-        return [...new Set([current.network_shard, nextShard])];
+        return { touchedShards: [...new Set([current.network_shard, nextShard])], revoked: leases };
       });
       for (const shard of touchedShards) await app.desk.publishPolicy(shard);
+      await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
       return { ok: true };
     } catch (error) {
       if (isUniqueViolation(error)) throw issue(409, 'CUSTOM_DOMAIN_CONFLICT', '该自定义域名已绑定其他组织');
@@ -334,6 +337,15 @@ export default async function platformRoutes(app) {
           SELECT 'tag:desk-controller-' || id FROM controllers WHERE org_id = $1
         )
       `, [id]);
+      // End sessions explicitly rather than by cascade: cross-organization sessions (external assistance in either
+      // direction) keep a history row in the other organization, which must be closed, and the other side's host or
+      // controller must be told.
+      const leases = (await client.query(`
+        DELETE FROM leases WHERE device_id IN (SELECT id FROM devices WHERE org_id = $1)
+          OR controller_id IN (SELECT id FROM controllers WHERE org_id = $1)
+        RETURNING id, device_id
+      `, [id])).rows;
+      await endSessions(client, now(), 'organization-deleted');
       await client.query('DELETE FROM sessions_history WHERE device_org_id = $1 AND controller_org_id = $1', [id]);
       await client.query('DELETE FROM organizations WHERE id = $1', [id]);
       await audit(client, now(), {
@@ -344,10 +356,11 @@ export default async function platformRoutes(app) {
         targetId: id,
         detail: { slug: current.slug, name: current.name },
       });
-      return { shard: current.network_shard, hostIds, ctrlIds };
+      return { shard: current.network_shard, hostIds, ctrlIds, leases };
     });
 
     await app.desk.publishPolicy(removed.shard);
+    await notifyLeasesRevoked(app.desk.bus, removed.leases, request.log);
     if (app.desk.network) {
       const shardNet = app.desk.network.forShard(removed.shard);
       if (shardNet.removeNodes) {

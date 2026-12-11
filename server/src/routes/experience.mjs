@@ -109,6 +109,14 @@ export function parseRange(header, size) {
   return { start, end };
 }
 
+async function spoolFileExists(path) {
+  try {
+    return (await stat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
 async function hashFile(path) {
   const hasher = createHash('sha256');
   for await (const chunk of createReadStream(path)) hasher.update(chunk);
@@ -404,6 +412,11 @@ export default async function experienceRoutes(app) {
       FROM session_files WHERE id = $1 AND lease_id = $2
     `, [request.params.fileId, request.params.id]);
     if (!file) throw issue(404, 'FILE_NOT_FOUND', '传输文件不存在或随会话结束已清理');
+    // The spool is local disk: answer cleanly (instead of a 500 / truncated 200) when the bytes are not on this
+    // instance, e.g. a multi-replica deployment whose spool directory is not shared between pods.
+    if (!await spoolFileExists(file.storage_path)) {
+      throw issue(404, 'FILE_NOT_FOUND', '传输文件不存在或随会话结束已清理');
+    }
 
     const range = parseRange(request.headers.range, file.byte_size);
     if (range === 'invalid') {
@@ -627,6 +640,9 @@ export default async function experienceRoutes(app) {
       const stream = request.body;
       if (!stream || typeof stream[Symbol.asyncIterator] !== 'function') {
         throw issue(400, 'INVALID_REQUEST', '请使用 application/octet-stream 上传分片');
+      }
+      if (!await spoolFileExists(upload.storage_path)) {
+        throw issue(409, 'UPLOAD_STORAGE_UNAVAILABLE', '上传缓存不可用，请重新创建上传任务');
       }
       const writer = randomUUID();
       const timestamp = now();

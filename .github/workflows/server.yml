@@ -33,8 +33,11 @@ jobs:
           kubectl kustomize "$out" > /dev/null
           node scripts/render-k3s-config.mjs --region global --domain 203.0.113.10 --https-port 44205 --output local/ci-k3s-ip > /dev/null
           kubectl kustomize local/ci-k3s-ip > /dev/null
-      - name: Shell scripts parse
-        run: bash -n scripts/bootstrap-k3s.sh scripts/backup-db.sh scripts/restore-db.sh
+      - name: Shell scripts parse and lint
+        run: |
+          bash -n scripts/bootstrap-k3s.sh scripts/backup-db.sh scripts/restore-db.sh
+          shellcheck -S warning scripts/bootstrap-k3s.sh scripts/backup-db.sh scripts/restore-db.sh
+          node --check scripts/render-k3s-config.mjs
 
   test:
     runs-on: ubuntu-latest
@@ -67,8 +70,14 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: server/package-lock.json
-      - name: Install PostgreSQL client tools for backup/restore drill test
-        run: sudo apt-get update && sudo apt-get install -y postgresql-client
+      # The drill runs scripts/backup-db.sh against the PostgreSQL 17 service. Ubuntu's default client is older,
+      # which makes the script fall back to `docker run postgres:17-alpine`; install the matching PGDG client instead.
+      - name: Install PostgreSQL 17 client tools for backup/restore drill test
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y postgresql-client-17
       - run: npm ci
       - run: npm test
       - name: OpenAPI document is up to date

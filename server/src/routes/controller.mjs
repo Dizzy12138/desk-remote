@@ -1,7 +1,9 @@
 import { timingSafeEqual } from 'node:crypto';
+import { rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { controllerContext } from '../auth.mjs';
 import { audit } from '../audit.mjs';
-import { all, one } from '../db.mjs';
+import { all, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { deviceStatus, deviceStatusDetail, deviceStatusReason } from '../services/devices.mjs';
 import { endSessions, inspectControllerSession, startSession } from '../services/sessions.mjs';
@@ -9,9 +11,14 @@ import { qualityTiers } from '../services/stream.mjs';
 import { durations, hash, uuidPattern } from '../util.mjs';
 import { enforceMinClientVersion } from './client.mjs';
 
-/** Failed direct-connection attempts allowed per window. */
+/**
+ * Failed direct-connection attempts allowed per window. Long-term connection passwords are chosen by people (6+
+ * characters), so the per-device budget uses a long window: with a one-minute window a distributed guesser could keep
+ * trying 30 passwords a minute against one device code indefinitely (43,200 a day).
+ */
 const controllerFailures = 5;
 const codeFailures = 30;
+const codeWindowMs = 15 * 60_000;
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
 
 const deviceColumns = `
@@ -22,12 +29,13 @@ const deviceColumns = `
 /** Records a failed attempt for each subject and reports whether any subject is over its limit. */
 async function countFailure(db, timestamp, subjects) {
   for (const subject of subjects) {
+    const windowMs = subject.startsWith('code:') ? codeWindowMs : durations.attemptWindow;
     await db.query(`
       INSERT INTO connection_attempts (subject, count, window_ends) VALUES ($1, 1, $2)
       ON CONFLICT (subject) DO UPDATE SET
         count = CASE WHEN connection_attempts.window_ends <= $3 THEN 1 ELSE connection_attempts.count + 1 END,
         window_ends = CASE WHEN connection_attempts.window_ends <= $3 THEN $2 ELSE connection_attempts.window_ends END
-    `, [subject, timestamp + durations.attemptWindow, timestamp]);
+    `, [subject, timestamp + windowMs, timestamp]);
   }
 }
 
@@ -216,17 +224,19 @@ export default async function controllerRoutes(app) {
     schema: { tags: ['controller'], summary: 'End a session', params: idParams },
   }, async request => {
     const controller = await controllerContext(app, request);
-    const removed = await one(db, 'DELETE FROM leases WHERE id = $1 AND controller_id = $2 RETURNING state, device_id',
-      [request.params.id, controller.id]);
-    if (removed) {
-      await db.query('DELETE FROM pairing_jobs WHERE lease = $1', [request.params.id]);
-      await endSessions(db, now(), 'released');
-    }
+    // One transaction, so the history row is always closed as 'released' (not later by an unrelated sweep under
+    // another reason) together with the lease and its pairing job.
+    const removed = await transaction(db, async client => {
+      const row = await one(client, 'DELETE FROM leases WHERE id = $1 AND controller_id = $2 RETURNING state, device_id',
+        [request.params.id, controller.id]);
+      if (!row) return null;
+      await client.query('DELETE FROM pairing_jobs WHERE lease = $1', [request.params.id]);
+      await endSessions(client, now(), 'released');
+      return row;
+    });
     if (removed?.state === 'active') await app.desk.publishPolicy(controller.networkShard);
     if (removed) {
       if (app.desk.fileSpoolDir) {
-        const { rm } = await import('node:fs/promises');
-        const { join } = await import('node:path');
         await rm(join(app.desk.fileSpoolDir, request.params.id), { recursive: true, force: true }).catch(() => {});
       }
       await app.desk.bus?.emit(`host:${removed.device_id}`, { type: 'session-released', lease: request.params.id });

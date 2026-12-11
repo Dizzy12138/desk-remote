@@ -57,9 +57,14 @@ if [[ -n "$vendor" ]]; then
     mkdir -p "$bundle/Contents/Resources/Vendor"
     for component in Sunshine Moonlight; do
         /usr/bin/codesign --verify --deep --strict "$vendor/$component.app"
+        # ditto merges into an existing tree; start clean so files removed upstream do not break the nested seal.
+        rm -rf "$bundle/Contents/Resources/Vendor/$component.app"
         /usr/bin/ditto "$vendor/$component.app" "$bundle/Contents/Resources/Vendor/$component.app"
     done
     install -m 644 scripts/THIRD-PARTY.txt "$bundle/Contents/Resources/Vendor/THIRD-PARTY.txt"
+else
+    # The output bundle is reused between builds: never ship vendor apps left over from an earlier vendored build.
+    rm -rf "$bundle/Contents/Resources/Vendor"
 fi
 info="$bundle/Contents/Info.plist"
 install -m 644 scripts/controller-info.plist "$info"

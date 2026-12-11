@@ -70,7 +70,10 @@ if /bin/launchctl print "$service" >/dev/null 2>&1; then
     /bin/launchctl bootout "$service" >/dev/null 2>&1 || true
 fi
 mv -f "$temp_plist" "$plist"
-if /bin/launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1; then
-    /bin/launchctl kickstart -k "$service" >/dev/null 2>&1 || true
+if ! /bin/launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1 &&
+   ! /bin/launchctl print "$service" >/dev/null 2>&1; then
+    printf '%s\n' '无法启动设备心跳服务（launchctl bootstrap 失败），请重新登录后再试。' >&2
+    exit 1
 fi
+/bin/launchctl kickstart -k "$service" >/dev/null 2>&1 || true
 printf '%s\n' '设备心跳已设为随用户登录启动。'

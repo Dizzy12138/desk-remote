@@ -57,7 +57,15 @@ if [[ -n "${DESK_PKG_OUTPUT:-}" ]]; then
     # The invitation is a bearer credential: ship it root-owned 0600 so other local accounts cannot read it.
     # scripts/host-package/postinstall hands it to the console user that performs enrollment.
     chmod 600 "$stage/Contents/Resources/enrollment.json"
-    /usr/bin/codesign --force --sign - "$stage"
+    # Re-seal with the same identity build-mac.sh used: an unconditional ad-hoc re-sign would strip a Developer ID
+    # signature (and hardened runtime) and make Gatekeeper reject the packaged app.
+    sign_identity="${DESK_CODESIGN_IDENTITY:--}"
+    if [[ "$sign_identity" == "-" ]]; then
+        /usr/bin/codesign --force --sign - "$stage"
+    else
+        /usr/bin/codesign --force --options runtime --timestamp --sign "$sign_identity" "$stage"
+        /usr/bin/codesign --verify --deep --strict "$stage"
+    fi
     mkdir -p "$(dirname "$DESK_PKG_OUTPUT")"
     version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$stage/Contents/Info.plist")"
     components="$temp_dir/desk-components.plist"

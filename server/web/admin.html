@@ -72,7 +72,7 @@
           <label for="signup-org-name">企业或团队名称</label>
           <input id="signup-org-name" maxlength="100" placeholder="例如：深圳星海科技" required>
           <label for="signup-slug">组织标识（小写字母、数字、连字符）</label>
-          <input id="signup-slug" maxlength="40" pattern="[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?" autocapitalize="off" spellcheck="false" placeholder="例如：xinghai" required>
+          <input id="signup-slug" maxlength="40" pattern="[a-z0-9](?:[a-z0-9\-]{0,38}[a-z0-9])?" autocapitalize="off" spellcheck="false" placeholder="例如：xinghai" required>
           <label for="signup-owner-name">管理员姓名</label>
           <input id="signup-owner-name" maxlength="100" required>
           <label for="signup-email">企业邮箱</label>
@@ -384,7 +384,7 @@
         <div class="surface controller-panel">
           <form id="platform-create-org" class="create">
             <input id="plat-org-name" placeholder="组织名称" maxlength="100" required>
-            <input id="plat-org-slug" placeholder="组织标识（如 acme）" maxlength="40" pattern="[a-z0-9](?:[a-z0-9-]{0,38}[a-z0-9])?" required>
+            <input id="plat-org-slug" placeholder="组织标识（如 acme）" maxlength="40" pattern="[a-z0-9](?:[a-z0-9\-]{0,38}[a-z0-9])?" required>
             <select id="plat-org-plan" aria-label="套餐">
               <option value="trial">企业试用版</option>
               <option value="starter">基础版</option>

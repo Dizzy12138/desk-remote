@@ -9,3 +9,4 @@ kind: Component
 resources:
   - prometheus-alerts.yaml
   - allow-prometheus-scrape.yaml
+  - service-monitors.yaml

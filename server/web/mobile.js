@@ -264,22 +264,56 @@ async function pullRemoteClipboard(silent = false) {
   }
 }
 
+function endActiveSession(message) {
+  stopSessionWatchers();
+  activeSession = null;
+  renderActiveSession();
+  if (message) showMessage(message);
+}
+
+async function applySessionState(latest) {
+  if (!activeSession || latest?.lease !== activeSession.lease) return;
+  const becameActive = activeSession.state === 'pending' && latest.state === 'active';
+  activeSession = { ...activeSession, ...latest };
+  renderActiveSession();
+  if (becameActive) {
+    showMessage('对方已允许连接，远控会话已激活。');
+    await refreshSessionFiles().catch(() => {});
+  }
+}
+
 async function syncSessionState() {
   if (!activeSession) return;
+  const lease = activeSession.lease;
   try {
-    const latest = await controllerApi(`/v1/sessions/${activeSession.lease}`);
-    const becameActive = activeSession.state === 'pending' && latest.state === 'active';
-    activeSession = { ...activeSession, ...latest };
-    renderActiveSession();
-    if (becameActive) {
-      showMessage('对方已允许连接，远控会话已激活。');
-      await refreshSessionFiles();
-    }
+    await applySessionState(await controllerApi(`/v1/sessions/${lease}`));
   } catch (error) {
-    stopSessionWatchers();
-    activeSession = null;
-    renderActiveSession();
-    showMessage(error.message);
+    // Only a definite answer from the server ends the session here; a network blip keeps it for the next poll.
+    if (activeSession?.lease === lease && error.status >= 400 && error.status < 500) endActiveSession(error.message);
+  }
+}
+
+/**
+ * Server-sent events from GET /v1/controller/events (see server/src/routes/events.mjs):
+ *   event: session  data: the full session (same shape as GET /v1/sessions/:id)
+ *   event: update   data: { type: 'clipboard-updated' | 'file-transferred', direction, ... }
+ *   event: ended    data: { lease, code, status, message }  (the stream closes afterwards)
+ */
+async function handleSessionEvent(leaseId, name, payload) {
+  if (!activeSession || activeSession.lease !== leaseId) return;
+  if (name === 'session') {
+    await applySessionState(payload);
+  } else if (name === 'ended') {
+    endActiveSession(payload?.message || '远控会话已结束。');
+  } else if (name === 'update') {
+    if (payload?.type === 'clipboard-updated' && payload.direction === 'host-to-controller') {
+      await pullRemoteClipboard(true);
+    } else if (payload?.type === 'file-transferred') {
+      await refreshSessionFiles().catch(() => {});
+      if (payload.direction === 'host-to-controller') {
+        showMessage(`收到远端发来的文件：${payload.name}`);
+      }
+    }
   }
 }
 
@@ -291,6 +325,7 @@ async function watchSessionEvents(leaseId) {
     const response = await fetch(`/v1/controller/events?lease=${encodeURIComponent(leaseId)}`, {
       headers: { authorization: `Bearer ${controllerKey}` },
       signal: controller.signal,
+      cache: 'no-store',
     });
     if (!response.ok || !response.body) return;
     const reader = response.body.getReader();
@@ -299,29 +334,25 @@ async function watchSessionEvents(leaseId) {
     while (!controller.signal.aborted) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
       let idx;
       while ((idx = buffer.indexOf('\n\n')) !== -1) {
         const block = buffer.slice(0, idx);
         buffer = buffer.slice(idx + 2);
-        const dataLine = block.split('\n').find(line => line.startsWith('data:'));
-        if (!dataLine) continue;
+        let name = 'message';
+        const data = [];
+        for (const line of block.split('\n')) {
+          if (line.startsWith('event:')) name = line.slice(6).trim();
+          else if (line.startsWith('data:')) data.push(line.slice(5).trimStart());
+        }
+        if (!data.length) continue; // comments / keep-alives
         let payload;
         try {
-          payload = JSON.parse(dataLine.slice(5).trim());
+          payload = JSON.parse(data.join('\n'));
         } catch {
           continue;
         }
-        if (payload.type === 'clipboard-updated' && payload.direction === 'host-to-controller') {
-          await pullRemoteClipboard(true);
-        } else if (payload.type === 'file-transferred') {
-          await refreshSessionFiles();
-          if (payload.direction === 'host-to-controller') {
-            showMessage(`收到远端发来的文件：${payload.name}`);
-          }
-        } else if (payload.type) {
-          await syncSessionState();
-        }
+        await handleSessionEvent(leaseId, name, payload);
       }
     }
   } catch {
@@ -343,13 +374,12 @@ function beginSessionLifecycle(sessionPayload, deviceName) {
     if (activeSession.state === 'pending') {
       await syncSessionState();
     } else {
+      const lease = activeSession.lease;
       try {
-        await controllerApi(`/v1/sessions/${activeSession.lease}`, 'PATCH');
+        await controllerApi(`/v1/sessions/${lease}`, 'PATCH');
       } catch (error) {
-        stopSessionWatchers();
-        activeSession = null;
-        renderActiveSession();
-        showMessage(error.message);
+        // A failed renewal on a flaky mobile network is retried on the next tick; 4xx means the lease is gone.
+        if (activeSession?.lease === lease && error.status >= 400 && error.status < 500) endActiveSession(error.message);
       }
     }
   }, 12_000);
@@ -398,16 +428,17 @@ byID('session-moonlight-link').addEventListener('click', () => {
   void controllerApi(`/v1/sessions/${activeSession.lease}`, 'PATCH', { holdSeconds: 600 }).catch(() => {});
 });
 
+// Returning from Moonlight: the suspended page has usually lost its event stream, so resync and reconnect it.
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden && activeSession) void syncSessionState();
+  if (document.hidden || !activeSession) return;
+  void syncSessionState();
+  void watchSessionEvents(activeSession.lease);
 });
 
 byID('session-disconnect').addEventListener('click', async () => {
   if (!activeSession) return;
   const lease = activeSession.lease;
-  stopSessionWatchers();
-  activeSession = null;
-  renderActiveSession();
+  endActiveSession();
   try {
     await controllerApi(`/v1/sessions/${lease}`, 'DELETE');
     showMessage('已断开远控连接。');

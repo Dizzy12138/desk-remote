@@ -187,7 +187,8 @@ export default async function accountRoutes(app) {
   });
 
   app.post('/v1/auth/password', {
-    config: { invalidMessage: '请输入当前密码和新密码' },
+    // Bounds guessing of the current password from a hijacked browser session.
+    config: { rateLimit: loginLimit, invalidMessage: '请输入当前密码和新密码' },
     schema: {
       tags, summary: 'Change my password (signs out my other sessions)',
       body: { type: 'object', required: ['current', 'next'], properties: { current: passwordProperty, next: passwordProperty } },

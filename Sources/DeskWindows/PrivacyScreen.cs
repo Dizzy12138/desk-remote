@@ -387,40 +387,53 @@ internal sealed class PrivacyOverlay : IDisposable
 /// </summary>
 internal sealed class InputBlocker : IDisposable
 {
-    private readonly object gate = new();
-    private Thread? thread;
-    private uint threadId;
-    private volatile bool active;
-    // Delegates are fields so the GC cannot collect them while Windows still calls them.
-    private NativeMethods.HookProc? keyboardProc;
-    private NativeMethods.HookProc? mouseProc;
+    /// <summary>One hook thread. A run that is stopped before (or while) it installs its hooks never blocks input.</summary>
+    private sealed class Run
+    {
+        internal volatile bool Cancelled;
+        internal volatile bool Hooked;
+        internal volatile uint ThreadId;
+        internal Thread? Thread;
+        // Delegates are fields so the GC cannot collect them while Windows still calls them.
+        internal NativeMethods.HookProc? KeyboardProc;
+        internal NativeMethods.HookProc? MouseProc;
+        internal bool Blocking => Hooked && !Cancelled;
+    }
 
-    internal bool Active => active;
+    private readonly object gate = new();
+    private Run? current;
+
+    internal bool Active => current is { Blocking: true };
 
     internal void Start()
     {
         lock (gate)
         {
-            if (thread is not null) return;
+            if (current is not null) return;
+            var run = new Run();
             // Not disposed here: if startup times out the thread may still signal it later.
             var ready = new ManualResetEventSlim();
             Exception? failure = null;
-            thread = new Thread(() =>
+            run.Thread = new Thread(() =>
             {
                 IntPtr keyboard = IntPtr.Zero, mouse = IntPtr.Zero;
                 try
                 {
-                    threadId = NativeMethods.GetCurrentThreadId();
-                    // Force the thread's message queue to exist before anyone posts WM_QUIT to it.
+                    // Create the message queue first: PostThreadMessage(WM_QUIT) fails for a thread without one.
                     NativeMethods.PeekMessage(out _, IntPtr.Zero, 0, 0, NativeMethods.PM_NOREMOVE);
-                    keyboardProc = KeyboardHook;
-                    mouseProc = MouseHook;
+                    run.ThreadId = NativeMethods.GetCurrentThreadId();
+                    if (run.Cancelled) return;
+                    run.KeyboardProc = (code, wParam, lParam) => KeyboardHook(run, code, wParam, lParam);
+                    run.MouseProc = (code, wParam, lParam) => MouseHook(run, code, wParam, lParam);
                     IntPtr module = NativeMethods.GetModuleHandle(null);
-                    keyboard = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, keyboardProc, module, 0);
+                    keyboard = NativeMethods.SetWindowsHookEx(NativeMethods.WH_KEYBOARD_LL, run.KeyboardProc, module, 0);
                     if (keyboard == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
-                    mouse = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, mouseProc, module, 0);
+                    mouse = NativeMethods.SetWindowsHookEx(NativeMethods.WH_MOUSE_LL, run.MouseProc, module, 0);
                     if (mouse == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
-                    active = true;
+                    // Stop() sets Cancelled before posting WM_QUIT, so a stop racing this line is still honoured:
+                    // either it is seen here, or WM_QUIT is already queued for the loop below.
+                    run.Hooked = true;
+                    if (run.Cancelled) return;
                     ready.Set();
                     while (NativeMethods.GetMessage(out var message, IntPtr.Zero, 0, 0) > 0)
                     {
@@ -434,7 +447,7 @@ internal sealed class InputBlocker : IDisposable
                 }
                 finally
                 {
-                    active = false;
+                    run.Hooked = false;
                     if (mouse != IntPtr.Zero) NativeMethods.UnhookWindowsHookEx(mouse);
                     if (keyboard != IntPtr.Zero) NativeMethods.UnhookWindowsHookEx(keyboard);
                     ready.Set();
@@ -445,10 +458,11 @@ internal sealed class InputBlocker : IDisposable
                 Name = "Desk Remote input blocker",
                 Priority = ThreadPriority.Highest,
             };
-            thread.SetApartmentState(ApartmentState.STA);
-            thread.Start();
+            run.Thread.SetApartmentState(ApartmentState.STA);
+            current = run;
+            run.Thread.Start();
             ready.Wait(TimeSpan.FromSeconds(5));
-            if (failure is not null || !active)
+            if (failure is not null || !run.Blocking)
             {
                 StopLocked();
                 SessionGuard.Log($"Input blocking failed to start: {failure?.Message ?? "timeout"}");
@@ -463,19 +477,18 @@ internal sealed class InputBlocker : IDisposable
 
     private void StopLocked()
     {
-        var running = thread;
-        if (running is null) return;
-        active = false;
-        if (threadId != 0) NativeMethods.PostThreadMessage(threadId, NativeMethods.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
-        if (!running.Join(TimeSpan.FromSeconds(3)))
-            SessionGuard.Log("Input blocker thread did not stop in time.");
-        thread = null;
-        threadId = 0;
+        var run = current;
+        if (run is null) return;
+        current = null;
+        run.Cancelled = true;
+        if (run.ThreadId != 0) NativeMethods.PostThreadMessage(run.ThreadId, NativeMethods.WM_QUIT, IntPtr.Zero, IntPtr.Zero);
+        if (run.Thread is { } thread && !thread.Join(TimeSpan.FromSeconds(3)))
+            SessionGuard.Log("Input blocker thread did not stop in time; its hooks pass all input through.");
     }
 
-    private IntPtr KeyboardHook(int code, IntPtr wParam, IntPtr lParam)
+    private static IntPtr KeyboardHook(Run run, int code, IntPtr wParam, IntPtr lParam)
     {
-        if (code >= 0 && active)
+        if (code >= 0 && run.Blocking)
         {
             // KBDLLHOOKSTRUCT: vkCode, scanCode, flags, time, dwExtraInfo.
             int flags = Marshal.ReadInt32(lParam, 8);
@@ -484,9 +497,9 @@ internal sealed class InputBlocker : IDisposable
         return NativeMethods.CallNextHookEx(IntPtr.Zero, code, wParam, lParam);
     }
 
-    private IntPtr MouseHook(int code, IntPtr wParam, IntPtr lParam)
+    private static IntPtr MouseHook(Run run, int code, IntPtr wParam, IntPtr lParam)
     {
-        if (code >= 0 && active)
+        if (code >= 0 && run.Blocking)
         {
             // MSLLHOOKSTRUCT: POINT pt, mouseData, flags, time, dwExtraInfo.
             int flags = Marshal.ReadInt32(lParam, 12);

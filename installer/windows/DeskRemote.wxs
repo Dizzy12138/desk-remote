@@ -120,6 +120,9 @@
         <File Id="WintunDll" Source="$(var.NetworkDir)\wintun.dll" />
         <File Id="TailscaleLicense" Source="$(var.NetworkDir)\LICENSE" />
         <File Id="WintunLicense" Source="$(var.NetworkDir)\WINTUN-LICENSE.txt" />
+        <!-- Stop the running daemon before its binaries are replaced (upgrade/repair) or removed. Registration and
+             removal of the service itself stay with tailscaled (custom actions below). -->
+        <ServiceControl Id="StopNetworkService" Name="DeskRemoteNetwork" Stop="both" Wait="yes" />
       </Component>
     </ComponentGroup>
 
@@ -128,6 +131,10 @@
       <Files Directory="MOONLIGHTFOLDER" Include="$(var.StageDir)\Moonlight\**" />
     </ComponentGroup>
 
+    <!-- Configure DeskRemoteNetwork daemon. Registration is skipped when the service already exists (repair, major
+         upgrade): tailscaled refuses to install-system-daemon over an existing service, which would fail and roll back
+         the whole upgrade. Braces are escaped as [\{] [\}] because ExeCommand is an MSI Formatted string, where a
+         {...} group containing a [PROPERTY] would otherwise lose its braces. -->
     <!-- Configure DeskRemoteNetwork daemon and tailnet-scoped (100.64.0.0/10) firewall rules at MSI install time -->
     <CustomAction
       Id="ConfigureNetworkAndFirewall"
@@ -135,7 +142,7 @@
       Execute="deferred"
       Impersonate="no"
       Return="check"
-      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;&amp; '[NETWORKFOLDER]tailscaled.exe' install-system-daemon; Start-Service NetSetupSvc -ErrorAction SilentlyContinue; Start-Service DeskRemoteNetwork; $p='[SUNSHINEFOLDER]sunshine.exe'; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule -Name 'DeskRemote.Stream.TCP' -DisplayName 'Desk Remote Streaming TCP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort 47984,47989,48010 | Out-Null; New-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -DisplayName 'Desk Remote Streaming UDP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 | Out-Null&quot;" />
+      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;if (-not (Get-Service DeskRemoteNetwork -ErrorAction SilentlyContinue)) [\{] &amp; '[NETWORKFOLDER]tailscaled.exe' install-system-daemon; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] [\}]; Start-Service NetSetupSvc -ErrorAction SilentlyContinue; Start-Service DeskRemoteNetwork; $p='[SUNSHINEFOLDER]sunshine.exe'; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule -Name 'DeskRemote.Stream.TCP' -DisplayName 'Desk Remote Streaming TCP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort 47984,47989,48010 | Out-Null; New-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -DisplayName 'Desk Remote Streaming UDP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 | Out-Null&quot;" />
 
     <CustomAction
       Id="CleanupNetworkAndFirewall"

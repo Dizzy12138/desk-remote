@@ -327,7 +327,12 @@ internal static class Installation
             $svc = Get-Service -Name '{{HostService.ServiceName}}' -ErrorAction SilentlyContinue
             if ($svc) {
                 if ($svc.Status -ne 'Stopped') { Stop-Service -Name '{{HostService.ServiceName}}' -Force }
-                & sc.exe config '{{HostService.ServiceName}}' binPath= {{Quote(binCmd)}} start= auto obj= LocalSystem | Out-Null
+                # Windows PowerShell 5.1 does not escape embedded quotes for native programs, so "sc.exe config
+                # binPath=" would receive a mangled path. Win32_Service.Change calls ChangeServiceConfig directly.
+                $wmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='{{HostService.ServiceName}}'"
+                if ($wmi.StartName -ne 'LocalSystem') { throw "无人值守服务账户已被修改（$($wmi.StartName)），请先删除该服务。" }
+                $changed = Invoke-CimMethod -InputObject $wmi -MethodName Change -Arguments @{ PathName = {{Quote(binCmd)}}; StartMode = 'Automatic' }
+                if ($changed.ReturnValue -ne 0) { throw "更新无人值守服务配置失败（$($changed.ReturnValue)）。" }
             } else {
                 New-Service -Name '{{HostService.ServiceName}}' -BinaryPathName {{Quote(binCmd)}} -DisplayName 'Desk Remote Unattended Host' -Description 'Desk Remote 无人值守远控服务（支持开机登录界面、锁屏与 UAC 远程控制）' -StartupType Automatic | Out-Null
             }

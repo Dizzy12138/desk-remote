@@ -3,9 +3,9 @@ name: clients
 on:
   push:
     branches: [main]
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', '.github/workflows/clients.yml']
   pull_request:
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', '.github/workflows/clients.yml']
 
 permissions:
   contents: read
@@ -32,4 +32,10 @@ jobs:
       - name: Validate WiX MSI manifest XML and packaging scripts
         run: |
           python3 -c "import xml.etree.ElementTree as ET; ET.parse('installer/windows/DeskRemote.wxs'); ET.parse('installer/windows/DeskRemote.wixproj')"
-          bash -n scripts/build-mac.sh scripts/package-mac.sh scripts/build-windows.sh scripts/install-agent.sh scripts/host-package/postinstall scripts/bootstrap-k3s.sh
+          shopt -s nullglob
+          shell_scripts=(scripts/*.sh scripts/host-package/postinstall scripts/network-package/postinstall)
+          for script in "${shell_scripts[@]}"; do bash -n "$script"; done
+          shellcheck -S warning "${shell_scripts[@]}"
+          for js in scripts/*.mjs server/web/*.js; do node --check "$js"; done
+          python3 -c "import plistlib, sys; [plistlib.load(open(p, 'rb')) for p in sys.argv[1:]]" \
+            scripts/controller-info.plist scripts/network-package/local.deskremote.network.plist

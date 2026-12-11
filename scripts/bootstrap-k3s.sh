@@ -411,6 +411,7 @@ Desk Remote (${REGION}) k3s 集群引导完成！
 
 上线后实机冒烟与并发压测验收命令:
   set -a && source "${CONFIG_DIR}/credentials.env" && set +a
-  node "${REPO_ROOT}/scripts/loadtest-hosted.mjs" --url "https://${DOMAIN}" --admin-key "\$DESK_ADMIN_KEY" --devices 50 --sessions 20
+  # DESK_ADMIN_KEY / DESK_METRICS_TOKEN are read from the environment (keeps them out of the process list).
+  node "${REPO_ROOT}/scripts/loadtest-hosted.mjs" --url "https://${DOMAIN}" --devices 50 --sessions 20
 ========================================================================
 EOF

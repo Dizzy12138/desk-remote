@@ -20,6 +20,12 @@ internal static class Program
             HostService.Run();
             return;
         }
+        if (args.Length == 2 && string.Equals(args[0], "--display-inventory", StringComparison.OrdinalIgnoreCase))
+        {
+            // Helper the SYSTEM service runs inside the console session to learn its monitors.
+            Environment.ExitCode = HostService.WriteDisplayInventory(args[1]);
+            return;
+        }
         if (args.Length == 2 && string.Equals(args[0], "--install-machine-identity", StringComparison.OrdinalIgnoreCase))
         {
             // Elevated helper launched by InstallUnattendedService; exit code reports success.
@@ -158,11 +164,18 @@ internal sealed class DeskWindow : Form
     private bool enrollmentRetry;
     private bool repairNeeded;
     private bool busy;
+    private bool urgentBusy;
     private bool waitingForRemoteConsent;
     private bool closing;
     private bool closeAfterRelease;
     private bool exitRequested;
     private volatile bool hostSseConnected;
+
+    /// <summary>What the unattended SYSTEM service does for this PC, refreshed by <see cref="RefreshServiceRole"/>.</summary>
+    private enum ServiceRole { None, Unregistered, HostsThisDevice, OtherDevice }
+    private ServiceRole serviceRole;
+    private bool handingOverToService;
+    private HostServiceState? serviceState;
     private DateTimeOffset nextHostTick;
     private DateTimeOffset nextSessionWatchTick;
     private string? localAddress;
@@ -281,12 +294,12 @@ internal sealed class DeskWindow : Form
         StylePrimary(updateButton);
         updateBar.Controls.Add(Row(updateLabel, updateButton));
 
-        approveSessionButton = MakeButton("允许连接", () => DecideIncomingSession(true));
+        approveSessionButton = MakeButton("允许连接", () => DecideIncomingSession(true), urgent: true);
         StylePrimary(approveSessionButton);
-        rejectSessionButton = MakeButton("拒绝", () => DecideIncomingSession(false));
+        rejectSessionButton = MakeButton("拒绝", () => DecideIncomingSession(false), urgent: true);
         consentBar.Controls.Add(Row(consentLabel, approveSessionButton, rejectSessionButton));
 
-        disconnectHostButton = MakeButton("立即断开连接", DisconnectIncomingSession);
+        disconnectHostButton = MakeButton("立即断开连接", DisconnectIncomingSession, urgent: true);
         disconnectHostButton.BackColor = Danger;
         disconnectHostButton.ForeColor = Color.White;
         disconnectHostButton.FlatAppearance.BorderColor = Danger;
@@ -359,7 +372,7 @@ internal sealed class DeskWindow : Form
 
         var trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("打开 Desk Remote", null, (_, _) => ShowDeskWindow());
-        trayDisconnectHostItem = new ToolStripMenuItem("立即断开被控连接", null, async (_, _) => await Execute(DisconnectIncomingSession))
+        trayDisconnectHostItem = new ToolStripMenuItem("立即断开被控连接", null, async (_, _) => await ExecuteUrgent(DisconnectIncomingSession))
         {
             Visible = false
         };
@@ -534,17 +547,18 @@ internal sealed class DeskWindow : Form
                                 if (lockRequested) sessionGuard.LockNow(envelope.Lease);
                             });
                         }
-                        bool serviceActive = HostService.IsRunning();
-                        if (!serviceActive)
+                        if (serviceRole != ServiceRole.HostsThisDevice)
                         {
                             if ((envelope.DisplayIndex ?? envelope.LocalDevice.ActiveSession?.DisplayIndex) is int targetDisplay &&
                                 receive.Checked && localAddress is not null)
                             {
-                                try { await streaming.SwitchHostDisplay(targetDisplay); } catch { }
+                                try { await streaming.SwitchHostDisplay(targetDisplay); }
+                                catch (Exception error) { SessionGuard.Log($"Display switch failed: {error.Message}"); }
                             }
                             if (envelope.PairingJob is { } job && receive.Checked && localAddress is not null)
                             {
-                                try { await streaming.AcceptPairing(job); } catch { }
+                                try { await streaming.AcceptPairing(job); }
+                                catch (Exception error) { SessionGuard.Log($"Pairing failed: {error.Message}"); }
                             }
                         }
                         if ((envelope.Lease ?? envelope.LocalDevice.ActiveSession?.Lease) is { } activeLease)
@@ -556,31 +570,21 @@ internal sealed class DeskWindow : Form
                                     var clip = await client.PullClipboard(activeLease, asHost: true);
                                     if (!string.IsNullOrEmpty(clip.Text) && !IsDisposed && !closing)
                                     {
-                                        BeginInvoke(() => Clipboard.SetText(clip.Text));
+                                        BeginInvoke(() => SetClipboardText(clip.Text));
                                     }
                                 }
-                                catch { }
+                                catch (Exception error) when (error is not OperationCanceledException || !token.IsCancellationRequested)
+                                {
+                                    SessionGuard.Log($"Clipboard pull failed: {error.Message}");
+                                }
                             }
                             else if (envelope.Type == "file-transferred" &&
                                      envelope.Direction == "controller-to-host" &&
                                      envelope.FileId is { } fileId)
                             {
-                                try
-                                {
-                                    string safeName = Path.GetFileName(envelope.Name ?? "received.bin");
-                                    if (string.IsNullOrWhiteSpace(safeName)) safeName = "received.bin";
-                                    string downloads = Path.Combine(
-                                        Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
-                                        "Downloads", "DeskRemote");
-                                    string target = Path.Combine(downloads, safeName);
-                                    await client.DownloadSessionFile(activeLease, fileId, target, asHost: true, token: token);
-                                    if (!IsDisposed && !closing)
-                                    {
-                                        BeginInvoke(() => tray.ShowBalloonTip(
-                                            4000, "已接收远控文件", $"文件已保存至 {target}", ToolTipIcon.Info));
-                                    }
-                                }
-                                catch { }
+                                // Runs beside the event stream: a large download must not hold back consent
+                                // requests, session controls or disconnects until it finishes.
+                                _ = ReceiveIncomingFile(activeLease, fileId, envelope.Name, token);
                             }
                         }
                     },
@@ -597,6 +601,49 @@ internal sealed class DeskWindow : Form
             }
             hostSseConnected = false;
             await Task.Delay(TimeSpan.FromSeconds(backoffSeconds), token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private async Task ReceiveIncomingFile(string lease, string fileId, string? name, CancellationToken token)
+    {
+        string shown = Path.GetFileName(name ?? "") is { Length: > 0 } plain ? plain : "received.bin";
+        try
+        {
+            string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "DeskRemote");
+            Directory.CreateDirectory(downloads);
+            string target = DeskClient.AvailableFilePath(downloads, name);
+            await client.DownloadSessionFile(lease, fileId, target, asHost: true, token: token);
+            if (!IsDisposed && !closing)
+                BeginInvoke(() => tray.ShowBalloonTip(4000, "已接收远控文件", $"文件已保存至 {target}", ToolTipIcon.Info));
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            SessionGuard.Log($"Receiving file failed: {error.Message}");
+            if (!IsDisposed && !closing)
+                BeginInvoke(() => tray.ShowBalloonTip(5000, "远控文件接收失败", $"「{shown}」：{error.Message}", ToolTipIcon.Warning));
+        }
+    }
+
+    /// <summary>The clipboard can be held open by another app; that must never reach the fatal-error handler.</summary>
+    private void SetClipboardText(string text)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                Clipboard.SetText(text);
+                return;
+            }
+            catch (System.Runtime.InteropServices.ExternalException) when (attempt < 3)
+            {
+                Thread.Sleep(50);
+            }
+            catch (System.Runtime.InteropServices.ExternalException)
+            {
+                if (!closing) status.Text = "剪贴板正被其他程序占用，未能写入。";
+                return;
+            }
         }
     }
 
@@ -643,7 +690,7 @@ internal sealed class DeskWindow : Form
         };
     }
 
-    private Button MakeButton(string text, Func<Task> action)
+    private Button MakeButton(string text, Func<Task> action, bool urgent = false)
     {
         var button = new Button
         {
@@ -651,7 +698,7 @@ internal sealed class DeskWindow : Form
             BackColor = Color.White, ForeColor = Accent, UseVisualStyleBackColor = false,
         };
         button.FlatAppearance.BorderColor = Line;
-        button.Click += async (_, _) => await Execute(action);
+        button.Click += async (_, _) => await (urgent ? ExecuteUrgent(action) : Execute(action));
         return button;
     }
 
@@ -679,11 +726,28 @@ internal sealed class DeskWindow : Form
         }
     }
 
+    /// <summary>
+    /// For consent decisions and "disconnect now": these must work while another action (or a modal dialog that
+    /// keeps <c>busy</c> set) is in progress, so they only guard against running twice at once.
+    /// </summary>
+    private async Task ExecuteUrgent(Func<Task> action)
+    {
+        if (urgentBusy || closing) return;
+        urgentBusy = true;
+        try { await action(); }
+        catch (Exception exception) { if (!closing) status.Text = exception.Message; }
+        finally
+        {
+            urgentBusy = false;
+            if (!closing) RefreshControls();
+        }
+    }
+
     private void RefreshControls()
     {
         bool ready = Installation.Ready;
         bool forceUpgrade = latestUpdate?.ForceUpdate == true;
-        bool serviceActive = HostService.IsRunning();
+        bool serviceHosting = serviceRole == ServiceRole.HostsThisDevice;
         setup.Visible = !ready || repairNeeded || (!client.Registered && enrollmentRetry);
         setup.Text = repairNeeded ? "修复组网" : "完成 Desk Remote 设置";
         setup.Enabled = !busy;
@@ -699,9 +763,10 @@ internal sealed class DeskWindow : Form
         controllerAccountButton.Enabled = !busy;
         generate.Enabled = !busy && ready && client.Registered;
         assistance.Enabled = generate.Enabled;
-        receive.Visible = !serviceActive;
-        enableUnattendedButton.Visible = client.Registered && !serviceActive;
-        enableUnattendedButton.Enabled = !busy && ready && client.Registered && !serviceActive;
+        receive.Visible = !serviceHosting;
+        enableUnattendedButton.Visible = client.Registered && !serviceHosting;
+        enableUnattendedButton.Text = serviceRole == ServiceRole.OtherDevice ? "交给无人值守服务" : "启用无人值守服务";
+        enableUnattendedButton.Enabled = !busy && ready && client.Registered && !serviceHosting;
         copyCode.Enabled = ownCode.Text.Length == 9;
         bool canConnect = !busy && !forceUpgrade && ready && client.HasController && player is null && !waitingForRemoteConsent;
         connect.Enabled = canConnect && code.Text.Length == 9 && !string.IsNullOrWhiteSpace(password.Text);
@@ -741,17 +806,34 @@ internal sealed class DeskWindow : Form
             "启用无人值守服务", MessageBoxButtons.OKCancel, MessageBoxIcon.Information);
         if (confirm != DialogResult.OK) return;
 
-        streaming.StopHost();
-        string exported = client.ExportHostIdentityForElevation();
+        // Keep Poll from restarting this app's Sunshine while the service takes over the same ports.
+        handingOverToService = true;
         try
         {
-            await Installation.InstallUnattendedService(exported);
+            streaming.StopHost();
+            localAddress = null;
+            string exported = client.ExportHostIdentityForElevation();
+            try
+            {
+                await Installation.InstallUnattendedService(exported);
+            }
+            finally
+            {
+                try { File.Delete(exported); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
+            // The service publishes its state after its first cycle; until then keep standing down.
+            for (int wait = 0; wait < 15 && serviceRole != ServiceRole.HostsThisDevice; wait++)
+            {
+                await Task.Delay(2000);
+                RefreshServiceRole();
+            }
         }
         finally
         {
-            try { File.Delete(exported); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            handingOverToService = false;
+            nextHostTick = default;
         }
-        localHealth.Text = "无人值守服务运行中（支持锁屏与 UAC）";
+        localHealth.Text = serviceRole == ServiceRole.HostsThisDevice ? "无人值守服务运行中（支持锁屏与 UAC）" : "无人值守服务正在启动…";
         status.Text = "已启用 Windows 无人值守远控服务。";
         RefreshControls();
     }
@@ -1494,7 +1576,10 @@ internal sealed class DeskWindow : Form
             await Installation.Configure();
             repairNeeded = false;
         }
-        if (!client.Registered && await Installation.Profile() is Enrollment profile)
+        RefreshServiceRole();
+        // With the unattended service installed, the managed ticket is the service's to use: enrolling here as well
+        // would register this PC twice (deployment tickets are multi-use) under two different device identities.
+        if (!client.Registered && !HostService.IsRunning() && await Installation.Profile() is Enrollment profile)
         {
             enrollmentRetry = true;
             await client.Enroll(profile);
@@ -1541,7 +1626,7 @@ internal sealed class DeskWindow : Form
             revealBtn.Text = field.UseSystemPasswordChar ? "显示" : "隐藏";
         };
         var copyBtn = new Button { Text = "复制密码", AutoSize = true };
-        copyBtn.Click += (_, _) => Clipboard.SetText(field.Text);
+        copyBtn.Click += (_, _) => SetClipboardText(field.Text);
         var randomBtn = new Button { Text = "本机随机刷新", AutoSize = true };
 
         var customBox = new TextBox
@@ -1644,23 +1729,48 @@ internal sealed class DeskWindow : Form
         var field = new TextBox { ReadOnly = true, Width = 180, Text = offer.Password };
         var copy = new Button { Text = "复制设备码和临时密码", AutoSize = true };
         copy.Click += (_, _) =>
-            Clipboard.SetText($"Desk Remote\r\n设备码 {offer.Code}\r\n临时密码 {offer.Password}\r\n有效至 {expiry}");
+            SetClipboardText($"Desk Remote\r\n设备码 {offer.Code}\r\n临时密码 {offer.Password}\r\n有效至 {expiry}");
         var row = Row(new Label { Text = $"有效至 {expiry}，仅限一次连接", AutoSize = true, Anchor = AnchorStyles.Left }, field, copy);
         row.Padding = new Padding(12);
         dialog.Controls.Add(row);
         dialog.ShowDialog(this);
     }
 
+    /// <summary>
+    /// The service only stands in for this tray app when it is running and publishes that it hosts the same device.
+    /// A running but unenrolled service (e.g. MSI installed without a ticket, then the user signed in here) must not
+    /// silence this app's heartbeat, or the device would never come online.
+    /// </summary>
+    private void RefreshServiceRole()
+    {
+        var state = HostService.IsRunning() ? HostServiceState.Read() : null;
+        serviceState = state;
+        serviceRole = !HostService.IsRunning() ? ServiceRole.None
+            : state is not { Registered: true } ? ServiceRole.Unregistered
+            : !client.Registered || string.Equals(state.Id, client.Local?.Id, StringComparison.OrdinalIgnoreCase) ? ServiceRole.HostsThisDevice
+            : ServiceRole.OtherDevice;
+        if (!client.Registered && serviceRole == ServiceRole.HostsThisDevice && state?.Code is { Length: 9 } serviceCode)
+        {
+            ownCode.Text = serviceCode;
+            localHealth.Text = "无人值守服务运行中（支持锁屏与 UAC）";
+        }
+    }
+
     private async Task Poll()
     {
-        if (polling || busy || closing || !Installation.Ready) return;
-        client.ReloadIdentity();
-        if (!client.Registered && !client.HasController) return;
+        // Not skipped while a modal dialog keeps `busy` set (password, account, assistance dialogs): the heartbeat
+        // and session watch must continue, or the device drops offline while the user reads out its password.
+        if (polling || closing || !Installation.Ready) return;
         polling = true;
         try
         {
+            client.ReloadIdentity();
+            var previousRole = serviceRole;
+            RefreshServiceRole();
+            if (previousRole != serviceRole) RefreshControls();
+            if (!client.Registered && !client.HasController) return;
             var now = DateTimeOffset.UtcNow;
-            bool serviceActive = HostService.IsRunning();
+            bool serviceHosting = serviceRole == ServiceRole.HostsThisDevice;
             if (client.Registered && now >= nextSessionWatchTick)
             {
                 nextSessionWatchTick = now.AddSeconds(hostSseConnected ? 30 : 2);
@@ -1670,9 +1780,9 @@ internal sealed class DeskWindow : Form
             {
                 nextHostTick = now.AddSeconds(14);
                 if (client.HasController) UpdateDevices(await client.Devices());
-                if (client.Registered) await UpdateHostHealth(serviceActive);
+                if (client.Registered) await UpdateHostHealth(serviceRole);
             }
-            if (!serviceActive && client.Registered && receive.Checked && localAddress is not null && !hostSseConnected)
+            if (!serviceHosting && client.Registered && receive.Checked && localAddress is not null && !hostSseConnected)
             {
                 await streaming.AcceptPairing();
             }
@@ -1681,12 +1791,16 @@ internal sealed class DeskWindow : Form
         finally { polling = false; }
     }
 
-    private async Task UpdateHostHealth(bool serviceActive = false)
+    private async Task UpdateHostHealth(ServiceRole role)
     {
-        if (serviceActive)
+        if (handingOverToService) return;
+        if (role is ServiceRole.HostsThisDevice or ServiceRole.OtherDevice)
         {
             streaming.StopHost();
-            localHealth.Text = "无人值守服务运行中（支持锁屏与 UAC）";
+            localAddress = null;
+            localHealth.Text = role == ServiceRole.HostsThisDevice
+                ? "无人值守服务运行中（支持锁屏与 UAC）"
+                : $"无人值守服务正托管另一个设备登记{(serviceState?.Code is { } other ? $"（设备码 {other}）" : "")}，本机当前登记暂不可被连接。可点「交给无人值守服务」改用当前登记。";
             RefreshControls();
             return;
         }
@@ -1871,6 +1985,7 @@ internal sealed class DeskWindow : Form
     private async Task MonitorStream(Process process, string lease, CancellationTokenSource stop)
     {
         Process current = process;
+        long lastRenewed = Environment.TickCount64;
         try
         {
             while (true)
@@ -1879,7 +1994,20 @@ internal sealed class DeskWindow : Form
                 while (await Task.WhenAny(exit, Task.Delay(TimeSpan.FromSeconds(12), stop.Token)) != exit)
                 {
                     stop.Token.ThrowIfCancellationRequested();
-                    await client.Renew(lease);
+                    try
+                    {
+                        await client.Renew(lease);
+                        lastRenewed = Environment.TickCount64;
+                    }
+                    catch (Exception error) when (error is HttpRequestException or TaskCanceledException ||
+                        error is DeskApiException { StatusCode: >= 500 or 408 or 429 })
+                    {
+                        // The lease lasts 45 s and is renewed every 12 s: ride out a short network or server blip
+                        // instead of tearing down a working stream; give up once the lease must have lapsed.
+                        stop.Token.ThrowIfCancellationRequested();
+                        if (Environment.TickCount64 - lastRenewed > 40_000) throw;
+                        if (!closing) status.Text = "与管理服务的连接不稳定，正在重试…";
+                    }
                 }
                 await exit;
                 // A mid-session profile switch stopped this player on purpose: follow the replacement.
@@ -1997,7 +2125,7 @@ internal sealed class DeskWindow : Form
                     continue;
                 }
                 if (DateTimeOffset.UtcNow - lastPlayerRestart < TimeSpan.FromSeconds(45)) continue;
-                await RestartPlayer(session, recommended, path);
+                await RestartPlayer(session, recommended, path, token);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -2034,7 +2162,7 @@ internal sealed class DeskWindow : Form
         }
     }
 
-    private async Task RestartPlayer(StreamLease session, StreamProfile profile, NetworkPath path)
+    private async Task RestartPlayer(StreamLease session, StreamProfile profile, NetworkPath path, CancellationToken token)
     {
         if (player is not { HasExited: false } old || playerRestart is not null) return;
         var done = new TaskCompletionSource<Process?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -2046,6 +2174,14 @@ internal sealed class DeskWindow : Form
             status.Text = $"网络线路变化，正在按 {StreamProfiles.Describe(profile, path)} 重新打开远程画面…";
             try { old.Kill(); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
             next = await streaming.Relaunch(session.Address!, profile, path);
+            if (token.IsCancellationRequested || activeOutgoingSession?.Lease != session.Lease)
+            {
+                // The session ended (disconnect, exit) while the new player was starting: nothing monitors it any
+                // more, so it must not become the current player.
+                KillQuietly(next);
+                next = null;
+                return;
+            }
             player = next;
             ShowStreamInfo();
             status.Text = $"已自适应切换画质 · {StreamProfiles.Describe(profile, path)}";

@@ -1,0 +1,41 @@
+# Scrape targets for the alert rules in prometheus-alerts.yaml (without them every desk_* alert has no data and
+# never fires). desk-api requires the DESK_METRICS_TOKEN bearer token, read from Secret/desk-secrets.
+# kube-prometheus-stack only selects ServiceMonitors / PrometheusRules carrying its release label by default
+# (serviceMonitorSelectorNilUsesHelmValues / ruleSelectorNilUsesHelmValues): add e.g. `release: kube-prometheus-stack`
+# to the metadata labels here and in prometheus-alerts.yaml, or relax those selectors.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: desk-api
+  namespace: desk-remote
+  labels:
+    app.kubernetes.io/part-of: desk-remote
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: desk-api
+  endpoints:
+    - port: http
+      path: /metrics
+      interval: 30s
+      authorization:
+        type: Bearer
+        credentials:
+          name: desk-secrets
+          key: DESK_METRICS_TOKEN
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: desk-headscale
+  namespace: desk-remote
+  labels:
+    app.kubernetes.io/part-of: desk-remote
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: desk-headscale
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s

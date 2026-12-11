@@ -46,8 +46,14 @@ export async function endSessions(db, timestamp, reason) {
 }
 
 /** Expires lapsed leases, pending consent requests, and hard-expired subscriptions. Returns true when policy may have changed. */
+const sweepLock = 7_315_203;
+
 export async function sweepSessions(db, timestamp, bus = null) {
   const expiredRows = await transaction(db, async client => {
+    // Every API pod runs this every few seconds (and controller polls run it on demand). One sweeper at a time is
+    // enough; concurrent sweepers only contend for the same rows and can deadlock on the multi-table deletes.
+    const { rows: [lock] } = await client.query('SELECT pg_try_advisory_xact_lock($1) AS acquired', [sweepLock]);
+    if (!lock.acquired) return [];
     await client.query(`
       UPDATE sessions_history h SET ended_at = l.expires,
         end_reason = CASE WHEN l.state = 'pending' THEN 'consent-timeout' ELSE 'expired' END

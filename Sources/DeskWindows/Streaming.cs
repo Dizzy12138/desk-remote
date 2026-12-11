@@ -55,6 +55,20 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
     private long hostGeneration;
     private readonly HashSet<string> encoders = [];
 
+    /// <summary>
+    /// GDI device names by display index, supplied by the SYSTEM service (which runs in session 0 and learns them
+    /// from a helper in the console session). Null means: query the current session.
+    /// </summary>
+    internal IReadOnlyList<string>? DisplayDevices { get; set; }
+
+    private static readonly int OwnSessionId = GetOwnSessionId();
+
+    private static int GetOwnSessionId()
+    {
+        using var self = Process.GetCurrentProcess();
+        return self.SessionId;
+    }
+
     /// <summary>Hardware encoders the running Sunshine reported (h264, hevc, av1).</summary>
     internal IReadOnlyCollection<string> Encoders
     {
@@ -267,7 +281,14 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         };
         if (currentDisplayIndex > 0)
         {
-            lines.Add($@"output_name = \\.\DISPLAY{currentDisplayIndex + 1}");
+            // Index 0 is the primary monitor, which Sunshine captures by default. Other indexes map to the GDI device
+            // of the same inventory the heartbeat reported; DISPLAY numbers can have gaps, so n+1 is only a fallback.
+            var devices = DisplayDevices ?? (OwnSessionId != 0
+                ? DisplayInventory.Query().Select(entry => entry.Device).ToArray() : null);
+            string output = devices is not null && currentDisplayIndex < devices.Count && !string.IsNullOrEmpty(devices[currentDisplayIndex])
+                ? devices[currentDisplayIndex]
+                : $@"\\.\DISPLAY{currentDisplayIndex + 1}";
+            lines.Add($"output_name = {output}");
         }
         await File.WriteAllLinesAsync(config, lines);
         await File.WriteAllTextAsync(FileInHost("apps.json"), """{"env":{},"apps":[{"name":"Desktop","exclude-global-prep-cmd":true}]}""");
@@ -601,3 +622,125 @@ internal static class StreamProfiles
 }
 
 internal sealed class NetworkServiceException(string message, Exception? inner = null) : InvalidOperationException(message, inner);
+
+/// <summary>
+/// Monitors attached to the desktop of the calling process's session, primary first (index 0 is what Sunshine
+/// captures without an <c>output_name</c>). Uses EnumDisplayDevices/EnumDisplaySettings so sizes are physical pixels
+/// whatever the process's DPI awareness, and keeps each monitor's GDI device name (<c>\\.\DISPLAYn</c>) so a display
+/// index maps to the right Sunshine output even when DISPLAY numbers have gaps.
+/// </summary>
+internal static class DisplayInventory
+{
+    internal sealed record Entry(DisplayInfo Info, string Device);
+
+    private const int ENUM_CURRENT_SETTINGS = -1;
+    private const int DISPLAY_DEVICE_ATTACHED_TO_DESKTOP = 0x1;
+    private const int DISPLAY_DEVICE_PRIMARY_DEVICE = 0x4;
+    private const int DISPLAY_DEVICE_MIRRORING_DRIVER = 0x8;
+
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential,
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private struct DISPLAY_DEVICE
+    {
+        public int cb;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string DeviceName;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string DeviceString;
+        public int StateFlags;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string DeviceID;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 128)]
+        public string DeviceKey;
+    }
+
+    /// <summary>DEVMODEW, display variant of the union (220 bytes).</summary>
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential,
+        CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private struct DEVMODE
+    {
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmDeviceName;
+        public ushort dmSpecVersion;
+        public ushort dmDriverVersion;
+        public ushort dmSize;
+        public ushort dmDriverExtra;
+        public uint dmFields;
+        public int dmPositionX;
+        public int dmPositionY;
+        public uint dmDisplayOrientation;
+        public uint dmDisplayFixedOutput;
+        public short dmColor;
+        public short dmDuplex;
+        public short dmYResolution;
+        public short dmTTOption;
+        public short dmCollate;
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string dmFormName;
+        public ushort dmLogPixels;
+        public uint dmBitsPerPel;
+        public uint dmPelsWidth;
+        public uint dmPelsHeight;
+        public uint dmDisplayFlags;
+        public uint dmDisplayFrequency;
+        public uint dmICMMethod;
+        public uint dmICMIntent;
+        public uint dmMediaType;
+        public uint dmDitherType;
+        public uint dmReserved1;
+        public uint dmReserved2;
+        public uint dmPanningWidth;
+        public uint dmPanningHeight;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool EnumDisplayDevicesW(string? lpDevice, uint iDevNum, ref DISPLAY_DEVICE lpDisplayDevice, uint dwFlags);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
+    private static extern bool EnumDisplaySettingsW(string lpszDeviceName, int iModeNum, ref DEVMODE lpDevMode);
+
+    internal static Entry[] Query()
+    {
+        var found = new List<(string Device, int Width, int Height, bool Primary)>();
+        try
+        {
+            for (uint i = 0; i < 64; i++)
+            {
+                var device = new DISPLAY_DEVICE { cb = System.Runtime.InteropServices.Marshal.SizeOf<DISPLAY_DEVICE>() };
+                if (!EnumDisplayDevicesW(null, i, ref device, 0)) break;
+                if ((device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP) == 0 ||
+                    (device.StateFlags & DISPLAY_DEVICE_MIRRORING_DRIVER) != 0 || string.IsNullOrEmpty(device.DeviceName))
+                    continue;
+                var mode = new DEVMODE { dmSize = (ushort)System.Runtime.InteropServices.Marshal.SizeOf<DEVMODE>() };
+                if (!EnumDisplaySettingsW(device.DeviceName, ENUM_CURRENT_SETTINGS, ref mode) ||
+                    mode.dmPelsWidth == 0 || mode.dmPelsHeight == 0)
+                    continue;
+                found.Add((device.DeviceName, (int)Math.Min(mode.dmPelsWidth, 32768), (int)Math.Min(mode.dmPelsHeight, 32768),
+                    (device.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) != 0));
+            }
+        }
+        catch (Exception error) when (error is EntryPointNotFoundException or DllNotFoundException)
+        {
+            found.Clear();
+        }
+        if (found.Count == 0)
+        {
+            try
+            {
+                found.AddRange(Screen.AllScreens.Select(screen =>
+                    (screen.DeviceName, Math.Max(1, screen.Bounds.Width), Math.Max(1, screen.Bounds.Height), screen.Primary)));
+            }
+            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception) { }
+        }
+        if (found.Count == 0) return [new Entry(new DisplayInfo(0, "主显示器", 1920, 1080, true), "")];
+        return found
+            .OrderByDescending(item => item.Primary)
+            .Take(16)
+            .Select((item, index) => new Entry(
+                new DisplayInfo(index, item.Primary ? "主显示器" : $"显示器 {index + 1}", item.Width, item.Height, item.Primary),
+                item.Device))
+            .ToArray();
+    }
+}

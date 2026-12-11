@@ -98,6 +98,8 @@ kind: Service
 metadata:
   name: desk-headscale
   namespace: desk-remote
+  labels:
+    app.kubernetes.io/name: desk-headscale
 spec:
   selector:
     app.kubernetes.io/name: desk-headscale

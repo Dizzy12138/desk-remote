@@ -629,14 +629,13 @@ internal sealed class DeskClient
         if (key is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         if (body is not null) request.Content = JsonContent.Create(body, options: Json);
         using var response = await Http.SendAsync(request);
-        var payload = await response.Content.ReadFromJsonAsync<JsonElement>();
+        // A proxy or load balancer in front of the server answers outages with HTML or an empty body: report the
+        // HTTP status instead of a JSON parse error.
+        var payload = await ReadPayload(response, CancellationToken.None);
         if (!response.IsSuccessStatusCode)
-        {
-            string? code = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("code", out var c) ? c.GetString() : null;
-            string text = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("message", out var message) && message.GetString() is { } msg
-                ? msg : $"管理服务返回 HTTP {(int)response.StatusCode}。";
-            throw new DeskApiException(text, (int)response.StatusCode, code);
-        }
+            throw ApiError(response, payload, $"管理服务返回 HTTP {(int)response.StatusCode}。");
+        if (payload.ValueKind == JsonValueKind.Undefined)
+            throw new InvalidDataException($"管理服务返回了无法识别的响应（HTTP {(int)response.StatusCode}）。");
         return payload;
     }
 
@@ -778,14 +777,10 @@ internal sealed class DeskClient
         request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
 
         using var response = await StreamHttp.SendAsync(request);
-        var payload = await response.Content.ReadFromJsonAsync<JsonElement>();
+        var payload = await ReadPayload(response, CancellationToken.None);
         if (!response.IsSuccessStatusCode)
-        {
-            string? errCode = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("code", out var c) ? c.GetString() : null;
-            string text = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("message", out var m) && m.GetString() is { } msg
-                ? msg : $"文件上传失败（HTTP {(int)response.StatusCode}）。";
-            throw new DeskApiException(text, (int)response.StatusCode, errCode);
-        }
+            throw ApiError(response, payload, $"文件上传失败（HTTP {(int)response.StatusCode}）。");
+        if (payload.ValueKind != JsonValueKind.Object) throw new InvalidDataException("文件上传响应无效。");
         return payload.Deserialize<TransferredFile>(Json) ?? throw new InvalidDataException("文件上传响应无效。");
     }
 
@@ -1216,8 +1211,18 @@ internal sealed class DeskClient
                 // Fallback to HTTP polling when an intermediate proxy buffers or drops SSE.
             }
             await Task.Delay(2000, token);
-            var polled = await PollSession(normalized);
-            if (polled.State != "pending") return polled;
+            try
+            {
+                var polled = await PollSession(normalized);
+                if (polled.State != "pending") return polled;
+            }
+            catch (Exception error) when (error is HttpRequestException or InvalidDataException ||
+                error is TaskCanceledException && !token.IsCancellationRequested ||
+                error is DeskApiException { StatusCode: >= 500 or 408 or 429 })
+            {
+                // Transient: keep waiting (the host has up to a minute to answer); a real rejection or expiry
+                // arrives as a 4xx and ends the wait.
+            }
         }
         throw new OperationCanceledException(token);
     }
@@ -1328,11 +1333,46 @@ internal sealed class DeskClient
         string tempDir = Path.Combine(Path.GetTempPath(), $"desk-update-{Guid.NewGuid():N}");
         Directory.CreateDirectory(tempDir);
         string msiPath = Path.Combine(tempDir, "DeskRemote-Update.msi");
-        using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead);
-        response.EnsureSuccessStatusCode();
-        await using (var output = File.Create(msiPath))
+        // The shared API client has a 20 s overall timeout and no redirects; installers are large and usually served
+        // from a CDN or release host that redirects. Follow HTTPS redirects only, and fail a stalled read.
+        HttpResponseMessage? response = null;
+        try
         {
-            await response.Content.CopyToAsync(output);
+            Uri current = uri;
+            for (int hop = 0; ; hop++)
+            {
+                using var headers = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+                response = await StreamHttp.GetAsync(current, HttpCompletionOption.ResponseHeadersRead, headers.Token);
+                if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is { } location)
+                {
+                    if (hop >= 5) throw new InvalidOperationException("更新下载地址重定向次数过多。");
+                    current = SecureServerOriginAllowed(new Uri(current, location).AbsoluteUri);
+                    response.Dispose();
+                    response = null;
+                    continue;
+                }
+                response.EnsureSuccessStatusCode();
+                break;
+            }
+            await using var output = File.Create(msiPath);
+            await using var input = await response.Content.ReadAsStreamAsync();
+            byte[] buffer = new byte[1 << 16];
+            while (true)
+            {
+                using var idle = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+                int read = await input.ReadAsync(buffer, idle.Token);
+                if (read == 0) break;
+                await output.WriteAsync(buffer.AsMemory(0, read));
+            }
+        }
+        catch
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            throw;
+        }
+        finally
+        {
+            response?.Dispose();
         }
         // msiexec runs elevated; only hand it a package signed by the same publisher as this build. Anything else
         // (including every package for unsigned development builds) is offered as a manual download instead.
@@ -1354,6 +1394,27 @@ internal sealed class DeskClient
         if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.UserInfo.Length != 0)
             throw new InvalidOperationException("更新下载地址必须使用 HTTPS。");
         return uri;
+    }
+
+    /// <summary>
+    /// A path in <paramref name="directory"/> for a received file named <paramref name="name"/> (reduced to a plain
+    /// file name) that does not overwrite an existing file: <c>name (1).ext</c>, <c>name (2).ext</c>, … A partial
+    /// download of the same name is reused so an interrupted transfer resumes.
+    /// </summary>
+    internal static string AvailableFilePath(string directory, string? name)
+    {
+        string safe = Path.GetFileName((name ?? "").Replace('/', '\\'));
+        foreach (char invalid in Path.GetInvalidFileNameChars()) safe = safe.Replace(invalid, '_');
+        safe = safe.Trim().TrimEnd('.');
+        if (string.IsNullOrWhiteSpace(safe)) safe = "received.bin";
+        if (safe.Length > 180) safe = safe[..120] + Path.GetExtension(safe)[..Math.Min(20, Path.GetExtension(safe).Length)];
+        string stem = Path.GetFileNameWithoutExtension(safe), extension = Path.GetExtension(safe);
+        for (int attempt = 0; attempt < 1000; attempt++)
+        {
+            string candidate = Path.Combine(directory, attempt == 0 ? safe : $"{stem} ({attempt}){extension}");
+            if (!File.Exists(candidate)) return candidate;
+        }
+        return Path.Combine(directory, $"{stem} ({Guid.NewGuid():N}){extension}");
     }
 
     internal static bool TailnetAddress(string? address) =>

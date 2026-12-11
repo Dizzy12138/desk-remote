@@ -54,15 +54,21 @@ function parseArgs(argv) {
       i += 1;
       return argv[i];
     };
+    // Math.max(1, NaN) is NaN, which would silently turn the benchmark loops into no-ops and report a pass.
+    const integer = () => {
+      const value = Number(next());
+      if (!Number.isInteger(value)) throw new Error(`参数 ${flag} 需要整数`);
+      return value;
+    };
     switch (flag) {
       case '--url': opts.url = next().replace(/\/+$/, ''); break;
       case '--admin-key': opts.adminKey = next().trim(); break;
       case '--metrics-token': opts.metricsToken = next().trim(); break;
-      case '--devices': opts.devices = Math.max(1, Number(next())); break;
-      case '--sessions': opts.sessions = Math.max(0, Number(next())); break;
-      case '--heartbeat-rounds': opts.heartbeatRounds = Math.max(1, Number(next())); break;
-      case '--concurrency': opts.concurrency = Math.max(1, Number(next())); break;
-      case '--max-p95-ms': opts.maxP95Ms = Math.max(50, Number(next())); break;
+      case '--devices': opts.devices = Math.max(1, integer()); break;
+      case '--sessions': opts.sessions = Math.max(0, integer()); break;
+      case '--heartbeat-rounds': opts.heartbeatRounds = Math.max(1, integer()); break;
+      case '--concurrency': opts.concurrency = Math.max(1, integer()); break;
+      case '--max-p95-ms': opts.maxP95Ms = Math.max(50, integer()); break;
       case '--smoke-only': opts.smokeOnly = true; break;
       case '--json': opts.json = true; break;
       case '--help':
@@ -398,7 +404,7 @@ const isDirectRun = Boolean(process.argv[1]) && (() => {
 })();
 
 if (isDirectRun) {
-  runHostedAcceptance(parseArgs(process.argv.slice(2)))
+  Promise.resolve().then(() => runHostedAcceptance(parseArgs(process.argv.slice(2))))
     .then(report => {
       if (report.ok && !process.argv.includes('--json')) {
         console.log(`✅ Desk Remote 上线冒烟与并发压测验收通过 (${report.targetUrl})`);
