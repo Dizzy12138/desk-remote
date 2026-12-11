@@ -340,6 +340,7 @@ internal static class HostService
         // Lock ProgramData\DeskRemote to SYSTEM and Administrators before reading anything from it (repairs folders
         // created by older builds with the default, user-writable ProgramData ACL).
         MachineSecurity.EnsurePrivateDirectory(DeskClient.MachineData);
+        Installation.SecureInstallTicket();
         await Installation.PrepareComponents();
         var client = new DeskClient(machineScopeOnly: true);
         var streaming = new Streaming(client, DeskClient.MachineData);

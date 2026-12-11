@@ -74,6 +74,7 @@ internal static class Installation
             }
         }
 
+        if (string.IsNullOrWhiteSpace(ticket) && ReadSecuredTicket() is { } secured) ticket = secured;
         if (string.IsNullOrWhiteSpace(ticket))
         {
             string programDataProfile = Path.Combine(
@@ -116,6 +117,57 @@ internal static class Installation
         catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException)
         {
             // Best effort; the server also limits and expires deployment tickets.
+        }
+        try { File.Delete(SecuredTicketFile); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+
+    private static string SecuredTicketFile => Path.Combine(DeskClient.MachineData, "install-ticket.dpapi");
+
+    /// <summary>
+    /// Called by the SYSTEM service first thing at start: moves the MSI's enrollment ticket out of
+    /// <c>HKLM\SOFTWARE\DeskRemote</c> (readable by every local user) into the SYSTEM/Administrators-only
+    /// ProgramData folder, so it stays exposed only between MSI install and service start rather than until a
+    /// successful enrollment (which may never come if the server is unreachable).
+    /// </summary>
+    internal static void SecureInstallTicket()
+    {
+        if (!MachineSecurity.IsPrivileged || !MachineSecurity.IsPrivateDirectory(DeskClient.MachineData)) return;
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\DeskRemote", writable: true);
+            if (key?.GetValue("Ticket") is not string raw) return;
+            string ticket = raw.Trim();
+            if (EnrollmentLink.ValidTicket(ticket))
+            {
+                string temporary = SecuredTicketFile + ".new";
+                File.WriteAllBytes(temporary, System.Security.Cryptography.ProtectedData.Protect(
+                    Encoding.UTF8.GetBytes(ticket), null, System.Security.Cryptography.DataProtectionScope.LocalMachine));
+                File.Move(temporary, SecuredTicketFile, overwrite: true);
+            }
+            key.DeleteValue("Ticket", throwOnMissingValue: false);
+        }
+        catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException
+            or System.Security.Cryptography.CryptographicException)
+        {
+            // Best effort: if the move fails the ticket stays where the MSI put it and is removed after enrollment.
+        }
+    }
+
+    /// <summary>The ticket moved by <see cref="SecureInstallTicket"/>; only SYSTEM/elevated processes can read it.</summary>
+    private static string? ReadSecuredTicket()
+    {
+        try
+        {
+            if (!File.Exists(SecuredTicketFile) || !MachineSecurity.IsPrivateDirectory(DeskClient.MachineData)) return null;
+            string ticket = Encoding.UTF8.GetString(System.Security.Cryptography.ProtectedData.Unprotect(
+                File.ReadAllBytes(SecuredTicketFile), null, System.Security.Cryptography.DataProtectionScope.LocalMachine));
+            return EnrollmentLink.ValidTicket(ticket) ? ticket : null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException
+            or System.Security.Cryptography.CryptographicException)
+        {
+            return null;
         }
     }
 
