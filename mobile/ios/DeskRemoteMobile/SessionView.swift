@@ -196,6 +196,13 @@ struct SessionView: View {
                     }
                 }
                 if capabilities?.fileTransfer != false {
+                    if let receiving = model.receiving {
+                        ProgressView(value: receiving.fraction) {
+                            Text("正在接收 \(receiving.name)").lineLimit(1)
+                        } currentValueLabel: {
+                            Text("\(Int(receiving.fraction * 100))%")
+                        }
+                    }
                     if let transfer = model.transfer {
                         ProgressView(value: transfer.fraction) {
                             Text("正在发送 \(transfer.name)").lineLimit(1)
@@ -213,7 +220,7 @@ struct SessionView: View {
             } header: {
                 Text("剪贴板与文件")
             } footer: {
-                Text("大文件分片上传，网络中断后自动续传，完成后校验 SHA-256；对方保存在「下载/DeskRemote」。")
+                Text("优先经私网直连传输，失败时自动改走服务器中转并续传，完成后校验 SHA-256；对方保存在「下载/DeskRemote」，对方发来的文件保存在本 App 的 DeskRemote 文件夹。")
             }
         }
     }

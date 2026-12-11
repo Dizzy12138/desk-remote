@@ -73,7 +73,7 @@ enum HostFileOutbox {
             let right = (try? $1.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
             return left < right
         }
-        return requests.compactMap { entry in
+        return requests.compactMap { entry -> URL? in
             defer { try? FileManager.default.removeItem(at: entry) }
             guard let data = try? Data(contentsOf: entry), data.count <= 8_192,
                   let request = try? JSONDecoder().decode(Request.self, from: data) else { return nil }
@@ -214,17 +214,17 @@ actor PeerFileHost {
             return
         }
         let identifier = ObjectIdentifier(created)
-        created.stateUpdateHandler = { [weak self] state in
+        created.stateUpdateHandler = { @Sendable [weak self] state in
             let ready: Bool?
             switch state {
             case .ready: ready = true
             case .failed, .cancelled: ready = false
             default: ready = nil
             }
-            guard let ready else { return }
-            Task { await self?.listenerChanged(identifier, ready: ready) }
+            guard let ready, let self else { return }
+            Task { await self.listenerChanged(identifier, ready: ready) }
         }
-        created.newConnectionHandler = { [weak self] connection in
+        created.newConnectionHandler = { @Sendable [weak self] connection in
             guard let self else {
                 connection.cancel()
                 return
@@ -264,10 +264,11 @@ actor PeerFileHost {
         }
         let identifier = ObjectIdentifier(connection)
         connections[identifier] = connection
-        connection.stateUpdateHandler = { [weak self] state in
+        connection.stateUpdateHandler = { @Sendable [weak self] state in
             switch state {
             case .failed, .cancelled:
-                Task { await self?.forget(identifier) }
+                guard let self else { return }
+                Task { await self.forget(identifier) }
             default:
                 break
             }
@@ -665,7 +666,7 @@ struct PeerRequestHandler: Sendable {
 
         var decoder: DeskChunkedDecoder? = chunked ? DeskChunkedDecoder() : nil
         var remainingBody = bodyLength ?? 0
-        func consume(_ raw: Data) throws -> Bool {
+        func absorb(_ raw: Data) throws -> Bool {
             let payload: Data
             if var current = decoder {
                 do { payload = try current.feed(raw) } catch { throw BodyError.malformed }
@@ -686,11 +687,15 @@ struct PeerRequestHandler: Sendable {
 
         var finished = false
         do {
-            finished = leftover.isEmpty ? (decoder == nil && remainingBody == 0) : try consume(leftover)
+            if leftover.isEmpty {
+                finished = decoder == nil && remainingBody == 0
+            } else {
+                finished = try absorb(leftover)
+            }
             while !finished {
                 guard let chunk = await io.receive() else { break }
                 if chunk.isEmpty { continue }
-                finished = try consume(chunk)
+                finished = try absorb(chunk)
             }
         } catch BodyError.overflow, BodyError.malformed {
             try? handle.close()
@@ -759,9 +764,13 @@ struct PeerRequestHandler: Sendable {
             ]))
             return
         case .full:
-            (start, end, status) = (0, file.size - 1, 200)
+            start = 0
+            end = file.size - 1
+            status = 200
         case .partial(let first, let last):
-            (start, end, status) = (first, last, 206)
+            start = first
+            end = last
+            status = 206
         }
         var headers: [(String, String)] = [
             ("Content-Type", "application/octet-stream"),

@@ -43,6 +43,8 @@ final class MobileModel {
     private(set) var pairingSubmitted = false
     private(set) var pairingCompleted = false
     private(set) var transfer: MobileTransfer?
+    /// A host file being received (offered for direct download or relayed).
+    private(set) var receiving: MobileTransfer?
 
     var errorMessage: String?
     var infoMessage: String?
@@ -58,6 +60,8 @@ final class MobileModel {
     @ObservationIgnored private var renewal: Task<Void, Never>?
     @ObservationIgnored private var connectTask: Task<Void, Never>?
     @ObservationIgnored private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
+    @ObservationIgnored private var sessionEvents: Task<Void, Never>?
+    @ObservationIgnored private var offerLedger = DeskOfferLedger()
 
     init() {
         credentials = MobileKeychain.load()
@@ -223,6 +227,7 @@ final class MobileModel {
             recommendedProfile = nil
             apply(lease)
             keepAlive(api: api, lease: lease.lease)
+            followSessionEvents(api: api, lease: lease.lease)
         } catch is CancellationError {
             if let pendingLease { try? await api.release(pendingLease) }
         } catch {
@@ -306,6 +311,9 @@ final class MobileModel {
     private func sessionEnded(_ message: String?) {
         renewal?.cancel()
         renewal = nil
+        sessionEvents?.cancel()
+        sessionEvents = nil
+        receiving = nil
         session = nil
         sessionDeviceName = nil
         controls = .off
@@ -465,8 +473,9 @@ final class MobileModel {
         }
     }
 
-    /// Sends a file chosen in the Files picker. Picker URLs are security scoped: access is held for the whole
-    /// (resumable) upload.
+    /// Sends a file chosen in the Files picker: straight to the host over the mesh when the session has a `p2p`
+    /// endpoint that answers, otherwise (or after the direct retries fail) through the server relay. Picker URLs
+    /// are security scoped: access is held for the whole upload.
     func sendFile(_ url: URL) async {
         guard let api, let lease = session?.lease, transfer == nil else { return }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -476,20 +485,123 @@ final class MobileModel {
         transfer = MobileTransfer(id: id, name: name, sent: 0, total: 0)
         defer { if transfer?.id == id { transfer = nil } }
         do {
-            let sent: DeskTransferredFile
-            if capabilities?.resumableUpload == true {
-                sent = try await api.uploadSessionFileResumable(lease: lease, fileURL: url) { [weak self] done, total in
-                    Task { @MainActor in
-                        guard let self, self.transfer?.id == id else { return }
-                        self.transfer = MobileTransfer(id: id, name: name, sent: done, total: total)
-                    }
+            let sent = try await DeskFileTransfer.sendToHost(
+                api: api, lease: lease, peer: currentPeer, fileURL: url,
+                resumableRelay: capabilities?.resumableUpload == true
+            ) { [weak self] done, total in
+                Task { @MainActor in
+                    guard let self, self.transfer?.id == id else { return }
+                    self.transfer = MobileTransfer(id: id, name: name, sent: done, total: total)
                 }
-            } else {
-                sent = try await api.uploadSessionFile(lease: lease, fileURL: url)
             }
-            infoMessage = "已发送「\(sent.name)」（SHA-256 已校验）。"
+            let route = sent.route == .p2p ? "直连" : "服务器中转"
+            infoMessage = "已发送「\(sent.file.name)」（\(route)，SHA-256 已校验）。"
         } catch {
             errorMessage = "发送「\(name)」失败：\(error.localizedDescription)"
+        }
+    }
+
+    /// The `p2p` endpoint from the last session status (refreshed by every renewal).
+    private var currentPeer: DeskPeerEndpoint? {
+        capabilities?.fileTransfer == false ? nil : session?.p2p
+    }
+
+    /// Received host files go to the app's Documents/DeskRemote folder.
+    private static func downloadTarget(for rawName: String) -> URL {
+        var name = rawName.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: ":", with: "_")
+        if name.isEmpty || name.hasPrefix(".") { name = "received-\(name)" }
+        let folder = URL.documentsDirectory.appending(path: "DeskRemote")
+        return DeskTransferPlan.uniqueDestination(folder.appending(path: name)) {
+            FileManager.default.fileExists(atPath: $0.path)
+        }
+    }
+
+    /// Follows the controller event stream: files the host offers are downloaded directly (falling back to
+    /// `/relay`), files relayed through the server are downloaded from it; each file is announced once.
+    private func followSessionEvents(api: DeskAPI, lease: String) {
+        sessionEvents?.cancel()
+        offerLedger = DeskOfferLedger()
+        sessionEvents = Task { [weak self] in
+            var backoff = 1
+            while !Task.isCancelled {
+                do {
+                    try await api.streamControllerUpdates(lease: lease) { [weak self] update in
+                        await self?.handleSessionUpdate(update, api: api, lease: lease)
+                    }
+                    backoff = 1
+                } catch let error as DeskError {
+                    if case .response(_, let status?) = error, (400..<500).contains(status) { return }
+                    if case .unauthorized = error { return }
+                    backoff = min(backoff * 2, 15)
+                } catch {
+                    backoff = min(backoff * 2, 15)
+                }
+                // Suspended in the background the stream simply drops; reconnect after a short wait.
+                do { try await Task.sleep(for: .seconds(backoff)) } catch { return }
+            }
+        }
+    }
+
+    private func handleSessionUpdate(_ update: DeskControllerUpdate, api: DeskAPI, lease: String) async {
+        guard session?.lease == lease, capabilities?.fileTransfer != false else { return }
+        switch update.type {
+        case "file-offered":
+            guard let offer = DeskPeerOffer(update), offerLedger.acceptOffer(fileId: offer.fileId) else { return }
+            Task { await receiveOffer(offer, api: api, lease: lease) }
+        case "file-transferred":
+            guard update.direction == "host-to-controller", let fileId = update.fileId, let size = update.size,
+                  let sha256 = update.sha256 else { return }
+            if case .duplicate = offerLedger.classifyTransferred(fileId: fileId, size: size, sha256: sha256) { return }
+            let name = update.name ?? "received.bin"
+            Task { await receiveRelayed(fileId: fileId, name: name, api: api, lease: lease) }
+        default:
+            // `file-delivered` confirms a direct upload already reported as sent.
+            break
+        }
+    }
+
+    private func receivingProgress(_ id: UUID, name: String) -> @Sendable (Int, Int?) -> Void {
+        { [weak self] received, total in
+            Task { @MainActor in
+                guard let self, self.receiving?.id == id else { return }
+                self.receiving = MobileTransfer(id: id, name: name, sent: received, total: total ?? 0)
+            }
+        }
+    }
+
+    private func receiveOffer(_ offer: DeskPeerOffer, api: DeskAPI, lease: String) async {
+        let id = UUID()
+        receiving = MobileTransfer(id: id, name: offer.name, sent: 0, total: offer.size)
+        defer { if receiving?.id == id { receiving = nil } }
+        do {
+            let outcome = try await DeskFileTransfer.receiveOffer(
+                api: api, lease: lease, peer: currentPeer, offer: offer,
+                destination: Self.downloadTarget(for: offer.name), progress: receivingProgress(id, name: offer.name))
+            switch outcome {
+            case .delivered:
+                if session?.lease == lease { infoMessage = "已接收「\(offer.name)」，保存在本 App 的 DeskRemote 文件夹。" }
+            case .relayRequested:
+                // The relayed copy arrives as `file-transferred` and is announced once, when it is saved.
+                offerLedger.noteRelayRequested(offer)
+            }
+        } catch is CancellationError {
+        } catch {
+            if session?.lease == lease { errorMessage = "接收「\(offer.name)」失败：\(error.localizedDescription)" }
+        }
+    }
+
+    private func receiveRelayed(fileId: String, name: String, api: DeskAPI, lease: String) async {
+        let id = UUID()
+        receiving = MobileTransfer(id: id, name: name, sent: 0, total: 0)
+        defer { if receiving?.id == id { receiving = nil } }
+        do {
+            try await api.downloadSessionFileResumable(lease: lease, fileId: fileId,
+                                                       destination: Self.downloadTarget(for: name),
+                                                       progress: receivingProgress(id, name: name))
+            if session?.lease == lease { infoMessage = "已接收「\(name)」，保存在本 App 的 DeskRemote 文件夹。" }
+        } catch is CancellationError {
+        } catch {
+            if session?.lease == lease { errorMessage = "接收「\(name)」失败：\(error.localizedDescription)" }
         }
     }
 }

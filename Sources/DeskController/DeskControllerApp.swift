@@ -415,6 +415,12 @@ private struct ControllerView: View {
         .onOpenURL { url in
             Task { await handleIncomingURL(url) }
         }
+        .onChange(of: model.sessionNotice) { _, notice in
+            // Files received from the host (direct or relayed) are announced once, here.
+            guard let notice else { return }
+            statusBanner = notice
+            model.sessionNotice = nil
+        }
         .alert(
             pendingEnrollment?.title ?? "确认登记这台 Mac？",
             isPresented: $confirmingEnrollment,
@@ -605,6 +611,22 @@ private struct ControllerView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
+            Button("发送文件给对方…") {
+                let picker = NSOpenPanel()
+                picker.canChooseFiles = true
+                picker.canChooseDirectories = false
+                picker.allowsMultipleSelection = false
+                if picker.runModal() == .OK, let url = picker.url {
+                    Task {
+                        do {
+                            // The running agent offers it for direct download over the mesh, or relays it.
+                            _ = try await HostSetupView.hostCommand(["send-file", url.path])
+                            statusBanner = "已提交发送「\(url.lastPathComponent)」，控制端会自动接收。"
+                        } catch { model.sessionError = error.localizedDescription }
+                    }
+                }
+            }
+            .buttonStyle(.bordered)
             Button("立即断开") {
                 Task { await hostMonitor.disconnectHost(lease: active.lease) { model.sessionError = $0 } }
             }
@@ -648,6 +670,15 @@ private struct ControllerView: View {
                     Text("发送 \(transfer.name)").lineLimit(1)
                 } currentValueLabel: {
                     Text("\(Int(transfer.fraction * 100))%")
+                }
+                .frame(width: 160)
+                .font(.caption)
+            }
+            if let receiving = model.receiving {
+                ProgressView(value: receiving.fraction) {
+                    Text("接收 \(receiving.name)").lineLimit(1)
+                } currentValueLabel: {
+                    Text("\(Int(receiving.fraction * 100))%")
                 }
                 .frame(width: 160)
                 .font(.caption)

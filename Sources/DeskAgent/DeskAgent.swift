@@ -169,6 +169,15 @@ enum DeskAgent {
                 _ = try await controllerAPI.bindControllerHost(deviceCredential: state.credential)
             case "registration-status":
                 try writeRegistration(await registrationStatus(load()))
+            case "send-file":
+                // Host → controller: queued for the running agent, which offers the file for direct download over the
+                // mesh, or uploads it through the server relay when that is not possible.
+                guard arguments.count == 2 else { throw DeskError.response("用法：desk-agent send-file <文件路径>") }
+                let state = try load()
+                guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
+                let queued = try HostFileOutbox.enqueue(URL(fileURLWithPath: arguments[1]),
+                                                        stateDirectory: stateFile.deletingLastPathComponent())
+                print("已提交发送：\(queued.lastPathComponent)")
             case "retry-capture":
                 let state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
@@ -244,7 +253,7 @@ enum DeskAgent {
                     try await monitor(state: state, api: api)
                 }
             default:
-                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <配置.json> | setup-url [--rebind] <链接> | setup-managed | enroll | run | once | local-identity [--show-secret] | bind-controller-host <控制端地址>")
+                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <配置.json> | setup-url [--rebind] <链接> | setup-managed | enroll | run | once | local-identity [--show-secret] | bind-controller-host <控制端地址> | send-file <文件路径>")
             }
         } catch {
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
@@ -590,14 +599,8 @@ enum DeskAgent {
             }
         } else if payload.type == "file-transferred", payload.direction == "controller-to-host",
                   let fileId = payload.fileId {
-            var rawName = (payload.name ?? "received.bin").replacingOccurrences(of: "/", with: "_")
-                .replacingOccurrences(of: ":", with: "_")
-            if rawName.isEmpty || rawName.hasPrefix(".") { rawName = "received-\(rawName)" }
-            let downloads = URL.homeDirectory.appending(path: "Downloads/DeskRemote")
-            let target = DeskTransferPlan.uniqueDestination(downloads.appending(path: rawName)) {
-                FileManager.default.fileExists(atPath: $0.path)
-            }
-            let name = rawName
+            let target = HostDownloads.destination(for: payload.name ?? "received.bin")
+            let name = target.lastPathComponent
             // Resumable: `.part` + Range after network drops, SHA-256 verified before the final rename. Runs in
             // its own task so a large file never holds up later host events (controls, lock, end of session).
             Task {
@@ -607,6 +610,9 @@ enum DeskAgent {
                     FileHandle.standardError.write(Data("接收文件「\(name)」失败：\(error.localizedDescription)\n".utf8))
                 }
             }
+        } else if payload.type == "file-delivered", payload.direction == "host-to-controller" {
+            // The controller verified a file it downloaded directly from this Mac (it already had the offer).
+            FileHandle.standardError.write(Data("控制端已直连收到「\(payload.name ?? "文件")」。\n".utf8))
         }
     }
 
@@ -614,6 +620,9 @@ enum DeskAgent {
         let sunshine = ManagedSunshine(directory: stateFile.deletingLastPathComponent().appending(path: "Sunshine"))
         let inbox = HostPushInbox()
         let sessionControls = HostSessionControls()
+        // Peer-to-peer session files on the mesh address (TCP 47900); the server relay stays the fallback.
+        let peerFiles = PeerFileHost(api: api,
+                                     incomingDirectory: stateFile.deletingLastPathComponent().appending(path: "p2p-incoming"))
         let eventWatcher = Task {
             var backoff = 1
             while !Task.isCancelled {
@@ -627,8 +636,13 @@ enum DeskAgent {
                             await inbox.push(job: payload.pairingJob, displayIndex: display)
                             await sessionControls.observe(activeSession: payload.localDevice.activeSession,
                                                           eventLease: payload.lease, eventControls: payload.controls)
+                            await peerFiles.observe(session: payload.localDevice.activeSession)
                             if payload.type == "lock-requested" {
                                 await sessionControls.lockRequested()
+                            }
+                            if payload.type == "file-relay-requested", let lease = payload.lease,
+                               let fileId = payload.fileId {
+                                await peerFiles.relayRequested(lease: lease, fileId: fileId)
                             }
                             await handleHostDataChannelEvent(payload, api: api)
                         }
@@ -641,7 +655,10 @@ enum DeskAgent {
                 try? await Task.sleep(for: .seconds(backoff))
             }
         }
-        defer { eventWatcher.cancel() }
+        defer {
+            eventWatcher.cancel()
+            Task { await peerFiles.shutdown() }
+        }
 
         var address: String?
         var nextHeartbeat = ContinuousClock.now
@@ -657,6 +674,7 @@ enum DeskAgent {
                 // Event stream down: follow the session by polling so the overlay never outlives it.
                 if let device = try? await api.localDevice() {
                     await sessionControls.observe(activeSession: device.activeSession, eventLease: nil, eventControls: nil)
+                    await peerFiles.observe(session: device.activeSession)
                 }
                 await sessionControls.expireIfStale(after: .seconds(60))
             }
@@ -671,6 +689,9 @@ enum DeskAgent {
             }
             if let nextDisplay = await inbox.takeDisplayIndex() {
                 try? await sunshine.switchDisplay(index: nextDisplay)
+            }
+            for file in HostFileOutbox.drain(stateDirectory: stateFile.deletingLastPathComponent()) {
+                Task { await peerFiles.send(fileURL: file) }
             }
             if ContinuousClock.now >= nextHeartbeat {
                 nextHeartbeat = .now + .seconds(27)
@@ -689,6 +710,7 @@ enum DeskAgent {
                 if issue == nil && !AXIsProcessTrusted() {
                     issue = .accessibilityPermission
                 }
+                let peerListening = await peerFiles.ensureListening(address: address)
                 do {
                     try await api.heartbeat(
                         ready: issue == nil,
@@ -696,7 +718,9 @@ enum DeskAgent {
                         issue: issue,
                         unattended: geteuid() == 0,
                         displays: enumerateDisplays(),
-                        encoders: sunshine.encoders
+                        encoders: sunshine.encoders,
+                        p2pFilePort: peerListening ? DeskPeerTransferPlan.port : nil,
+                        reportsP2PFilePort: true
                     )
                 }
                 catch DeskError.unauthorized(let message) { throw DeskError.unauthorized(message) }
