@@ -72,3 +72,64 @@
 5. 下载：`GET /v1/sessions/:id/files/:fileId` 支持 `Range: bytes=<已下载>-`，返回 206 和 `Content-Range`。客户端写入 `.part` 文件，完成后校验 `X-Desk-SHA256` 再改名。
 
 只有创建者本人能续传自己的上传任务。会话结束后，上传任务和文件一并清理。
+
+## 点对点文件传输（优先）与服务端中转（兜底）
+
+会话文件优先在控制端和被控端之间直连传输。数据走 Tailscale/WireGuard 网状网络，已加密，不经过服务端。直连失败或中途波动时，回退到上面的服务端中转（断点续传）。服务端多副本部署时，中转请求落到哪个副本都可以：副本会把请求在集群内部转发给存有该文件的副本（`DESK_SPOOL_NODE`，见部署清单）。
+
+### 发现
+
+- 被控端在心跳中上报 `p2pFilePort: 47900`，表示已在自己的网状网络地址上监听该 TCP 端口。目前只接受 47900；不支持时不上报或上报 `null`。ACL 只放行控制端 → 被控端。
+- 控制端：`POST /v1/devices/:id/session` 和 `GET /v1/sessions/:id` 的活跃会话里带 `p2p: { address, port, token }`。为 `null` 表示不可直连（组织禁止文件传输、被控端未监听或尚无网状网络地址），只能走中转。
+- 被控端：本机快照 `activeSession.transfer: { token, maxFileTransferMb }`。`token` 与控制端拿到的是同一个，每次会话重新生成；为 `null` 时拒绝所有直连请求。
+
+### 被控端直连接口（`http://<address>:47900`）
+
+所有请求都带 `Authorization: Bearer <token>`。被控端用常量时间比较校验当前活跃会话的 token，不匹配返回 401；没有活跃会话或 `transfer` 为 `null` 时返回 403。只监听网状网络地址（100.64.0.0/10 或 fd7a:115c:a1e0::/48），不监听 0.0.0.0。
+
+| 方法和路径 | 说明 |
+| --- | --- |
+| `GET /v1/p2p/ping` | 连通性探测，返回 `{"ok":true}`。控制端用 2 秒超时探测，失败直接走中转。 |
+| `HEAD /v1/p2p/files/:fileId` | 查询控制端 → 被控端上传已接收的字节数，结果在响应头 `X-Desk-Offset` 中；没有记录时为 0。 |
+| `PUT /v1/p2p/files/:fileId` | 控制端 → 被控端上传。`fileId` 由控制端生成（UUID）。 |
+| `GET /v1/p2p/files/:fileId` | 被控端 → 控制端下载被控端提供的文件，支持 `Range: bytes=<n>-`，返回 206 和 `Content-Range`。 |
+
+`PUT` 的请求头：
+
+- `X-Desk-File-Name`：文件名，UTF-8 百分号编码，只取文件名部分。
+- `X-Desk-File-Size`：总字节数。
+- `X-Desk-File-Sha256`：整个文件的 SHA-256（小写十六进制）。
+- `X-Desk-Offset`：本次请求体的起始偏移。
+- 请求体是从该偏移到文件末尾的字节（流式发送）。
+
+`PUT` 的处理规则：
+
+- 偏移与已接收字节数不一致时返回 409 `{ code: 'UPLOAD_OFFSET_MISMATCH', offset }`。
+- 总大小超过 `maxFileTransferMb` 时返回 413。
+- 收到全部字节后校验 SHA-256。不一致时返回 422 并删除临时文件。一致时按中转文件的相同规则保存到下载目录，返回 `{ complete: true, sha256 }`。
+- 请求中途断开时保留 `.part` 文件，供 `HEAD` 和续传使用。会话结束时删除未完成的文件。
+
+`GET` 的响应头：`Content-Length`、`X-Desk-SHA256`，以及 `Content-Disposition: attachment; filename*=UTF-8''<名称>`。只提供本次会话中被控端“提供”过的文件，其它 `fileId` 返回 404。
+
+### 服务端记账接口
+
+- `POST /v1/sessions/:id/p2p-files`
+  - 请求体：`{ fileId, name, size, sha256, stage }`。
+  - `stage: 'offered'`：仅被控端调用。被控端准备好一个文件后调用，控制端事件流收到 `update` 事件 `{ type: 'file-offered', fileId, name, size, sha256, direction: 'host-to-controller', via: 'p2p' }`。
+  - `stage: 'delivered'`：接收方在校验通过后调用。服务端写入审计（`session.file-transfer`，`via: 'p2p'`），并通知发送方（被控端事件流 `update` 的 `type: 'file-delivered'`；控制端事件流同名事件）。
+  - 组织禁止文件传输时返回 403，超过上限时返回 413 `FILE_TOO_LARGE`。
+- `POST /v1/sessions/:id/p2p-files/:fileId/relay`：仅控制端调用。表示无法直连下载某个已提供的文件，被控端事件流收到 `update` 事件 `{ type: 'file-relay-requested', lease, fileId }`。被控端收到后，用断点续传接口通过服务端上传同一个文件，完成后控制端照常收到 `file-transferred`。
+
+### 回退规则
+
+- 控制端 → 被控端：
+  1. `p2p` 为 `null` 或探测失败时，直接走中转。
+  2. 直连中途失败时，先 `HEAD` 查询偏移，再续传，最多重试 2 次（间隔 1 秒、3 秒）。
+  3. 仍然失败时改走中转上传，从头开始，因为两条路径的偏移不共享。
+  4. 走中转时被控端不调用 `delivered`，服务端照常记录中转审计。
+- 被控端 → 控制端：
+  1. 被控端在会话的 `transfer` 不为 `null` 且本机监听正常时，调用 `offered`，否则直接走中转上传。
+  2. 控制端收到 `file-offered` 后从被控端 `GET` 下载，支持续传。
+  3. 探测失败或重试 2 次后仍然失败时，调用 `/relay`。
+  4. 被控端为提供的文件至少保留到会话结束。
+- 同一个文件只算一次传输：直连成功只写 `delivered`；走中转只写中转记录。

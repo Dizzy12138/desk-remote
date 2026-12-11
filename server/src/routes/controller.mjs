@@ -23,7 +23,7 @@ const idParams = { type: 'object', required: ['id'], properties: { id: { type: '
 
 const deviceColumns = `
   d.id, d.org_id, d.name, d.address, d.last_seen AS "lastSeen", d.ready, d.health_reason AS "healthReason",
-  d.unattended, d.displays, d.media
+  d.unattended, d.displays, d.media, d.p2p_file_port AS "p2pFilePort"
 `;
 
 /** Records a failed attempt for each subject and reports whether any subject is over its limit. */

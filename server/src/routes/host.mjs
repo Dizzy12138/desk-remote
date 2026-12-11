@@ -176,6 +176,7 @@ export default async function hostRoutes(app) {
           platform: { type: ['string', 'null'], enum: ['macos', 'windows', null] },
           clientVersion: { type: ['string', 'null'], maxLength: 40 },
           unattended: { type: 'boolean' },
+          p2pFilePort: { type: ['integer', 'null'], enum: [47900, null] },
           media: {
             type: 'object',
             additionalProperties: false,
@@ -206,7 +207,7 @@ export default async function hostRoutes(app) {
   }, async request => {
     const credential = bearer(request);
     if (!credential) throw issue(401, 'DEVICE_UNAUTHORIZED', '设备密钥无效');
-    const { ready, address, healthReason, platform, unattended, displays, media } = request.body;
+    const { ready, address, healthReason, platform, unattended, displays, media, p2pFilePort } = request.body;
     const rawVersion = request.body.clientVersion ?? request.headers['x-desk-client-version'] ?? null;
     const clientVersion = typeof rawVersion === 'string' && validSemver(rawVersion.trim()) ? rawVersion.trim() : null;
     if ((request.body.clientVersion != null && !validSemver(request.body.clientVersion)) ||
@@ -220,7 +221,8 @@ export default async function hostRoutes(app) {
       UPDATE devices d SET last_seen = $1, ready = $2, address = COALESCE($3, d.address), health_reason = $4,
         platform = COALESCE($5, d.platform), client_version = COALESCE($6, d.client_version),
         unattended = COALESCE($7, d.unattended), displays = COALESCE($8::jsonb, d.displays),
-        media = COALESCE($10::jsonb, d.media)
+        media = COALESCE($10::jsonb, d.media),
+        p2p_file_port = CASE WHEN $11::boolean THEN $12::integer ELSE d.p2p_file_port END
       FROM organizations o WHERE o.id = d.org_id AND d.credential = $9 AND NOT d.disabled AND NOT o.disabled
     `, [
       now(),
@@ -233,6 +235,8 @@ export default async function hostRoutes(app) {
       displays === undefined ? null : JSON.stringify(displays),
       credentialHash,
       media === undefined ? null : JSON.stringify(media),
+      p2pFilePort !== undefined,
+      p2pFilePort ?? null,
     ]);
     if (!result.rowCount) {
       if (await one(db, 'SELECT 1 FROM devices WHERE credential = $1', [credentialHash])) {
@@ -253,10 +257,12 @@ export async function loadLocalDeviceSnapshot(app, host) {
     FROM devices WHERE id = $1
   `, [host.id]);
   const lease = await one(db, `
-    SELECT id, state, method, controller_name AS "controllerName", controller_org_id AS "controllerOrgId",
-           controller_org_name AS "controllerOrgName", expires, started_at AS "startedAt",
-           display_index AS "displayIndex", controls
-    FROM leases WHERE device_id = $1 AND expires > $2
+    SELECT l.id, l.state, l.method, l.controller_name AS "controllerName", l.controller_org_id AS "controllerOrgId",
+           l.controller_org_name AS "controllerOrgName", l.expires, l.started_at AS "startedAt",
+           l.display_index AS "displayIndex", l.controls, l.transfer_token AS "transferToken",
+           o.allow_file_transfer AS "allowFileTransfer", o.max_file_transfer_mb AS "maxFileTransferMb"
+    FROM leases l JOIN devices d ON d.id = l.device_id JOIN organizations o ON o.id = d.org_id
+    WHERE l.device_id = $1 AND l.expires > $2
   `, [host.id, timestamp]);
   const status = deviceStatus(device, timestamp);
   const summary = lease && {
@@ -272,7 +278,13 @@ export async function loadLocalDeviceSnapshot(app, host) {
     healthReason: status === 'unavailable' ? device.healthReason : null,
     pendingSession: lease?.state === 'pending' ? { ...summary, expires: lease.expires } : null,
     activeSession: lease?.state === 'active'
-      ? { ...summary, startedAt: lease.startedAt, displayIndex: lease.displayIndex ?? 0, controls: normalizeControls(lease.controls) }
+      ? {
+        ...summary, startedAt: lease.startedAt, displayIndex: lease.displayIndex ?? 0, controls: normalizeControls(lease.controls),
+        // Peer-to-peer file transfer: the controller presents this token to the host's mesh file port.
+        transfer: lease.transferToken && lease.allowFileTransfer
+          ? { token: lease.transferToken, maxFileTransferMb: lease.maxFileTransferMb }
+          : null,
+      }
       : null,
   };
 }

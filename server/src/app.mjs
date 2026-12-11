@@ -36,6 +36,7 @@ import platformRoutes from './routes/platform.mjs';
 import publicRoutes from './routes/public.mjs';
 import registrationRoutes from './routes/registration.mjs';
 import userRoutes from './routes/users.mjs';
+import { spoolForwarding } from './services/spool-forward.mjs';
 
 export const DEFAULT_ORG_ID = 'default';
 
@@ -79,6 +80,8 @@ const adminHeaders = {
  * @param options.region       deployment region identifier (`cn` | `global`, `DESK_REGION`)
  * @param options.compliance   optional `{ icpNumber, psbNumber }` displayed on Mainland China public pages
  * @param options.fileSpoolDir temporary spool directory for active session file transfers (`DESK_FILE_SPOOL_DIR`)
+ * @param options.spoolNode    this replica's in-cluster `ip:port` (`DESK_SPOOL_NODE`); enables cross-replica spool forwarding
+ * @param options.internalKey  shared key marking forwarded requests (`DESK_INTERNAL_KEY`; derived from the data key if unset)
  * @param options.now          clock in epoch milliseconds (tests inject a fake clock)
  * @param options.logger       Fastify logger option
  * @param options.trustProxy   Fastify trustProxy option (set behind a reverse proxy so request.ip is the client)
@@ -91,7 +94,7 @@ const adminHeaders = {
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, redisUrl = null,
   redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, mailer = null, mailWebhookUrl = null,
   mailWebhookToken = null, mailFrom = null, sms = null, smsAllowedPrefixes = ['+86'], streamLimits = {}, allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
-  region = 'cn', compliance = {}, fileSpoolDir = null, now = Date.now,
+  region = 'cn', compliance = {}, fileSpoolDir = null, spoolNode = null, internalKey = null, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
   publicUrl = null, oidcAllowPrivate = false, oidcFetch = null, productName = 'Desk Remote', clientReleases = {} }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
@@ -134,6 +137,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     smsAllowedPrefixes,
     streamLimits: { relayMaxTier: streamLimits.relayMaxTier ?? '1080p60', relayMaxKbps: streamLimits.relayMaxKbps ?? 12_000 },
     fileSpoolDir: resolvedSpoolDir,
+    spoolForwarding: spoolForwarding({ node: spoolNode, key: internalKey, dataKey: dataKey || adminKey }),
     now,
     adminHash: Buffer.from(hash(adminKey), 'hex'),
     defaultOrgId: DEFAULT_ORG_ID,

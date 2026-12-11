@@ -61,6 +61,8 @@ async function main(environment) {
       psbNumber: environment.DESK_PSB_NUMBER || null,
     },
     fileSpoolDir: environment.DESK_FILE_SPOOL_DIR || null,
+    spoolNode: environment.DESK_SPOOL_NODE || null,
+    internalKey: environment.DESK_INTERNAL_KEY || null,
     logger: environment.DESK_LOG_LEVEL === 'silent' ? false : { level: environment.DESK_LOG_LEVEL ?? 'info' },
     trustProxy: trustProxy(environment.DESK_TRUST_PROXY),
     defaultOrgName: environment.DESK_DEFAULT_ORG_NAME ?? 'Default',

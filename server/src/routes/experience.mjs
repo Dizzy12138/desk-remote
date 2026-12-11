@@ -7,6 +7,7 @@ import { audit } from '../audit.mjs';
 import { all, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { inspectControllerSession } from '../services/sessions.mjs';
+import { forwardRequest, needsForward } from '../services/spool-forward.mjs';
 import { qualityTiers } from '../services/stream.mjs';
 import { hash, token, uuidPattern } from '../util.mjs';
 
@@ -188,15 +189,16 @@ async function sessionParticipant(app, request, leaseId) {
  * - Personal mobile/web controller provisioning (`POST /v1/me/mobile-controller`)
  */
 export default async function experienceRoutes(app) {
-  const { db, now, bus, fileSpoolDir } = app.desk;
+  const { db, now, bus, fileSpoolDir, spoolForwarding } = app.desk;
 
   /** Registers a fully received, verified file and notifies the other session participant. */
   async function recordTransfer(participant, request, { fileId, fileName, byteSize, sha256, targetPath }) {
     const timestamp = now();
     await db.query(`
-      INSERT INTO session_files (id, lease_id, direction, file_name, byte_size, sha256, storage_path, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-    `, [fileId, request.params.id, participant.direction, fileName, byteSize, sha256, targetPath, timestamp]);
+      INSERT INTO session_files (id, lease_id, direction, file_name, byte_size, sha256, storage_path, created_at, spool_node)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+    `, [fileId, request.params.id, participant.direction, fileName, byteSize, sha256, targetPath, timestamp,
+      spoolForwarding.node]);
 
     await audit(db, timestamp, {
       orgId: participant.lease.org_id,
@@ -408,10 +410,14 @@ export default async function experienceRoutes(app) {
       throw issue(403, 'FILE_TRANSFER_DISABLED', '组织安全策略已禁止远控文件传输');
     }
     const file = await one(db, `
-      SELECT id, file_name, byte_size, sha256, storage_path
+      SELECT id, file_name, byte_size, sha256, storage_path, spool_node
       FROM session_files WHERE id = $1 AND lease_id = $2
     `, [request.params.fileId, request.params.id]);
     if (!file) throw issue(404, 'FILE_NOT_FOUND', '传输文件不存在或随会话结束已清理');
+    // Spooled on another replica: stream the request there.
+    if (needsForward(spoolForwarding, request, file.spool_node)) {
+      return forwardRequest(spoolForwarding, request, reply, file.spool_node);
+    }
     // The spool is local disk: answer cleanly (instead of a 500 / truncated 200) when the bytes are not on this
     // instance, e.g. a multi-replica deployment whose spool directory is not shared between pods.
     if (!await spoolFileExists(file.storage_path)) {
@@ -437,6 +443,76 @@ export default async function experienceRoutes(app) {
     }
     reply.header('content-length', String(file.byte_size));
     return reply.send(createReadStream(file.storage_path));
+  });
+
+  app.post('/v1/sessions/:id/p2p-files', {
+    config: { invalidMessage: '请提供有效的点对点传输记录' },
+    schema: {
+      tags: ['experience'],
+      summary: 'Record a peer-to-peer file transfer over the mesh (host offers a file, or the receiver confirms delivery)',
+      params: sessionParams,
+      body: {
+        type: 'object', required: ['fileId', 'name', 'size', 'sha256', 'stage'], additionalProperties: false,
+        properties: {
+          fileId: { type: 'string', pattern: uuidPattern },
+          name: { type: 'string', minLength: 1, maxLength: 1024 },
+          size: { type: 'integer', minimum: 1 },
+          sha256: { type: 'string', pattern: '^[0-9a-fA-F]{64}$' },
+          stage: { type: 'string', enum: ['offered', 'delivered'] },
+        },
+      },
+    },
+  }, async request => {
+    const participant = await sessionParticipant(app, request, request.params.id);
+    const { lease } = participant;
+    if (!lease.allow_file_transfer) throw issue(403, 'FILE_TRANSFER_DISABLED', '组织安全策略已禁止远控文件传输');
+    const { fileId, size, stage } = request.body;
+    if (size > lease.max_file_transfer_mb * 1024 * 1024) {
+      throw issue(413, 'FILE_TOO_LARGE', `文件大小超过组织策略上限（${lease.max_file_transfer_mb} MB）`);
+    }
+    const name = sanitizeTransferFileName(encodeURIComponent(request.body.name));
+    const sha256 = request.body.sha256.toLowerCase();
+    const timestamp = now();
+    if (stage === 'offered') {
+      // Controllers only ever connect to the host, so only the host offers files for the controller to pull.
+      if (participant.role !== 'host') throw issue(403, 'SESSION_FORBIDDEN', '仅被控端可以发起点对点文件推送');
+      await audit(db, timestamp, {
+        orgId: lease.org_id, actorType: 'device', actorId: lease.device_id, action: 'session.file-offer',
+        targetType: 'session', targetId: request.params.id, ip: request.ip,
+        detail: { fileId, fileName: name, byteSize: size, sha256, direction: 'host-to-controller', via: 'p2p' },
+      });
+      await bus?.emit(`lease:${request.params.id}`, {
+        type: 'file-offered', fileId, name, size, sha256, direction: 'host-to-controller', via: 'p2p',
+      });
+      return { ok: true };
+    }
+    // `delivered` is reported by the receiving side once the SHA-256 matched.
+    const direction = participant.role === 'host' ? 'controller-to-host' : 'host-to-controller';
+    await audit(db, timestamp, {
+      orgId: lease.org_id, actorType: participant.actorType, actorId: participant.actorId, action: 'session.file-transfer',
+      targetType: 'session', targetId: request.params.id, ip: request.ip,
+      detail: { fileId, fileName: name, byteSize: size, sha256, direction, via: 'p2p' },
+    });
+    const event = { type: 'file-delivered', fileId, name, size, sha256, direction, via: 'p2p' };
+    if (participant.role === 'host') await bus?.emit(`lease:${request.params.id}`, event);
+    else await bus?.emit(`host:${lease.device_id}`, { ...event, lease: request.params.id });
+    return { ok: true };
+  });
+
+  app.post('/v1/sessions/:id/p2p-files/:fileId/relay', {
+    schema: {
+      tags: ['experience'],
+      summary: 'Ask the host to send an offered file through the server relay because the peer-to-peer path failed',
+      params: fileParams,
+    },
+  }, async request => {
+    const participant = await sessionParticipant(app, request, request.params.id);
+    if (participant.role !== 'controller') throw issue(403, 'SESSION_FORBIDDEN', '仅控制端可以请求中转');
+    if (!participant.lease.allow_file_transfer) throw issue(403, 'FILE_TRANSFER_DISABLED', '组织安全策略已禁止远控文件传输');
+    await bus?.emit(`host:${participant.lease.device_id}`, {
+      type: 'file-relay-requested', lease: request.params.id, fileId: request.params.fileId,
+    });
+    return { ok: true };
   });
 
   app.put('/v1/sessions/:id/controls', {
@@ -595,10 +671,10 @@ export default async function experienceRoutes(app) {
       const timestamp = now();
       await db.query(`
         INSERT INTO session_uploads (id, lease_id, direction, actor_type, actor_id, file_name, byte_size, sha256,
-                                     storage_path, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+                                     storage_path, created_at, updated_at, spool_node)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $11)
       `, [uploadId, request.params.id, participant.direction, participant.actorType, participant.actorId, fileName,
-        request.body.size, request.body.sha256.toLowerCase(), storagePath, timestamp]);
+        request.body.size, request.body.sha256.toLowerCase(), storagePath, timestamp, spoolForwarding.node]);
       return { id: uploadId, name: fileName, size: request.body.size, offset: 0, chunkLimit: uploadChunkLimit };
     });
 
@@ -608,7 +684,7 @@ export default async function experienceRoutes(app) {
         throw issue(403, 'FILE_TRANSFER_DISABLED', '组织安全策略已禁止远控文件传输');
       }
       const upload = await one(db, `
-        SELECT id, file_name, byte_size, sha256, received, storage_path, actor_type, actor_id
+        SELECT id, file_name, byte_size, sha256, received, storage_path, actor_type, actor_id, spool_node
         FROM session_uploads WHERE id = $1 AND lease_id = $2
       `, [request.params.uploadId, request.params.id]);
       if (!upload || upload.actor_type !== participant.actorType || upload.actor_id !== participant.actorId) {
@@ -619,8 +695,11 @@ export default async function experienceRoutes(app) {
 
     scoped.get('/v1/sessions/:id/uploads/:uploadId', {
       schema: { tags: ['experience'], summary: 'Bytes already received for a resumable upload', params: uploadParams },
-    }, async request => {
+    }, async (request, reply) => {
       const { upload } = await ownUpload(request);
+      if (needsForward(spoolForwarding, request, upload.spool_node)) {
+        return forwardRequest(spoolForwarding, request, reply, upload.spool_node);
+      }
       return { id: upload.id, name: upload.file_name, size: upload.byte_size, offset: upload.received, chunkLimit: uploadChunkLimit };
     });
 
@@ -633,6 +712,10 @@ export default async function experienceRoutes(app) {
       },
     }, async (request, reply) => {
       const { participant, upload } = await ownUpload(request);
+      // The partial file lives on the replica that created the upload; stream the chunk there.
+      if (needsForward(spoolForwarding, request, upload.spool_node)) {
+        return forwardRequest(spoolForwarding, request, reply, upload.spool_node, { body: request.body });
+      }
       const offset = Number(request.headers['x-desk-offset']);
       if (!Number.isSafeInteger(offset) || offset < 0) {
         throw issue(400, 'INVALID_REQUEST', '请在 X-Desk-Offset 中提供当前续传偏移量');
@@ -706,8 +789,11 @@ export default async function experienceRoutes(app) {
 
     scoped.delete('/v1/sessions/:id/uploads/:uploadId', {
       schema: { tags: ['experience'], summary: 'Abandon a resumable upload', params: uploadParams },
-    }, async request => {
+    }, async (request, reply) => {
       const { upload } = await ownUpload(request);
+      if (needsForward(spoolForwarding, request, upload.spool_node)) {
+        return forwardRequest(spoolForwarding, request, reply, upload.spool_node);
+      }
       await db.query('DELETE FROM session_uploads WHERE id = $1', [upload.id]);
       await rm(upload.storage_path, { force: true }).catch(() => {});
       return { ok: true };

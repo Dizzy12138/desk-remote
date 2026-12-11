@@ -73,6 +73,15 @@ spec:
               value: "50"
             - name: DESK_FILE_SPOOL_DIR
               value: "/spool"
+            # The spool is pod-local: each replica records its own address on spooled files, and a request that
+            # lands on another replica is streamed to this one (authenticated with a key derived from DESK_DATA_KEY,
+            # or DESK_INTERNAL_KEY when set).
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: DESK_SPOOL_NODE
+              value: "$(POD_IP):8787"
           envFrom:
             - secretRef:
                 name: desk-secrets

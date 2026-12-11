@@ -1812,6 +1812,14 @@
                   "unattended": {
                     "type": "boolean"
                   },
+                  "p2pFilePort": {
+                    "type": "integer",
+                    "enum": [
+                      47900,
+                      null
+                    ],
+                    "nullable": true
+                  },
                   "media": {
                     "type": "object",
                     "additionalProperties": false,
@@ -2571,6 +2579,107 @@
     "/v1/sessions/{id}/files/{fileId}": {
       "get": {
         "summary": "Download a file transferred within an active session",
+        "tags": [
+          "experience"
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          },
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "in": "path",
+            "name": "fileId",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/p2p-files": {
+      "post": {
+        "summary": "Record a peer-to-peer file transfer over the mesh (host offers a file, or the receiver confirms delivery)",
+        "tags": [
+          "experience"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "fileId",
+                  "name",
+                  "size",
+                  "sha256",
+                  "stage"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "fileId": {
+                    "type": "string",
+                    "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+                  },
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1024
+                  },
+                  "size": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-fA-F]{64}$"
+                  },
+                  "stage": {
+                    "type": "string",
+                    "enum": [
+                      "offered",
+                      "delivered"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/p2p-files/{fileId}/relay": {
+      "post": {
+        "summary": "Ask the host to send an offered file through the server relay because the peer-to-peer path failed",
         "tags": [
           "experience"
         ],

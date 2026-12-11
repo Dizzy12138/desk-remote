@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { audit } from '../audit.mjs';
 import { isUniqueViolation, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
@@ -137,6 +137,11 @@ export async function startSession(app, { controller, device, method, displayInd
   };
   const displays = Array.isArray(device.displays) ? device.displays : [];
   const stream = negotiateStream({ displays, displayIndex, media: device.media, quality, ...app.desk.streamLimits });
+  const transferToken = randomBytes(24).toString('base64url');
+  // Peer-to-peer file transfer straight to the host's mesh address; the server relay is the fallback.
+  const p2p = capabilities.fileTransfer && device.p2pFilePort && device.address
+    ? { address: device.address, port: device.p2pFilePort, token: transferToken }
+    : null;
 
   let source = null;
   if (network) {
@@ -188,11 +193,13 @@ export async function startSession(app, { controller, device, method, displayInd
       await client.query(`
         INSERT INTO leases (
           device_id, id, expires, controller_id, temporary, state, method,
-          controller_name, controller_org_id, controller_org_name, source_address, started_at, display_index
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
+          controller_name, controller_org_id, controller_org_name, source_address, started_at, display_index,
+          transfer_token
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
       `, [
         device.id, lease, expires, controller.id, temporary, state, method,
         controllerLabel, controller.orgId, controllerOrgName, source, requireConsent ? null : issuedAt, displayIndex,
+        transferToken,
       ]);
       if (assistance) {
         const consumed = (await client.query(`
@@ -235,7 +242,7 @@ export async function startSession(app, { controller, device, method, displayInd
   }
   if (!source) {
     await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
-    return { lease, state: 'active', address: device.address, displayIndex, displays, capabilities, stream };
+    return { lease, state: 'active', address: device.address, displayIndex, displays, capabilities, stream, p2p };
   }
   const pin = pairingPin();
   await db.query(`
@@ -244,7 +251,7 @@ export async function startSession(app, { controller, device, method, displayInd
       expires = excluded.expires
   `, [device.id, lease, pin, source, expires]);
   await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
-  return { lease, state: 'active', address: device.address, pin, deviceID: device.id, displayIndex, displays, capabilities, stream };
+  return { lease, state: 'active', address: device.address, pin, deviceID: device.id, displayIndex, displays, capabilities, stream, p2p };
 }
 
 /** Host user approves or rejects a pending incoming connection on the controlled machine. */
@@ -360,7 +367,7 @@ export async function inspectControllerSession(app, { controllerId, leaseId, qua
   const timestamp = now();
   const row = await one(db, `
     SELECT l.id, l.device_id, l.state, l.expires, l.display_index AS "displayIndex",
-           d.address, d.displays, d.media, p.pin,
+           d.address, d.displays, d.media, p.pin, d.p2p_file_port AS "p2pFilePort", l.transfer_token AS "transferToken",
            o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
            o.max_file_transfer_mb AS "maxFileTransferMb", o.allow_privacy_screen AS "allowPrivacyScreen",
            o.allow_remote_lock AS "allowRemoteLock", l.controls, l.stream_path AS "streamPath"
@@ -396,6 +403,9 @@ export async function inspectControllerSession(app, { controllerId, leaseId, qua
       controls: { privacyScreen: Boolean(row.controls?.privacyScreen), blockInput: Boolean(row.controls?.blockInput),
         lockOnEnd: Boolean(row.controls?.lockOnEnd) },
       streamPath: row.streamPath ?? null,
+      p2p: row.allowFileTransfer && row.p2pFilePort && row.address && row.transferToken
+        ? { address: row.address, port: row.p2pFilePort, token: row.transferToken }
+        : null,
     };
   }
   if (row && row.expires <= timestamp) {

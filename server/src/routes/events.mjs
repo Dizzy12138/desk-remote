@@ -135,7 +135,7 @@ export default async function eventRoutes(app) {
     stream.send('session', initial);
 
     const unsubscribe = bus.subscribe(`lease:${leaseId}`, async (event = {}) => {
-      if (event.type === 'clipboard-updated' || event.type === 'file-transferred') {
+      if (['clipboard-updated', 'file-transferred', 'file-offered', 'file-delivered'].includes(event.type)) {
         stream.send('update', event);
         return;
       }

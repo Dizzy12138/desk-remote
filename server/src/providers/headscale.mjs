@@ -2,6 +2,8 @@ import { issue } from '../errors.mjs';
 
 const networkIP = /^100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}$/;
 export const nodeTag = (role, id) => `tag:desk-${role}-${id}`;
+/** TCP port the host listens on (mesh address only) for peer-to-peer session file transfer. */
+export const p2pFilePort = 47900;
 
 /**
  * Single Headscale instance client with short-TTL tag indexing so concurrent session starts do not re-fetch the
@@ -91,13 +93,13 @@ export function createHeadscaleClient({ url, internalUrl = null, apiKey, user = 
     async publish(tags, assignments, controllerTag) {
       await ensureInfraUser();
       const owners = Object.fromEntries(tags.map(tag => [tag, [user]]));
-      // Only GameStream TCP/UDP ports are reachable. The Sunshine administration API (47990) stays local.
+      // Only GameStream TCP/UDP ports and the Desk P2P file port are reachable. Sunshine's admin API (47990) stays local.
       const acls = [];
       for (const { controller, device } of assignments) {
         const src = [controllerTag(controller)];
         const host = nodeTag('host', device);
         acls.push(
-          { action: 'accept', proto: 'tcp', src, dst: [`${host}:47984,47989,48010`] },
+          { action: 'accept', proto: 'tcp', src, dst: [`${host}:47984,47989,48010,${p2pFilePort}`] },
           { action: 'accept', proto: 'udp', src, dst: [`${host}:47998,47999,48000,48002,48010`] },
         );
       }
