@@ -45,7 +45,7 @@ function parseArgs(argv) {
     derpIpv4: '',
     derpInsecureTls: false,
     replicas: null,
-    image: 'ghcr.io/dizzy12138/desk-remote-server:1.0.0',
+    image: '',
     tlsSecret: '',
     icp: '',
     psb: '',
@@ -66,7 +66,7 @@ function parseArgs(argv) {
     derpTsAuthKey: '',
     backupAgeRecipient: '',
     headscaleApiKey: 'PENDING_HEADSCALE_BOOTSTRAP',
-    allowSelfSignup: 'true',
+    allowSelfSignup: '',
     output: '',
   };
 
@@ -153,13 +153,14 @@ function printHelp() {
   --s3-access-key <id>          对象存储 AccessKeyId
   --s3-secret-key <secret>      对象存储 SecretAccessKey
   --backup-age-recipient <age1…> 备份 age 公钥加密收件人（推荐；私钥离线保管，未设置时回退已弃用的口令加密）
+  --allow-self-signup <true|false> 是否开放自助试用注册（默认 true，取值会写入 credentials.env 并在重复执行时保留）
   --derp-ts-authkey <key>       DERP 鉴权边车的可复用 Headscale 预授权密钥（通常由 bootstrap-k3s.sh 自动签发）
   --output <dir>                输出目录（默认 local/k3s-<region>）
 
 环境变量（优先级：命令行参数 > 环境变量 > 已有 credentials.env；以下取值均会写入 credentials.env 并在重复执行时保留）:
   DESK_BASE_DOMAIN  DESK_ICP_NUMBER  DESK_PSB_NUMBER  DESK_MAIL_WEBHOOK_URL  DESK_MAIL_WEBHOOK_TOKEN
   DESK_S3_ENDPOINT  DESK_S3_URI  DESK_S3_ACCESS_KEY  DESK_S3_SECRET_KEY  DESK_DERP_TS_AUTHKEY
-  DESK_BACKUP_AGE_RECIPIENT`);
+  DESK_BACKUP_AGE_RECIPIENT  DESK_IMAGE  DESK_ALLOW_SELF_SIGNUP  DESK_HEADSCALE_API_KEY`);
 }
 
 function loadExistingEnv(envPath) {
@@ -275,9 +276,15 @@ function main() {
   const billingWebhookSecret = existing.get('DESK_BILLING_WEBHOOK_SECRET') || urlSafeSecret(32);
   const backupPassphrase = existing.get('DESK_BACKUP_PASSPHRASE') || urlSafeSecret(36);
   const redisPassword = existing.get('REDIS_PASSWORD') || urlSafeSecret(24);
-  const headscaleApiKey = opts.headscaleApiKey !== 'PENDING_HEADSCALE_BOOTSTRAP'
+  const suppliedHeadscaleKey = opts.headscaleApiKey !== 'PENDING_HEADSCALE_BOOTSTRAP'
     ? opts.headscaleApiKey
-    : (existing.get('HEADSCALE_API_KEY') || 'PENDING_HEADSCALE_BOOTSTRAP');
+    : String(process.env.DESK_HEADSCALE_API_KEY ?? '').trim();
+  const headscaleApiKey = suppliedHeadscaleKey || existing.get('HEADSCALE_API_KEY') || 'PENDING_HEADSCALE_BOOTSTRAP';
+  // Persisted like the other operator settings: a later re-render without --image / --allow-self-signup must not
+  // silently roll the cluster back to the default image or re-open self sign-up.
+  const image = pick(opts.image, 'DESK_IMAGE', 'DESK_IMAGE') || 'ghcr.io/dizzy12138/desk-remote-server:1.0.0';
+  const allowSelfSignup = (pick(opts.allowSelfSignup, 'DESK_ALLOW_SELF_SIGNUP', 'DESK_ALLOW_SELF_SIGNUP') || 'true').toLowerCase();
+  if (!['true', 'false'].includes(allowSelfSignup)) throw new Error('--allow-self-signup 仅支持 true 或 false');
 
   const databaseUrl = `postgres://desk:${encodeURIComponent(pgPassword)}@desk-postgres:5432/desk`;
   const shardsJson = JSON.stringify({
@@ -300,7 +307,7 @@ function main() {
     ['DESK_METRICS_TOKEN', metricsToken],
     ['DESK_BILLING_WEBHOOK_SECRET', billingWebhookSecret],
     ['DESK_HEADSCALE_SHARDS', shardsJson],
-    ['DESK_ALLOW_SELF_SIGNUP', opts.allowSelfSignup],
+    ['DESK_ALLOW_SELF_SIGNUP', allowSelfSignup],
     ['DESK_MAIL_FROM', mailFrom],
     ['DESK_BACKUP_PASSPHRASE', backupPassphrase],
   ];
@@ -518,10 +525,10 @@ spec:
     spec:
       initContainers:
         - name: migrate
-          image: ${yamlQuote(opts.image)}
+          image: ${yamlQuote(image)}
       containers:
         - name: api
-          image: ${yamlQuote(opts.image)}
+          image: ${yamlQuote(image)}
           env:
             - name: DESK_REGION
               value: ${yamlQuote(opts.region)}
@@ -542,7 +549,7 @@ spec:
         spec:
           containers:
             - name: pg-backup
-              image: ${yamlQuote(opts.image)}
+              image: ${yamlQuote(image)}
               env:
 ${backupEnv.join('\n')}
 ---
@@ -558,7 +565,7 @@ spec:
         spec:
           containers:
             - name: headscale-backup
-              image: ${yamlQuote(opts.image)}
+              image: ${yamlQuote(image)}
               env:
 ${headscaleBackupEnv.join('\n')}
 ---
@@ -620,6 +627,8 @@ patches:
   // Operator-supplied settings: persisted so re-runs (e.g. bootstrap-k3s.sh re-rendering after minting keys)
   // never silently drop them from desk-secrets.
   const persisted = [
+    ['DESK_IMAGE', image],
+    ['DESK_ALLOW_SELF_SIGNUP', allowSelfSignup],
     ['DERP_TS_AUTHKEY', derpTsAuthKey],
     ['DESK_BACKUP_AGE_RECIPIENT', backupAgeRecipient],
     ['DESK_BASE_DOMAIN', baseDomain],

@@ -53,24 +53,36 @@ internal static class MachineSecurity
     {
         var directory = new DirectoryInfo(path);
         var desired = PrivateDirectorySecurity(interactiveRead);
+        if (directory.Exists && directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
+        {
+            // ProgramData lets standard users create folders, so the folder itself may be a planted junction or
+            // symlink. Following it would let SYSTEM re-ACL and delete files anywhere on the disk: remove the link
+            // (never its target) and create a real folder in its place.
+            directory.Delete(recursive: false);
+            directory.Refresh();
+        }
         if (!directory.Exists)
         {
             directory.Create(desired);
+            directory.Refresh();
+            if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint) || !IsPrivateDirectory(path, interactiveRead))
+                throw new UnauthorizedAccessException($"无法保护目录 {path}。");
             return;
         }
         if (IsPrivateDirectory(path, interactiveRead)) return;
         directory.SetAccessControl(desired);
         // Anything a standard user owns in here was planted (or written by an older, unprivileged build) and cannot
         // be trusted by SYSTEM, so it is deleted. What SYSTEM/Administrators wrote is reset to inherit the new ACL.
-        foreach (var entry in directory.EnumerateFileSystemInfos("*", SearchOption.AllDirectories)
-                     .OrderByDescending(item => item.FullName.Length))
+        foreach (var entry in EntriesWithoutFollowingLinks(directory).OrderByDescending(item => item.FullName.Length))
         {
             try
             {
                 bool trustedOwner = entry is FileInfo ? IsAdminOwnedFile(entry.FullName) : IsAdminOwnedDirectory(entry.FullName);
-                if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint) || !trustedOwner)
+                bool reparse = entry.Attributes.HasFlag(FileAttributes.ReparsePoint);
+                if (reparse || !trustedOwner)
                 {
-                    if (entry is DirectoryInfo planted) planted.Delete(recursive: true);
+                    // A link is removed without descending into (and deleting) whatever it points at.
+                    if (entry is DirectoryInfo planted) planted.Delete(recursive: !reparse);
                     else entry.Delete();
                     continue;
                 }
@@ -92,6 +104,27 @@ internal static class MachineSecurity
                 // Already removed together with a planted parent folder, or in use; the next start retries.
             }
         }
+    }
+
+    /// <summary>Every file and folder below <paramref name="root"/>, never descending into junctions or symlinks.</summary>
+    private static List<FileSystemInfo> EntriesWithoutFollowingLinks(DirectoryInfo root)
+    {
+        var result = new List<FileSystemInfo>();
+        var pending = new Stack<DirectoryInfo>();
+        pending.Push(root);
+        while (pending.Count > 0)
+        {
+            var folder = pending.Pop();
+            IEnumerable<FileSystemInfo> children;
+            try { children = folder.EnumerateFileSystemInfos().ToArray(); }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { continue; }
+            foreach (var child in children)
+            {
+                result.Add(child);
+                if (child is DirectoryInfo sub && !child.Attributes.HasFlag(FileAttributes.ReparsePoint)) pending.Push(sub);
+            }
+        }
+        return result;
     }
 
     private static bool IsAdminOwnedDirectory(string path)

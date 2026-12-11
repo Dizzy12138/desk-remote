@@ -28,11 +28,11 @@
       <form id="mobile-sign-in" class="surface login">
         <h1>登录移动控制端</h1>
         <p>使用成员账号直接发起设备远控、多显示器切换、剪贴板同步与文件收发。</p>
-        <label for="mobile-org">组织标识</label>
-        <input id="mobile-org" autocomplete="organization" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="例如：acme" required>
+        <label for="mobile-org">组织标识（选填，账号属于多个组织时填写）</label>
+        <input id="mobile-org" autocomplete="organization" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="例如：acme">
         <p id="mobile-org-hint" class="hint" hidden></p>
-        <label for="mobile-email">邮箱</label>
-        <input id="mobile-email" type="email" autocomplete="username" maxlength="254" required>
+        <label for="mobile-email">手机号或邮箱</label>
+        <input id="mobile-email" autocomplete="username" autocapitalize="off" spellcheck="false" minlength="3" maxlength="254" required>
         <label for="mobile-password">密码</label>
         <input id="mobile-password" type="password" autocomplete="current-password" required>
         <div id="mobile-totp-field" class="field" hidden>

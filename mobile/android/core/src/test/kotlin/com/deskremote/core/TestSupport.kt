@@ -67,7 +67,14 @@ class FakeUploadServer(private val chunkLimit: Long = 67_108_864) : Dispatcher()
         data class Status(val code: Int) : Fault
         /** A delayed earlier request lands first, advancing the offset by [advance] bytes; respond 409. */
         data class LateWriter(val advance: Int) : Fault
+        /** An earlier request still holds the writer claim: 409 with the unchanged offset. */
+        data object WriterBusy : Fault
+        /** Process the chunk normally (possibly completing the upload) but drop the connection before answering. */
+        data object LoseResponse : Fault
     }
+
+    /** Set once the last chunk published the file: the upload row is gone and the file is listed instead. */
+    var published = false
 
     override fun dispatch(request: RecordedRequest): MockResponse {
         val path = request.path ?: ""
@@ -82,6 +89,14 @@ class FakeUploadServer(private val chunkLimit: Long = 67_108_864) : Dispatcher()
                 created += 1
                 json(200, """{"id":"$UPLOAD_ID","name":"x","size":$declaredSize,"offset":0,"chunkLimit":$chunkLimit}""")
             }
+            request.method == "GET" && path == "/v1/sessions/$LEASE/files" -> {
+                val files = if (published) {
+                    """{"id":"$UPLOAD_ID","name":"x","size":$declaredSize,"sha256":"$declaredSha","direction":"controller-to-host","createdAt":1}"""
+                } else ""
+                json(200, """{"files":[$files]}""")
+            }
+            published && path.startsWith("$base/$UPLOAD_ID") ->
+                json(if (request.method == "PUT") 409 else 404, """{"code":"UPLOAD_NOT_FOUND","message":"上传任务不存在或已随会话结束清理"}""")
             request.method == "GET" && path == "$base/$UPLOAD_ID" -> {
                 statusQueries += 1
                 json(200, """{"id":"$UPLOAD_ID","name":"x","size":$declaredSize,"offset":${received.size()},"chunkLimit":$chunkLimit}""")
@@ -98,6 +113,8 @@ class FakeUploadServer(private val chunkLimit: Long = 67_108_864) : Dispatcher()
         val chunk = request.body.readByteArray()
         when (val fault = faults[putCount]) {
             is Fault.Status -> return json(fault.code, """{"code":"UNAVAILABLE","message":"服务暂时不可用"}""")
+            is Fault.WriterBusy ->
+                return json(409, """{"code":"UPLOAD_OFFSET_MISMATCH","message":"续传偏移量不一致，请按 offset 继续","offset":${received.size()}}""")
             is Fault.LateWriter -> {
                 val start = received.size()
                 received.write(truth, start, fault.advance)
@@ -116,6 +133,9 @@ class FakeUploadServer(private val chunkLimit: Long = 67_108_864) : Dispatcher()
         }
         received.write(chunk)
         val size = received.size().toLong()
+        val lose = fault is Fault.LoseResponse
+        if (size >= declaredSize && sha256(received.toByteArray()) == declaredSha) published = true
+        if (lose) return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
         if (size < declaredSize) return json(200, """{"id":"$UPLOAD_ID","offset":$size,"size":$declaredSize,"complete":false}""")
         val actual = sha256(received.toByteArray())
         if (actual != declaredSha) return json(400, """{"code":"FILE_CHECKSUM_MISMATCH","message":"文件 SHA-256 校验不一致，请重新上传"}""")

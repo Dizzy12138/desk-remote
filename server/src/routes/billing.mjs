@@ -158,15 +158,22 @@ export default async function billingRoutes(app) {
     return { ok: true };
   });
 
+  // Query strings are never coerced (ajv `coerceTypes: false`), so numeric filters are validated as digit strings.
   const exportQuerySchema = {
     type: 'object',
     properties: {
       format: { type: 'string', enum: ['csv', 'json'] },
-      from: { type: 'integer', minimum: 0 },
-      to: { type: 'integer', minimum: 0 },
-      limit: { type: 'integer', minimum: 1, maximum: 10_000 },
+      from: { type: 'string', pattern: '^\\d{1,15}$' },
+      to: { type: 'string', pattern: '^\\d{1,15}$' },
+      limit: { type: 'string', pattern: '^[1-9]\\d{0,4}$' },
     },
   };
+  const exportRange = query => ({
+    format: query.format ?? 'csv',
+    from: query.from === undefined ? 0 : Number(query.from),
+    to: query.to === undefined ? Number.MAX_SAFE_INTEGER : Number(query.to),
+    limit: Math.min(query.limit === undefined ? 2_000 : Number(query.limit), 10_000),
+  });
 
   app.get('/v1/admin/sessions/export', {
     schema: { tags: ['billing'], summary: 'Export organization session history as CSV or JSON', querystring: exportQuerySchema },
@@ -174,7 +181,7 @@ export default async function billingRoutes(app) {
     const context = await adminContext(app, request, 'read');
     const timestamp = now();
     await assertPlanFeature(db, context.orgId, 'auditExport', '会话历史导出', timestamp);
-    const { format = 'csv', from = 0, to = Number.MAX_SAFE_INTEGER, limit = 2_000 } = request.query;
+    const { format, from, to, limit } = exportRange(request.query);
     const rows = await all(db, `
       SELECT id, device_id AS "deviceID", device_name AS "deviceName", controller_id AS "controllerID",
              controller_name AS "controllerName", method, source_ip AS "sourceIP",
@@ -212,7 +219,7 @@ export default async function billingRoutes(app) {
     const context = await adminContext(app, request, 'read');
     const timestamp = now();
     await assertPlanFeature(db, context.orgId, 'auditExport', '审计日志导出', timestamp);
-    const { format = 'csv', from = 0, to = Number.MAX_SAFE_INTEGER, limit = 2_000 } = request.query;
+    const { format, from, to, limit } = exportRange(request.query);
     const rows = await all(db, `
       SELECT id, actor_type AS "actorType", actor_id AS "actorID", action, target_type AS "targetType",
              target_id AS "targetID", source_ip AS "sourceIP", detail, at

@@ -6,7 +6,7 @@ import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
 import { dropGrantsFor } from '../services/access.mjs';
 import { assertCanAddUser } from '../services/billing.mjs';
-import { endSessions } from '../services/sessions.mjs';
+import { endSessions, notifyLeasesRevoked } from '../services/sessions.mjs';
 import { durations, hash, token, uuidPattern, validName } from '../util.mjs';
 
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
@@ -68,8 +68,11 @@ export default async function userRoutes(app) {
   /** Ends everything a person currently holds: web sessions and remote sessions from their controllers. */
   async function revokePerson(client, userId, reason) {
     await client.query('DELETE FROM web_sessions WHERE user_id = $1', [userId]);
-    await client.query('DELETE FROM leases WHERE controller_id IN (SELECT id FROM controllers WHERE user_id = $1)', [userId]);
+    const { rows } = await client.query(`
+      DELETE FROM leases WHERE controller_id IN (SELECT id FROM controllers WHERE user_id = $1) RETURNING id, device_id
+    `, [userId]);
     await endSessions(client, now(), reason);
+    return rows;
   }
 
   app.get('/v1/admin/users', { schema: { tags, summary: 'People in the organization' } }, async request => {
@@ -123,7 +126,7 @@ export default async function userRoutes(app) {
     const { id } = request.params;
     const { name, role, disabled } = request.body;
     if (name !== undefined && !validName(name)) throw issue(400, 'INVALID_REQUEST', '请输入有效的姓名');
-    await transaction(db, async client => {
+    const revoked = await transaction(db, async client => {
       const target = await loadTarget(client, context, id);
       requireOwnerFor(context, target.role, role);
       const roleChange = role !== undefined && role !== target.role;
@@ -136,12 +139,15 @@ export default async function userRoutes(app) {
       }
       await client.query('UPDATE users SET name = $2, role = $3, disabled = $4 WHERE id = $1',
         [id, name?.trim() ?? target.name, role ?? target.role, disabled ?? target.disabled]);
-      if (suspending) await revokePerson(client, id, 'user-disabled');
+      let leases = [];
+      if (suspending) leases = await revokePerson(client, id, 'user-disabled');
       else if (roleChange) await client.query('DELETE FROM web_sessions WHERE user_id = $1', [id]);
       await audit(client, now(), { ...adminActor(context, request), action: 'user.update', targetType: 'user',
         targetId: id, detail: request.body });
+      return leases;
     });
     await app.desk.publishPolicy();
+    await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
     return { ok: true };
   });
 
@@ -150,7 +156,7 @@ export default async function userRoutes(app) {
   }, async request => {
     const context = await adminContext(app, request, 'users');
     const { id } = request.params;
-    const { controllers, shard } = await transaction(db, async client => {
+    const { controllers, shard, leases } = await transaction(db, async client => {
       const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [context.orgId]);
       const target = await loadTarget(client, context, id);
       requireOwnerFor(context, target.role);
@@ -159,16 +165,17 @@ export default async function userRoutes(app) {
         throw issue(409, 'LAST_OWNER', '组织至少需要一位有效的所有者');
       }
       const owned = (await all(client, 'SELECT id FROM controllers WHERE user_id = $1', [id])).map(row => row.id);
-      await revokePerson(client, id, 'user-deleted');
+      const revoked = await revokePerson(client, id, 'user-deleted');
       await dropGrantsFor(client, 'user', id);
       for (const controller of owned) await dropGrantsFor(client, 'controller', controller);
       await client.query('DELETE FROM users WHERE id = $1', [id]);
       await endSessions(client, now(), 'user-deleted');
       await audit(client, now(), { ...adminActor(context, request), action: 'user.delete', targetType: 'user',
         targetId: id, detail: { email: target.email, controllers: owned.length } });
-      return { controllers: owned, shard: org?.network_shard ?? 'default' };
+      return { controllers: owned, shard: org?.network_shard ?? 'default', leases: revoked };
     });
     await app.desk.publishPolicy(shard);
+    await notifyLeasesRevoked(app.desk.bus, leases, request.log);
     for (const controller of controllers) {
       await app.desk.network?.forShard(shard).removeNodes?.(nodeTag('controller', controller))
         .catch(error => app.log.warn({ err: error, shard }, 'failed to remove network node'));

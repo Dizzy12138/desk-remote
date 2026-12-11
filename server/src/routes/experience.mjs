@@ -84,6 +84,7 @@ const uploadParams = {
 /** Largest chunk accepted by one resumable-upload request. */
 export const uploadChunkLimit = 67_108_864;
 const writerLeaseMs = 120_000;
+const clipboardBodyLimit = 262_144 * 6 + 1_024;
 
 /**
  * Parses a single `bytes=` range against a resource of `size` bytes.
@@ -318,6 +319,9 @@ export default async function experienceRoutes(app) {
   });
 
   app.post('/v1/sessions/:id/clipboard', {
+    // 262,144 characters can take up to 6 bytes each once JSON-encoded (\uXXXX escapes); the global 64 KB body
+    // limit would otherwise reject clipboards far below the advertised size (about 21k CJK characters).
+    bodyLimit: clipboardBodyLimit,
     config: { invalidMessage: '剪贴板文本不能为空且不超过 256 KB' },
     schema: {
       tags: ['experience'],

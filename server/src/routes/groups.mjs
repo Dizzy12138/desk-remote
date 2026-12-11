@@ -4,6 +4,7 @@ import { adminActor, audit } from '../audit.mjs';
 import { all, isUniqueViolation, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { dropGrantsFor, revokeStaleLeases } from '../services/access.mjs';
+import { notifyLeasesRevoked } from '../services/sessions.mjs';
 import { uuidPattern, validName } from '../util.mjs';
 
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
@@ -101,7 +102,7 @@ export default async function groupRoutes(app) {
       const { name } = request.body;
       const ids = request.body[kind.listKey];
       if (name !== undefined && !validName(name)) throw issue(400, 'INVALID_REQUEST', '请输入有效的分组名称');
-      await transaction(db, async client => {
+      const revoked = await transaction(db, async client => {
         if (!await one(client, `SELECT 1 FROM ${kind.table} WHERE id = $1 AND org_id = $2 FOR UPDATE`, [id, context.orgId])) {
           throw issue(404, 'GROUP_NOT_FOUND', '分组不存在');
         }
@@ -109,11 +110,13 @@ export default async function groupRoutes(app) {
           await client.query(`UPDATE ${kind.table} SET name = $1 WHERE id = $2`, [name.trim(), id]).catch(duplicateName);
         }
         if (ids) await setMembers(client, kind, id, await checkMembers(client, kind, context.orgId, ids));
-        await revokeStaleLeases(client, now());
+        const stale = await revokeStaleLeases(client, now(), 'access-revoked', context.orgId);
         await audit(client, now(), { ...adminActor(context, request), action: `${kind.grantKind}.update`,
           targetType: kind.grantKind, targetId: id, detail: { name, members: ids?.length } });
+        return stale;
       });
       await app.desk.publishPolicy();
+      await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
       return { ok: true };
     });
 
@@ -122,15 +125,17 @@ export default async function groupRoutes(app) {
     }, async request => {
       const context = await adminContext(app, request, 'manage');
       const { id } = request.params;
-      await transaction(db, async client => {
+      const revoked = await transaction(db, async client => {
         const group = await one(client, `DELETE FROM ${kind.table} WHERE id = $1 AND org_id = $2 RETURNING name`, [id, context.orgId]);
         if (!group) throw issue(404, 'GROUP_NOT_FOUND', '分组不存在');
         await dropGrantsFor(client, kind.grantKind, id);
-        await revokeStaleLeases(client, now());
+        const stale = await revokeStaleLeases(client, now(), 'access-revoked', context.orgId);
         await audit(client, now(), { ...adminActor(context, request), action: `${kind.grantKind}.delete`,
           targetType: kind.grantKind, targetId: id, detail: { name: group.name } });
+        return stale;
       });
       await app.desk.publishPolicy();
+      await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
       return { ok: true };
     });
   }
@@ -190,14 +195,16 @@ export default async function groupRoutes(app) {
   }, async request => {
     const context = await adminContext(app, request, 'manage');
     const { id } = request.params;
-    await transaction(db, async client => {
+    const revoked = await transaction(db, async client => {
       const grant = await one(client, 'DELETE FROM grants WHERE id = $1 AND org_id = $2 RETURNING *', [id, context.orgId]);
       if (!grant) throw issue(404, 'GRANT_NOT_FOUND', '授权不存在');
-      await revokeStaleLeases(client, now());
+      const stale = await revokeStaleLeases(client, now(), 'access-revoked', context.orgId);
       await audit(client, now(), { ...adminActor(context, request), action: 'grant.delete', targetType: 'grant', targetId: id,
         detail: { subjectType: grant.subject_type, subjectID: grant.subject_id, targetType: grant.target_type, targetID: grant.target_id } });
+      return stale;
     });
     await app.desk.publishPolicy();
+    await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
     return { ok: true };
   });
 }

@@ -36,6 +36,7 @@ SKIP_SYSCTL=0
 SKIP_K3S_INSTALL=0
 DRY_RUN=0
 RENDER_ARGS=()
+IMAGE_TAG="ghcr.io/dizzy12138/desk-remote-server:1.0.0"
 
 usage() {
   cat <<'EOF'
@@ -66,6 +67,16 @@ EOF
 }
 
 while [[ $# -gt 0 ]]; do
+  # Every option except the boolean flags takes a value; fail clearly instead of tripping `set -u` on "$2".
+  case "$1" in
+    --local-image|--skip-sysctl|--skip-k3s-install|--dry-run|--help|-h|--derp-insecure-tls) ;;
+    *)
+      if [[ $# -lt 2 ]]; then
+        echo "错误: 选项 $1 缺少取值（使用 --help 查看说明）" >&2
+        exit 1
+      fi
+      ;;
+  esac
   case "$1" in
     --region)
       REGION="$2"
@@ -118,7 +129,12 @@ while [[ $# -gt 0 ]]; do
       RENDER_ARGS+=("$1")
       shift
       ;;
-    --mesh-domain|--derp-domain|--extra-derp|--https-port|--stun-port|--derp-ipv4|--base-domain|--replicas|--image|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--backup-age-recipient|--allow-self-signup)
+    --image)
+      IMAGE_TAG="$2"
+      RENDER_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --mesh-domain|--derp-domain|--extra-derp|--https-port|--stun-port|--derp-ipv4|--base-domain|--replicas|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--backup-age-recipient|--allow-self-signup)
       RENDER_ARGS+=("$1" "$2")
       shift 2
       ;;
@@ -242,19 +258,27 @@ else
   echo "    提示: DERP STUN 使用 NodePort 3478，请确认 kube-apiserver 的 --service-node-port-range 包含 3478（例如 ${K3S_NODE_PORT_RANGE}）。"
 fi
 
+# A standalone kubectl does not read the k3s admin kubeconfig by itself (under sudo it would look for
+# /root/.kube/config); point it there explicitly, and fall back to the kubectl embedded in k3s.
+if [[ -z "${KUBECONFIG:-}" && -r /etc/rancher/k3s/k3s.yaml ]]; then
+  export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
+fi
 KUBECTL=(kubectl)
-if [[ "$DRY_RUN" -eq 0 ]] && [[ -x /usr/local/bin/k3s ]] && [[ ! -f "${KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}" ]]; then
+if [[ "$DRY_RUN" -eq 0 ]] && ! command -v kubectl >/dev/null 2>&1 && command -v k3s >/dev/null 2>&1; then
   KUBECTL=(k3s kubectl)
 fi
 
 if [[ "$LOCAL_IMAGE" -eq 1 ]]; then
-  IMAGE_TAG="ghcr.io/dizzy12138/desk-remote-server:1.0.0"
   echo "==> [4/7] 在本机构建 ${IMAGE_TAG} 并导入 k3s containerd"
   run_cmd docker build -f "$REPO_ROOT/server/Dockerfile" -t "$IMAGE_TAG" "$REPO_ROOT"
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] docker save $IMAGE_TAG | k3s ctr -n k8s.io images import -"
   else
     docker save "$IMAGE_TAG" | k3s ctr -n k8s.io images import -
+    # imagePullPolicy is IfNotPresent: rolling the pods is what makes a rebuilt image with the same tag take effect.
+    if "${KUBECTL[@]}" -n desk-remote get deployment/desk-api >/dev/null 2>&1; then
+      "${KUBECTL[@]}" -n desk-remote rollout restart deployment/desk-api
+    fi
   fi
 else
   echo "==> [4/7] 使用远端容器镜像（如需本机源码构建导入可加 --local-image）。"
@@ -291,7 +315,7 @@ else
   if grep -q "PENDING_HEADSCALE_BOOTSTRAP" "$CONFIG_DIR/credentials.env"; then
     HS_KEY="$("${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale apikeys create --expiration 365d | tail -n 1 | tr -d '\r\n ')"
     if [[ -n "$HS_KEY" ]]; then
-      node "$REPO_ROOT/scripts/render-k3s-config.mjs" "${RENDER_ARGS[@]}" --headscale-api-key "$HS_KEY" --output "$CONFIG_DIR" >/dev/null
+      DESK_HEADSCALE_API_KEY="$HS_KEY" node "$REPO_ROOT/scripts/render-k3s-config.mjs" "${RENDER_ARGS[@]}" --output "$CONFIG_DIR" >/dev/null
       "${KUBECTL[@]}" apply -f "$CONFIG_DIR/desk-secrets.yaml"
       "${KUBECTL[@]}" -n desk-remote rollout restart deployment/desk-api
       echo "    已自动签发 Headscale API Key 并同步至 desk-secrets。"
@@ -341,7 +365,7 @@ else
       echo "错误: 无法为 DERP 鉴权边车签发 Headscale 预授权密钥。" >&2
       exit 1
     fi
-    node "$REPO_ROOT/scripts/render-k3s-config.mjs" "${RENDER_ARGS[@]}" --derp-ts-authkey "$DERP_AUTHKEY" --output "$CONFIG_DIR" >/dev/null
+    DESK_DERP_TS_AUTHKEY="$DERP_AUTHKEY" node "$REPO_ROOT/scripts/render-k3s-config.mjs" "${RENDER_ARGS[@]}" --output "$CONFIG_DIR" >/dev/null
     "${KUBECTL[@]}" apply -f "$CONFIG_DIR/desk-secrets.yaml"
     "${KUBECTL[@]}" -n desk-remote rollout restart deployment/desk-derp
     echo "    已签发 DERP 边车可复用预授权密钥（tag:desk-derp，有效期 365 天）并写入 desk-secrets / credentials.env。"

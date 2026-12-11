@@ -1,5 +1,6 @@
 package com.deskremote.core
 
+import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -130,5 +131,52 @@ class ClientTest {
         assertTrue(!ControllerApi.DEVICE_CODE.matches("012345678"))
         assertTrue(ControllerApi.CONNECTION_PASSWORD.matches("Ab-_12345678"))
         assertTrue(!ControllerApi.CONNECTION_PASSWORD.matches("short"))
+        // Windows hosts generate 8 characters; macOS hosts accept any 6–64 characters chosen by the user.
+        assertTrue(ControllerApi.isValidConnectionPassword("aB3dE6gH"))
+        assertTrue(ControllerApi.isValidConnectionPassword(" my pass phrase! "))
+        assertTrue(ControllerApi.isValidConnectionPassword("x".repeat(64)))
+        assertTrue(!ControllerApi.isValidConnectionPassword("x".repeat(65)))
+        assertTrue(!ControllerApi.isValidConnectionPassword("  abc  "))
+    }
+
+    @Test
+    fun `direct session accepts an 8 character password and hashes the trimmed value`() {
+        val server = MockWebServer()
+        server.enqueue(json(200, """{"lease":"$LEASE","state":"active","address":"100.64.0.2"}"""))
+        server.start()
+        try {
+            server.api().directSession("123456789", " aB3dE6gH ")
+            val body = server.takeRequest().body.readUtf8()
+            assertEquals("""{"code":"123456789","passwordHash":"${sha256("aB3dE6gH".toByteArray())}"}""", body)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun `ids that would change the route are refused before any request`() {
+        val api = ControllerApi(okhttp3.HttpUrl.Builder().scheme("https").host("desk.example.com").build(), KEY, testClient())
+        assertFailsWith<IllegalArgumentException> { api.session("../admin") }
+        assertFailsWith<IllegalArgumentException> { api.uploadStatus(LEASE, "x?y=1") }
+        assertFailsWith<IllegalArgumentException> { api.openDownload(LEASE, "a/b", 0) }
+        assertFailsWith<IllegalArgumentException> { api.directSession("123456789", "abc") }
+    }
+
+    @Test
+    fun `lease renewal is bounded by a whole-call timeout`() {
+        val server = MockWebServer()
+        // Headers arrive at once, the body never does: only a call timeout can end this.
+        server.enqueue(json(200, """{"ok":true}""").throttleBody(1, 10, java.util.concurrent.TimeUnit.SECONDS))
+        server.start()
+        try {
+            val client = OkHttpClient.Builder().retryOnConnectionFailure(false).readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()
+            val api = ControllerApi(server.url("/"), KEY, client, controlCallTimeoutMs = 500)
+            val started = System.nanoTime()
+            assertFailsWith<java.io.IOException> { api.renew(LEASE) }
+            val elapsedMs = (System.nanoTime() - started) / 1_000_000
+            assertTrue(elapsedMs < 5_000, "renew took $elapsedMs ms")
+        } finally {
+            server.shutdown()
+        }
     }
 }

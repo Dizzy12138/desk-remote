@@ -97,11 +97,18 @@ class ResumableUploader(
         var offset: Long
         var limit: Long
         if (checkpoint != null) {
+            val saved: UploadCheckpoint = checkpoint
             val status = try {
-                withRetry(onProgress, cancelled) { api.uploadStatus(lease, checkpoint!!.uploadId) }
+                withRetry(onProgress, cancelled) { api.uploadStatus(lease, saved.uploadId) }
             } catch (e: DeskApiException) {
                 if (e.status != 404) throw e
-                null // gone (session restarted or upload abandoned): start over
+                // Gone: either it was published (the app died before it saw the final response) or it was
+                // abandoned / cleaned up. Only start over in the second case.
+                publishedFile(lease, saved, onProgress, cancelled)?.let {
+                    onProgress(UploadProgress.Sending(total, total))
+                    return it
+                }
+                null
             }
             if (status == null) checkpoint = null
             offset = status?.offset ?: 0
@@ -118,50 +125,104 @@ class ResumableUploader(
             offset = created.offset
             limit = created.chunkLimit ?: limit
         }
-        val uploadId = checkpoint.uploadId
+        val active: UploadCheckpoint = checkpoint
+        val uploadId = active.uploadId
         val effectiveChunk = minOf(chunkSize.toLong(), limit).coerceAtLeast(1).toInt()
         val buffer = ByteArray(minOf(effectiveChunk.toLong(), total).toInt())
         val reader = ChunkReader(source)
-        var failures = 0
-        var mismatches = 0
         onProgress(UploadProgress.Sending(offset, total))
         try {
-            while (true) {
-                if (cancelled()) throw CancelledException()
-                if (offset > total) throw IOException("服务器偏移量超出文件大小")
-                val length = minOf(buffer.size.toLong(), total - offset).toInt()
-                try {
-                    reader.read(offset, buffer, length)
-                    val status = api.putChunk(lease, uploadId, offset, buffer, length)
-                    if (status.complete) {
-                        onProgress(UploadProgress.Sending(total, total))
-                        return status
-                    }
-                    if (status.offset <= offset && length > 0) throw IOException("服务器未接收分片")
-                    offset = status.offset
-                    failures = 0
-                    mismatches = 0
-                    onProgress(UploadProgress.Sending(offset, total))
-                } catch (e: DeskApiException) {
-                    if (e.status == 409 && e.code == DeskApiException.UPLOAD_OFFSET_MISMATCH && e.offset != null) {
-                        // Another attempt (e.g. a request that timed out client-side but completed) moved the offset.
-                        if (++mismatches > retry.maxAttempts) throw e
-                        offset = e.offset!!
-                        onProgress(UploadProgress.Sending(offset, total))
-                        continue
-                    }
-                    if (!e.isTransient) throw e
-                    failures = backoff(++failures, e, onProgress)
-                    offset = resync(lease, uploadId, onProgress, cancelled)
-                } catch (e: IOException) {
-                    if (e is CancelledException || !RetryPolicy.isRetryable(e)) throw e
-                    failures = backoff(++failures, e, onProgress)
-                    offset = resync(lease, uploadId, onProgress, cancelled)
-                }
+            return sendChunks(lease, uploadId, total, offset, buffer, reader, onProgress, cancelled)
+        } catch (e: DeskApiException) {
+            // 404 / 409 UPLOAD_NOT_FOUND after the last chunk was sent: the server finished and published the file
+            // (the upload id becomes the file id) but the response was lost. Report success instead of an error.
+            if (e.code != DeskApiException.UPLOAD_NOT_FOUND) throw e
+            publishedFile(lease, active, onProgress, cancelled)?.let {
+                onProgress(UploadProgress.Sending(total, total))
+                return it
             }
+            throw e
         } finally {
             reader.close()
         }
+    }
+
+    private fun sendChunks(
+        lease: String,
+        uploadId: String,
+        total: Long,
+        startOffset: Long,
+        buffer: ByteArray,
+        reader: ChunkReader,
+        onProgress: (UploadProgress) -> Unit,
+        cancelled: () -> Boolean,
+    ): UploadStatus {
+        var offset = startOffset
+        var failures = 0
+        var mismatches = 0
+        while (true) {
+            if (cancelled()) throw CancelledException()
+            if (offset > total) throw IOException("服务器偏移量超出文件大小")
+            val length = minOf(buffer.size.toLong(), total - offset).toInt()
+            try {
+                reader.read(offset, buffer, length)
+                val status = api.putChunk(lease, uploadId, offset, buffer, length)
+                if (status.complete) {
+                    onProgress(UploadProgress.Sending(total, total))
+                    return status
+                }
+                if (status.offset <= offset && length > 0) throw IOException("服务器未接收分片")
+                offset = status.offset
+                failures = 0
+                mismatches = 0
+                onProgress(UploadProgress.Sending(offset, total))
+            } catch (e: DeskApiException) {
+                val serverOffset = e.offset
+                if (e.status == 409 && e.code == DeskApiException.UPLOAD_OFFSET_MISMATCH && serverOffset != null) {
+                    if (serverOffset == offset) {
+                        // Same offset: another writer (an earlier attempt still streaming on the server) holds
+                        // the upload. Retrying at once would just burn attempts; back off until it lets go.
+                        failures = backoff(++failures, e, onProgress)
+                        continue
+                    }
+                    // Another attempt (e.g. a request that timed out client-side but completed) moved the offset.
+                    if (++mismatches > retry.maxAttempts) throw e
+                    offset = serverOffset
+                    onProgress(UploadProgress.Sending(offset, total))
+                    continue
+                }
+                if (!e.isTransient) throw e
+                failures = backoff(++failures, e, onProgress)
+                offset = resync(lease, uploadId, onProgress, cancelled)
+            } catch (e: IOException) {
+                if (e is CancelledException || !RetryPolicy.isRetryable(e)) throw e
+                failures = backoff(++failures, e, onProgress)
+                offset = resync(lease, uploadId, onProgress, cancelled)
+            }
+        }
+    }
+
+    /** The session file published from [checkpoint]'s upload, if the server already completed it. */
+    private fun publishedFile(
+        lease: String,
+        checkpoint: UploadCheckpoint,
+        onProgress: (UploadProgress) -> Unit,
+        cancelled: () -> Boolean,
+    ): UploadStatus? {
+        val files = try {
+            withRetry(onProgress, cancelled) { api.files(lease) }
+        } catch (e: CancelledException) {
+            throw e
+        } catch (e: Exception) {
+            return null // cannot tell (file transfer disabled, session over, offline): keep the original outcome
+        }
+        val file = files.firstOrNull { it.id == checkpoint.uploadId } ?: return null
+        if (file.size != checkpoint.size) return null
+        if (file.sha256 != null && !file.sha256.equals(checkpoint.sha256, ignoreCase = true)) return null
+        return UploadStatus(
+            id = file.id, name = file.name, size = file.size, offset = file.size, complete = true,
+            sha256 = file.sha256, direction = file.direction, createdAt = file.createdAt,
+        )
     }
 
     private fun backoff(attempt: Int, cause: Throwable, onProgress: (UploadProgress) -> Unit): Int {

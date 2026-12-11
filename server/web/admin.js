@@ -1110,6 +1110,8 @@ async function refreshSettings() {
   byID('org-require-totp').checked = Boolean(organization.requireTotp);
   byID('org-allow-clipboard').checked = organization.allowClipboard !== false;
   byID('org-allow-file-transfer').checked = organization.allowFileTransfer !== false;
+  byID('org-allow-privacy-screen').checked = organization.allowPrivacyScreen !== false;
+  byID('org-allow-remote-lock').checked = organization.allowRemoteLock !== false;
   byID('org-max-file-mb').value = String(organization.maxFileTransferMb ?? 50);
 
   byID('billing-email').value = billing.organization.billingEmail ?? '';
@@ -1150,12 +1152,18 @@ byID('billing-form').addEventListener('submit', event => {
 byID('organization-form').addEventListener('submit', event => {
   event.preventDefault();
   void run(async () => {
+    const maxFileTransferMb = Number(byID('org-max-file-mb').value);
+    if (!Number.isInteger(maxFileTransferMb) || maxFileTransferMb < 1 || maxFileTransferMb > 102_400) {
+      throw new Error('单文件传输上限需为 1–102400 之间的整数（MB）。');
+    }
     await request('/v1/admin/organization', 'PATCH', {
       name: byID('org-name').value.trim(), allowExternalAssistance: byID('org-external').checked,
       requireHostConsent: byID('org-require-consent').checked, requireTotp: byID('org-require-totp').checked,
       allowClipboard: byID('org-allow-clipboard').checked,
       allowFileTransfer: byID('org-allow-file-transfer').checked,
-      maxFileTransferMb: Number(byID('org-max-file-mb').value) || 50,
+      allowPrivacyScreen: byID('org-allow-privacy-screen').checked,
+      allowRemoteLock: byID('org-allow-remote-lock').checked,
+      maxFileTransferMb,
     });
     await refreshSettings();
     if (mode === 'account') {
@@ -1261,16 +1269,35 @@ async function refreshPlatform() {
 
     const opsCell = node('td');
     const wrap = node('div', undefined, 'row-actions');
+    const initialExpiry = expInput.value;
     const saveBtn = action('保存', async () => {
-      const expiresAt = expInput.value ? Date.parse(`${expInput.value}T23:59:59Z`) : null;
-      await request(`/v1/platform/organizations/${org.id}`, 'PATCH', {
-        plan: planSelect.value,
-        billingStatus: planSelect.value === 'trial' ? 'trialing' : 'active',
-        deviceLimit: devInput.value === '' ? null : Number(devInput.value),
-        userLimit: userInput.value === '' ? null : Number(userInput.value),
-        networkShard: shardSelect.value,
-        expiresAt,
-      });
+      // Only send what the operator changed: the listed limits are the *effective* limits (plan defaults included),
+      // re-sending them would pin plan defaults as per-organization overrides, and re-sending expiresAt would reset
+      // a custom grace period and shift the expiry time to the end of the day.
+      const body = {};
+      if (planSelect.value !== org.plan) {
+        body.plan = planSelect.value;
+        if (planSelect.value === 'trial') body.billingStatus = 'trialing';
+        else if (org.billingStatus === 'trialing') body.billingStatus = 'active';
+      }
+      const limit = (input, current, label) => {
+        if (input.value === String(current ?? '')) return undefined;
+        if (input.value === '') return null;
+        const value = Number(input.value);
+        if (!Number.isInteger(value) || value < 0) throw new Error(`${label}需为非负整数，留空表示不限。`);
+        return value;
+      };
+      const deviceLimit = limit(devInput, org.deviceLimit, '设备上限');
+      if (deviceLimit !== undefined) body.deviceLimit = deviceLimit;
+      const userLimit = limit(userInput, org.userLimit, '成员上限');
+      if (userLimit !== undefined) body.userLimit = userLimit;
+      if (shardSelect.value !== org.networkShard) body.networkShard = shardSelect.value;
+      if (expInput.value !== initialExpiry) body.expiresAt = expInput.value ? Date.parse(`${expInput.value}T23:59:59Z`) : null;
+      if (!Object.keys(body).length) {
+        notify('没有需要保存的修改。');
+        return;
+      }
+      await request(`/v1/platform/organizations/${encodeURIComponent(org.id)}`, 'PATCH', body);
       await refreshPlatform();
       notify(`已更新组织「${org.name}」的套餐与配额。`);
     });
@@ -1278,7 +1305,7 @@ async function refreshPlatform() {
     if (org.id !== 'default') {
       const pauseBtn = action(org.disabled ? '恢复' : '暂停', async () => {
         if (!org.disabled && !confirm(`暂停组织「${org.name}」？其所有进行中远控会话将立即断开。`)) return;
-        await request(`/v1/platform/organizations/${org.id}`, 'PATCH', { disabled: !org.disabled });
+        await request(`/v1/platform/organizations/${encodeURIComponent(org.id)}`, 'PATCH', { disabled: !org.disabled });
         await refreshPlatform();
         notify(`已${org.disabled ? '恢复' : '暂停'}组织「${org.name}」。`);
       });

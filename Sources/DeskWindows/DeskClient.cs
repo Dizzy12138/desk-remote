@@ -615,25 +615,8 @@ internal sealed class DeskClient
         }
     }
 
-    internal static DisplayInfo[] ScreenInventory()
-    {
-        try
-        {
-            var screens = Screen.AllScreens;
-            if (screens.Length == 0) return [new DisplayInfo(0, "主显示器", 1920, 1080, true)];
-            return screens.Select((scr, idx) => new DisplayInfo(
-                idx,
-                scr.Primary ? "主显示器" : $"显示器 {idx + 1}",
-                Math.Max(1, scr.Bounds.Width),
-                Math.Max(1, scr.Bounds.Height),
-                scr.Primary
-            )).Take(16).ToArray();
-        }
-        catch
-        {
-            return [new DisplayInfo(0, "主显示器", 1920, 1080, true)];
-        }
-    }
+    /// <summary>Displays of the calling process's session (see <see cref="DisplayInventory"/>).</summary>
+    internal static DisplayInfo[] ScreenInventory() => DisplayInventory.Query().Select(entry => entry.Info).ToArray();
 
     internal Task<JsonElement> Send(HttpMethod method, string route, string? key = null, object? body = null) =>
         SendTo(AnyOrigin ?? throw new InvalidOperationException("尚未配置管理服务地址。"), method, route, key, body);
@@ -1293,20 +1276,28 @@ internal sealed class DeskClient
         }
     }
 
+    /// <summary>
+    /// Reports host readiness. <paramref name="displays"/> null leaves the inventory the server already has (the
+    /// SYSTEM service cannot see the console session's monitors directly). Absent values are omitted rather than sent
+    /// as null: the server schema types <c>displays</c> and <c>media</c> as array/object and rejects null with 400.
+    /// </summary>
     internal Task Heartbeat(string? issue, string? address, bool unattended = false, DisplayInfo[]? displays = null,
-        IReadOnlyCollection<string>? encoders = null) =>
-        Host(HttpMethod.Post, "v1/heartbeat", new
+        IReadOnlyCollection<string>? encoders = null)
+    {
+        var body = new Dictionary<string, object?>
         {
-            ready = issue is null,
-            address,
-            healthReason = issue,
-            platform = ClientPlatform,
-            clientVersion = Installation.Revision,
-            unattended,
-            displays = displays ?? ScreenInventory(),
-            // Hardware encoders Sunshine reported; the server negotiates codec and bitrate from them.
-            media = encoders is { Count: > 0 } ? new { encoders = encoders.ToArray(), maxFps = 60 } : null
-        });
+            ["ready"] = issue is null,
+            ["address"] = address,
+            ["healthReason"] = issue,
+            ["platform"] = ClientPlatform,
+            ["clientVersion"] = Installation.Revision,
+            ["unattended"] = unattended,
+        };
+        if (displays is { Length: > 0 }) body["displays"] = displays.Take(16).ToArray();
+        // Hardware encoders Sunshine reported; the server negotiates codec and bitrate from them.
+        if (encoders is { Count: > 0 }) body["media"] = new { encoders = encoders.Take(3).ToArray(), maxFps = 60 };
+        return Host(HttpMethod.Post, "v1/heartbeat", body);
+    }
 
     internal Task Complete(string lease) => Control(HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/pairing-complete");
     internal Task Renew(string lease) => Control(Patch, $"v1/sessions/{Guid.Parse(lease):D}");

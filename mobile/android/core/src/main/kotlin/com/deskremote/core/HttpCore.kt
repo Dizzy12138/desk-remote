@@ -47,11 +47,19 @@ internal class HttpCore(
     fun <B> jsonBody(serializer: KSerializer<B>, value: B): RequestBody =
         DeskJson.encodeToString(serializer, value).toRequestBody(JsonMedia)
 
-    /** Executes and decodes a JSON response, or throws [DeskApiException] for non-2xx statuses. */
-    fun <T> execute(request: Request, serializer: KSerializer<T>): T = client.newCall(request).execute().use { response ->
-        val text = response.body?.string().orEmpty()
-        if (!response.isSuccessful) throw errorFrom(response.code, text)
-        DeskJson.decodeFromString(serializer, text.ifBlank { "{}" })
+    /**
+     * Executes and decodes a JSON response, or throws [DeskApiException] for non-2xx statuses.
+     * [callTimeoutMs] bounds the whole call (DNS, connect, write, read): unlike the per-operation socket timeouts it
+     * also cancels a call stuck in a blocking read, which keeps time-critical calls (lease renewal) from hanging.
+     */
+    fun <T> execute(request: Request, serializer: KSerializer<T>, callTimeoutMs: Long? = null): T {
+        val call = client.newCall(request)
+        if (callTimeoutMs != null) call.timeout().timeout(callTimeoutMs, TimeUnit.MILLISECONDS)
+        return call.execute().use { response ->
+            val text = response.body?.string().orEmpty()
+            if (!response.isSuccessful) throw errorFrom(response.code, text)
+            DeskJson.decodeFromString(serializer, text.ifBlank { "{}" })
+        }
     }
 
     /** Executes and returns the raw response (caller closes it). Non-2xx statuses throw [DeskApiException]. */

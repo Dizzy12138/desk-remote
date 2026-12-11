@@ -70,12 +70,18 @@ class SessionLifecycle(
     private val retryIntervalMs: Long = 3_000,
     private val leaseMs: Long = 45_000,
     private val consentTimeoutMs: Long = 90_000,
+    /**
+     * Monotonic milliseconds. Time spent *inside* a renew / poll call counts towards the lease too: a call that
+     * hangs for 30 s on a dead link must not be invisible to the 45 s budget.
+     */
+    private val clock: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     /** Returns the active session, or throws [SessionEndedException]. */
     suspend fun awaitConsent(lease: String, onPoll: (SessionState) -> Unit = {}): SessionState {
         var waited = 0L
         var lastError: Throwable? = null
         while (true) {
+            val started = clock()
             try {
                 val state = backend.inspect(lease)
                 onPoll(state)
@@ -88,6 +94,8 @@ class SessionLifecycle(
                 lastError = e
             } catch (e: java.io.IOException) {
                 lastError = e
+            } finally {
+                waited += (clock() - started).coerceAtLeast(0)
             }
             if (waited >= consentTimeoutMs) {
                 throw SessionEndedException(lastError?.let { SessionEnd.Failed(it) } ?: SessionEnd.Expired(null))
@@ -103,24 +111,38 @@ class SessionLifecycle(
      */
     suspend fun keepAlive(lease: String, onRenewed: () -> Unit = {}): SessionEnd {
         var sinceSuccess = 0L
+        var failing = false
         while (true) {
-            delay(if (sinceSuccess == 0L) renewIntervalMs else retryIntervalMs)
-            sinceSuccess += if (sinceSuccess == 0L) renewIntervalMs else retryIntervalMs
+            val interval = if (failing) retryIntervalMs else renewIntervalMs
+            delay(interval)
+            sinceSuccess += interval
+            val started = clock()
             try {
                 backend.renew(lease)
                 sinceSuccess = 0
+                failing = false
                 onRenewed()
+                continue
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DeskApiException) {
                 if (!e.isTransient) {
                     // The renew route only says SESSION_EXPIRED; ask once more for the precise reason.
-                    val precise = runCatching { backend.inspect(lease) }.exceptionOrNull() as? DeskApiException
+                    val precise = try {
+                        backend.inspect(lease)
+                        null
+                    } catch (c: CancellationException) {
+                        throw c
+                    } catch (other: Exception) {
+                        other as? DeskApiException
+                    }
                     return SessionEnd.from(precise ?: e)
                 }
             } catch (e: java.io.IOException) {
                 // keep trying
             }
+            failing = true
+            sinceSuccess += (clock() - started).coerceAtLeast(0)
             if (sinceSuccess >= leaseMs) return SessionEnd.Expired(null)
         }
     }

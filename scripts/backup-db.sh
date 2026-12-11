@@ -41,8 +41,27 @@ if [[ -n "${DESK_BACKUP_S3_URI:-}" && -z "${AGE_RECIPIENTS}" && -z "${DESK_BACKU
   exit 1
 fi
 
+umask 077
 mkdir -p "${BACKUP_DIR}"
 RAW_PATH="${BACKUP_DIR}/${BASENAME}"
+ENC_PATH=""
+STAGE_DIR=""
+COMPLETED=0
+
+# On any failure, never leave a truncated dump or an unencrypted plaintext copy behind on the backup volume
+# (retention only prunes by age, so a failed run would otherwise keep plaintext data for RETENTION_DAYS).
+cleanup() {
+  if [[ -n "${STAGE_DIR}" ]]; then
+    rm -rf "${STAGE_DIR}"
+  fi
+  if [[ "${COMPLETED}" -ne 1 ]]; then
+    rm -f "${RAW_PATH}"
+    if [[ -n "${ENC_PATH}" ]]; then
+      rm -f "${ENC_PATH}" "${ENC_PATH}.sha256"
+    fi
+  fi
+}
+trap cleanup EXIT
 
 backup_postgres() {
   local db_url="${DATABASE_URL:-${DESK_DATABASE_URL:-}}"
@@ -73,8 +92,7 @@ backup_headscale() {
   fi
   local stage
   stage="$(mktemp -d "${BACKUP_DIR}/.headscale-stage.XXXXXX")"
-  # shellcheck disable=SC2064
-  trap "rm -rf '${stage}'" EXIT
+  STAGE_DIR="${stage}"
   # sqlite3 .backup takes a consistent online snapshot even while Headscale writes (WAL mode).
   sqlite3 "${hs_dir}/db.sqlite" ".timeout 10000" ".backup '${stage}/db.sqlite'"
   if [[ -f "${hs_dir}/noise_private.key" ]]; then
@@ -84,7 +102,7 @@ backup_headscale() {
   fi
   local members=(db.sqlite)
   [[ -f "${stage}/noise_private.key" ]] && members+=(noise_private.key)
-  (umask 077 && tar -C "${stage}" -czf "${RAW_PATH}" "${members[@]}")
+  tar -C "${stage}" -czf "${RAW_PATH}" "${members[@]}"
 }
 
 "backup_${TARGET}"
@@ -115,6 +133,9 @@ if command -v sha256sum >/dev/null 2>&1; then
 else
   (cd "${BACKUP_DIR}" && shasum -a 256 "$(basename "${FINAL_PATH}")" > "$(basename "${FINAL_PATH}").sha256")
 fi
+
+# The local (encrypted) backup is complete; an upload failure below still fails the job but keeps it.
+COMPLETED=1
 
 if [[ -n "${DESK_BACKUP_S3_URI:-}" ]]; then
   S3_ARGS=()

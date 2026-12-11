@@ -1,7 +1,6 @@
 package com.deskremote.core
 
 import java.io.IOException
-import java.io.InterruptedIOException
 import kotlin.math.min
 import kotlin.random.Random
 
@@ -31,8 +30,9 @@ data class RetryPolicy(
             is CancelledException -> false
             is ChecksumMismatchException -> false
             is DeskApiException -> error.isTransient
-            is InterruptedIOException -> !Thread.currentThread().isInterrupted
-            is IOException -> true
+            // An interrupted thread (coroutine cancelled through runInterruptible) must stop, whatever the I/O error
+            // looks like: InterruptedIOException from okio, ClosedByInterruptException from a FileChannel, ...
+            is IOException -> !Thread.currentThread().isInterrupted
             else -> false
         }
     }

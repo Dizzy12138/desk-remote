@@ -6,7 +6,7 @@ import { issue } from '../errors.mjs';
 import { nodeTag } from '../providers/headscale.mjs';
 import { dropGrantsFor } from '../services/access.mjs';
 import { withApprovalBudget } from '../services/attempts.mjs';
-import { endSessions } from '../services/sessions.mjs';
+import { endSessions, notifyLeasesRevoked } from '../services/sessions.mjs';
 import { approvalCodePattern, uuidPattern } from '../util.mjs';
 
 /**
@@ -78,17 +78,21 @@ export default async function meRoutes(app) {
   }, async request => {
     const context = await userContext(app, request);
     const { id } = request.params;
-    const shard = await transaction(db, async client => {
+    const { shard, leases } = await transaction(db, async client => {
       const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [context.orgId]);
-      const removed = await one(client, 'DELETE FROM controllers WHERE id = $1 AND user_id = $2 RETURNING name', [id, context.userId]);
-      if (!removed) throw issue(404, 'CONTROLLER_NOT_FOUND', '控制端不存在');
+      const owned = await one(client, 'SELECT name FROM controllers WHERE id = $1 AND user_id = $2 FOR UPDATE', [id, context.userId]);
+      if (!owned) throw issue(404, 'CONTROLLER_NOT_FOUND', '控制端不存在');
+      // Delete the controller's sessions explicitly (not by cascade) so their hosts can be told.
+      const revoked = (await client.query('DELETE FROM leases WHERE controller_id = $1 RETURNING id, device_id', [id])).rows;
+      const removed = await one(client, 'DELETE FROM controllers WHERE id = $1 RETURNING name', [id]);
       await dropGrantsFor(client, 'controller', id);
       await endSessions(client, now(), 'controller-deleted');
       await audit(client, now(), { orgId: context.orgId, actorType: 'user', actorId: context.userId,
         action: 'controller.delete-own', targetType: 'controller', targetId: id, ip: request.ip, detail: { name: removed.name } });
-      return org?.network_shard ?? 'default';
+      return { shard: org?.network_shard ?? 'default', leases: revoked };
     });
     await app.desk.publishPolicy(shard);
+    await notifyLeasesRevoked(app.desk.bus, leases, request.log);
     await app.desk.network?.forShard(shard).removeNodes?.(nodeTag('controller', id))
       .catch(error => app.log.warn({ err: error, shard }, 'failed to remove network node'));
     return { ok: true };

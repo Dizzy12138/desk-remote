@@ -72,8 +72,14 @@ export async function createClusterBus({ redisUrl = null, keyPrefix = 'desk', lo
     async ping() {
       return (await client.ping()) === 'PONG';
     },
+    // Realtime delivery is best effort and always follows a committed database change: a Redis outage must not turn
+    // that change into a client-visible 500 (clients resynchronise from the database on reconnect).
     async emit(topic, payload = {}) {
-      await client.publish(channel, JSON.stringify({ topic, payload }));
+      try {
+        await client.publish(channel, JSON.stringify({ topic, payload }));
+      } catch (err) {
+        log?.warn?.({ err, topic, type: payload?.type }, 'realtime event delivery failed');
+      }
     },
     subscribe(topic, handler) {
       listeners.on(topic, handler);

@@ -100,4 +100,16 @@ class SessionLifecycleTest {
         assertIs<SessionEnd.Expired>(end)
         assertTrue(currentTime in 45_000..60_000, "ended at $currentTime")
     }
+
+    @Test
+    fun `time spent inside a hanging renew counts towards the lease`() = runTest {
+        var now = 0L
+        var calls = 0
+        val backend = FakeBackend(renews = ArrayDeque(List(10) { { calls++; now += 30_000; throw IOException("timeout") } }))
+        val lifecycle = SessionLifecycle(backend, clock = { now })
+        val end = lifecycle.keepAlive(LEASE)
+        assertIs<SessionEnd.Expired>(end)
+        // 15 s wait + 30 s stuck in the call = a whole lease: no further attempts pretending the lease is alive.
+        assertEquals(1, calls)
+    }
 }

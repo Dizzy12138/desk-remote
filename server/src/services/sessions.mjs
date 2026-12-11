@@ -24,6 +24,17 @@ export async function notify(bus, channel, event, log = null) {
 }
 
 /**
+ * Tells the host and the controller of each revoked lease (`{ id, device_id }`) that the session is over. Call after the
+ * transaction that deleted the leases has committed.
+ */
+export async function notifyLeasesRevoked(bus, leases, log = null) {
+  for (const lease of leases ?? []) {
+    await notify(bus, `host:${lease.device_id}`, { type: 'session-revoked', lease: lease.id }, log);
+    await notify(bus, `lease:${lease.id}`, { type: 'revoked' }, log);
+  }
+}
+
+/**
  * Closes history rows whose lease no longer exists. Call after deleting leases, inside the same transaction when
  * possible, with the reason for the deletion.
  */
@@ -89,13 +100,19 @@ export async function startSession(app, { controller, device, method, displayInd
   const status = deviceStatus(device, now());
   if (status !== 'ready') throw unavailable(device, status);
 
-  const orgPolicy = (device.requireHostConsent !== undefined && device.networkShard !== undefined && device.allowClipboard !== undefined)
+  // Callers may pre-load the organization policy with the device row; every field must be present to use it, otherwise
+  // a missing flag would silently default to "allowed".
+  const preloaded = ['requireHostConsent', 'networkShard', 'allowClipboard', 'allowFileTransfer', 'maxFileTransferMb',
+    'allowPrivacyScreen', 'allowRemoteLock'].every(key => device[key] !== undefined);
+  const orgPolicy = preloaded
     ? {
       require_host_consent: device.requireHostConsent,
       network_shard: device.networkShard,
       allow_clipboard: device.allowClipboard,
       allow_file_transfer: device.allowFileTransfer,
       max_file_transfer_mb: device.maxFileTransferMb,
+      allow_privacy_screen: device.allowPrivacyScreen,
+      allow_remote_lock: device.allowRemoteLock,
     }
     : await one(db, `
       SELECT require_host_consent, network_shard, allow_clipboard, allow_file_transfer, max_file_transfer_mb,

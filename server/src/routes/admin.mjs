@@ -8,7 +8,7 @@ import { nodeTag } from '../providers/headscale.mjs';
 import { deviceStatus, deviceStatusDetail, deviceStatusReason, insertDevice } from '../services/devices.mjs';
 import { dropGrantsFor, revokeStaleLeases } from '../services/access.mjs';
 import { withApprovalBudget } from '../services/attempts.mjs';
-import { endSessions } from '../services/sessions.mjs';
+import { endSessions, notifyLeasesRevoked } from '../services/sessions.mjs';
 import { approvalCodePattern, durations, enrollmentLink, hash, token, uuidPattern, validName } from '../util.mjs';
 
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
@@ -253,7 +253,7 @@ export default async function adminRoutes(app) {
     const { id } = request.params;
     const { deviceIDs, disabled } = request.body;
     if (disabled === undefined && deviceIDs === undefined) throw issue(400, 'INVALID_REQUEST', '需要提供控制端状态或设备分配');
-    await transaction(db, async client => {
+    const revoked = await transaction(db, async client => {
       if (!await one(client, 'SELECT 1 FROM controllers WHERE id = $1 AND org_id = $2 FOR UPDATE', [id, context.orgId])) {
         throw issue(404, 'CONTROLLER_NOT_FOUND', '控制端不存在');
       }
@@ -268,12 +268,17 @@ export default async function adminRoutes(app) {
         await client.query('DELETE FROM assignments WHERE controller_id = $1', [id]);
         await client.query('INSERT INTO assignments (controller_id, device_id) SELECT $1, unnest($2::text[])', [id, unique]);
       }
-      if (disabled) await client.query('DELETE FROM leases WHERE controller_id = $1', [id]);
-      await revokeStaleLeases(client, now(), disabled ? 'controller-disabled' : 'access-revoked');
+      // A disabled controller loses every session, including temporary (password / assistance) ones.
+      const dropped = disabled
+        ? (await client.query('DELETE FROM leases WHERE controller_id = $1 RETURNING id, device_id', [id])).rows
+        : [];
+      const stale = await revokeStaleLeases(client, now(), disabled ? 'controller-disabled' : 'access-revoked', context.orgId);
       await audit(client, now(), { ...adminActor(context, request), action: 'controller.update',
         targetType: 'controller', targetId: id, detail: { disabled, deviceIDs: unique } });
+      return [...dropped, ...stale];
     });
     await app.desk.publishPolicy();
+    await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
     return { ok: true };
   });
 
@@ -296,10 +301,7 @@ export default async function adminRoutes(app) {
       return { removed: standalone, leases: affected, shard: org?.network_shard ?? 'default' };
     });
     await app.desk.publishPolicy(shard);
-    for (const lease of leases) {
-      await app.desk.bus?.emit(`host:${lease.device_id}`, { type: 'session-revoked', lease: lease.id });
-      await app.desk.bus?.emit(`lease:${lease.id}`, { type: 'revoked' });
-    }
+    await notifyLeasesRevoked(app.desk.bus, leases, request.log);
     // A deployed machine shares its network node with its host identity, which remains.
     if (removed && app.desk.network) await removeNetworkNodes(app, shard, nodeTag('controller', id));
     return { ok: true };
@@ -348,10 +350,14 @@ export default async function adminRoutes(app) {
     const { id } = request.params;
     const { leases, shard } = await transaction(db, async client => {
       const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [context.orgId]);
-      const affected = (await all(client, 'SELECT id FROM leases WHERE device_id = $1', [id]));
-      const deployed = await one(client, 'SELECT 1 FROM deployment_devices WHERE device_id = $1', [id]);
-      const device = await one(client, 'DELETE FROM devices WHERE id = $1 AND org_id = $2 RETURNING name', [id, context.orgId]);
+      const device = await one(client, 'SELECT name FROM devices WHERE id = $1 AND org_id = $2 FOR UPDATE', [id, context.orgId]);
       if (!device) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
+      const deployed = await one(client, 'SELECT 1 FROM deployment_devices WHERE device_id = $1', [id]);
+      // Sessions on this device, and sessions its deployed controller identity holds on other devices.
+      const affected = (await client.query(`
+        DELETE FROM leases WHERE device_id = $1 OR ($2 AND controller_id = $1) RETURNING id, device_id
+      `, [id, Boolean(deployed)])).rows;
+      await client.query('DELETE FROM devices WHERE id = $1', [id]);
       if (deployed) await client.query('DELETE FROM controllers WHERE id = $1 AND org_id = $2', [id, context.orgId]);
       await dropGrantsFor(client, 'device', id);
       if (deployed) await dropGrantsFor(client, 'controller', id);
@@ -363,7 +369,10 @@ export default async function adminRoutes(app) {
     });
     await app.desk.publishPolicy(shard);
     await app.desk.bus?.emit(`host:${id}`, { type: 'device-deleted' });
-    for (const lease of leases) await app.desk.bus?.emit(`lease:${lease.id}`, { type: 'revoked' });
+    await notifyLeasesRevoked(app.desk.bus, leases.filter(lease => lease.device_id !== id), request.log);
+    for (const lease of leases.filter(item => item.device_id === id)) {
+      await app.desk.bus?.emit(`lease:${lease.id}`, { type: 'revoked' });
+    }
     if (app.desk.network) await removeNetworkNodes(app, shard, nodeTag('host', id));
     return { ok: true };
   });

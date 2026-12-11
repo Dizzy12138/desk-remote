@@ -156,4 +156,57 @@ class ResumableUploaderTest {
         }
         assertTrue(fake.putOffsets.size in 1..2)
     }
+
+    @Test
+    fun `a lost response to the last chunk is resolved from the published file list`() {
+        val bytes = randomBytes(2_500)
+        fake.faults[3] = FakeUploadServer.Fault.LoseResponse // the final chunk lands, its response does not
+        val result = uploader().upload(LEASE, source(bytes))
+
+        assertTrue(result.complete)
+        assertEquals(UPLOAD_ID, result.id)
+        assertEquals(2_500L, result.size)
+        assertEquals(sha256(bytes), result.sha256)
+        assertContentEquals(bytes, fake.received.toByteArray())
+        assertEquals(listOf(0L, 1000L, 2000L), fake.putOffsets.toList(), "the file must not be sent again")
+    }
+
+    @Test
+    fun `resuming a checkpoint whose upload was already published does not upload again`() {
+        val bytes = randomBytes(1_200)
+        val src = source(bytes)
+        fake.declaredSize = 1_200
+        fake.declaredSha = sha256(bytes)
+        fake.published = true // the app died after the server completed the upload
+        val checkpoint = UploadCheckpoint(LEASE, UPLOAD_ID, src.name, 1_200, sha256(bytes))
+        val result = uploader().upload(LEASE, src, resume = checkpoint)
+
+        assertTrue(result.complete)
+        assertEquals(0, fake.created)
+        assertTrue(fake.putOffsets.isEmpty())
+    }
+
+    @Test
+    fun `a busy writer at the same offset backs off instead of failing at once`() {
+        val bytes = randomBytes(1_500)
+        (1..3).forEach { fake.faults[it] = FakeUploadServer.Fault.WriterBusy }
+        val result = uploader().upload(LEASE, source(bytes))
+
+        assertTrue(result.complete)
+        assertContentEquals(bytes, fake.received.toByteArray())
+        assertEquals(listOf(100L, 200L, 400L), sleeper.delays.toList())
+        assertEquals(listOf(0L, 0L, 0L, 0L, 1000L), fake.putOffsets.toList())
+    }
+
+    @Test
+    fun `an interrupted thread is never retried`() {
+        try {
+            Thread.currentThread().interrupt()
+            assertTrue(!RetryPolicy.isRetryable(java.nio.channels.ClosedByInterruptException()))
+            assertTrue(!RetryPolicy.isRetryable(java.io.InterruptedIOException("interrupted")))
+        } finally {
+            Thread.interrupted()
+        }
+        assertTrue(RetryPolicy.isRetryable(java.io.IOException("reset")))
+    }
 }

@@ -307,13 +307,14 @@ export async function platformMonthlyBillingReport(db, { month: monthParam, time
 }
 
 /**
- * RFC 4180 CSV serializer with spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@` prefixed with `'`).
+ * RFC 4180 CSV serializer with spreadsheet formula-injection neutralization (`=`, `+`, `-`, `@`, tab, CR prefixed with `'`).
  */
 export function toCsv(columns, rows) {
   const escapeCell = raw => {
     if (raw === null || raw === undefined) return '';
     let text = typeof raw === 'object' ? JSON.stringify(raw) : String(raw);
-    if (/^[=+\-@]/.test(text) && !/^-\d+(?:\.\d+)?$/.test(text)) {
+    // Tab and carriage return also start formulas in some spreadsheet applications (OWASP CSV injection).
+    if (/^[=+\-@\t\r]/.test(text) && !/^-\d+(?:\.\d+)?$/.test(text)) {
       text = `'${text}`;
     }
     if (/[",\r\n]/.test(text)) {

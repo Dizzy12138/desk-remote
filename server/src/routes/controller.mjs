@@ -85,7 +85,8 @@ export default async function controllerRoutes(app) {
     const device = await one(db, `
       SELECT ${deviceColumns}, o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard",
              o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
-             o.max_file_transfer_mb AS "maxFileTransferMb"
+             o.max_file_transfer_mb AS "maxFileTransferMb", o.allow_privacy_screen AS "allowPrivacyScreen",
+             o.allow_remote_lock AS "allowRemoteLock"
       FROM effective_assignments a JOIN devices d ON d.id = a.device_id JOIN organizations o ON o.id = d.org_id
       WHERE d.id = $1 AND a.controller_id = $2 AND d.org_id = $3 AND NOT d.disabled AND d.id <> a.controller_id
     `, [request.params.id, controller.id, controller.orgId]);
@@ -130,7 +131,8 @@ export default async function controllerRoutes(app) {
              d.assistance_expires AS "assistanceExpires", o.allow_external_assistance AS "allowExternal",
              o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard",
              o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
-             o.max_file_transfer_mb AS "maxFileTransferMb"
+             o.max_file_transfer_mb AS "maxFileTransferMb", o.allow_privacy_screen AS "allowPrivacyScreen",
+             o.allow_remote_lock AS "allowRemoteLock"
       FROM devices d JOIN organizations o ON o.id = d.org_id
       WHERE d.access_code = $1 AND NOT d.disabled AND NOT o.disabled AND d.id <> $2
     `, [code, controller.id]);

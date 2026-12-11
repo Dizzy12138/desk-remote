@@ -1,5 +1,7 @@
 const byID = id => document.getElementById(id);
 const STORAGE_KEY = 'desk.mobile.controllerKey';
+// The single-request upload endpoint accepts at most 500 MB, and the browser holds the whole file in memory to hash it.
+const MOBILE_UPLOAD_LIMIT = 500 * 1024 * 1024;
 
 let csrfToken = null;
 let controllerKey = sessionStorage.getItem(STORAGE_KEY) || null;
@@ -42,7 +44,7 @@ async function webApi(path, method = 'GET', body) {
   return payload;
 }
 
-async function controllerApi(path, method = 'GET', body, extraHeaders = {}) {
+async function controllerApi(path, method = 'GET', body, extraHeaders = {}, retried = false) {
   if (!controllerKey) throw new Error('移动控制端凭据未就绪，请重新登录');
   const headers = { authorization: `Bearer ${controllerKey}`, ...extraHeaders };
   let payloadBody = body;
@@ -50,9 +52,17 @@ async function controllerApi(path, method = 'GET', body, extraHeaders = {}) {
     headers['content-type'] = 'application/json';
     payloadBody = JSON.stringify(body);
   }
-  const response = await fetch(path, { method, headers, body: payloadBody });
+  const response = await fetch(path, { method, headers, body: payloadBody, cache: 'no-store' });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) {
+    // Signing in on another tab rotates this person's mobile controller key. The controller identity (and therefore
+    // any active lease) is unchanged, so re-provision once with the web session and retry.
+    if (response.status === 401 && payload?.code === 'CONTROLLER_UNAUTHORIZED' && !retried && csrfToken) {
+      controllerKey = null;
+      sessionStorage.removeItem(STORAGE_KEY);
+      await provisionMobileController();
+      return controllerApi(path, method, body, extraHeaders, true);
+    }
     const err = new Error(payload?.message || payload?.error?.message || `控制请求失败（${response.status}）`);
     err.code = payload?.code || payload?.error?.code;
     err.status = response.status;
@@ -75,13 +85,17 @@ async function sha256Hex(buffer) {
 async function ensureMobileController() {
   if (controllerKey) {
     try {
-      await controllerApi('/v1/devices');
+      await controllerApi('/v1/devices', 'GET', undefined, {}, true);
       return;
     } catch {
       controllerKey = null;
       sessionStorage.removeItem(STORAGE_KEY);
     }
   }
+  await provisionMobileController();
+}
+
+async function provisionMobileController() {
   const provisioned = await webApi('/v1/me/mobile-controller', 'POST');
   controllerKey = provisioned.key;
   sessionStorage.setItem(STORAGE_KEY, controllerKey);
@@ -106,7 +120,7 @@ function renderDevices() {
     if (Array.isArray(device.displays) && device.displays.length > 1) {
       title.append(node('span', `${device.displays.length} 屏`, 'mobile-pill'));
     }
-    const sub = node('span', `设备码 ${device.code || '—'} · ${device.address || '私网直连'}`, 'hint');
+    const sub = node('span', `设备码 ${device.code || '—'}${device.occupied ? ' · 正在被远控' : ''}`, 'hint');
     meta.append(title, sub);
 
     const btn = node('button', '连接', 'primary');
@@ -292,7 +306,12 @@ async function watchSessionEvents(leaseId) {
         buffer = buffer.slice(idx + 2);
         const dataLine = block.split('\n').find(line => line.startsWith('data:'));
         if (!dataLine) continue;
-        const payload = JSON.parse(dataLine.slice(5).trim());
+        let payload;
+        try {
+          payload = JSON.parse(dataLine.slice(5).trim());
+        } catch {
+          continue;
+        }
         if (payload.type === 'clipboard-updated' && payload.direction === 'host-to-controller') {
           await pullRemoteClipboard(true);
         } else if (payload.type === 'file-transferred') {
@@ -336,8 +355,15 @@ function beginSessionLifecycle(sessionPayload, deviceName) {
   }, 12_000);
 }
 
+function refuseSecondSession() {
+  if (!activeSession) return false;
+  showMessage('当前已有进行中的远控会话，请先断开后再连接其他设备。');
+  return true;
+}
+
 async function connectAssignedDevice(device) {
   showMessage('');
+  if (refuseSecondSession()) return;
   try {
     const started = await controllerApi(`/v1/devices/${device.id}/session`, 'POST', { displayIndex: 0 });
     beginSessionLifecycle(started, device.name);
@@ -349,6 +375,9 @@ async function connectAssignedDevice(device) {
 byID('mobile-code-form').addEventListener('submit', async event => {
   event.preventDefault();
   showMessage('');
+  if (refuseSecondSession()) return;
+  const submit = event.submitter;
+  if (submit) submit.disabled = true;
   try {
     const code = byID('mobile-code').value.replace(/\s+/g, '');
     const password = byID('mobile-conn-password').value.trim();
@@ -357,7 +386,20 @@ byID('mobile-code-form').addEventListener('submit', async event => {
     beginSessionLifecycle(started, `设备 ${code}`);
   } catch (error) {
     showMessage(error.message);
+  } finally {
+    if (submit) submit.disabled = false;
   }
+});
+
+// Mobile browsers suspend the page once Moonlight takes the foreground, which stops the 12-second renewal.
+// Ask the server to hold the lease for up to 10 minutes first (docs/session-controls-api.md).
+byID('session-moonlight-link').addEventListener('click', () => {
+  if (!activeSession || activeSession.state !== 'active') return;
+  void controllerApi(`/v1/sessions/${activeSession.lease}`, 'PATCH', { holdSeconds: 600 }).catch(() => {});
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && activeSession) void syncSessionState();
 });
 
 byID('session-disconnect').addEventListener('click', async () => {
@@ -412,6 +454,15 @@ byID('file-upload-btn').addEventListener('click', async () => {
     showMessage('请先选择要发送的文件。');
     return;
   }
+  const limitMb = activeSession.capabilities?.maxFileTransferMb ?? 50;
+  if (file.size > limitMb * 1024 * 1024) {
+    showMessage(`文件超过组织策略单文件上限（${limitMb} MB）。`);
+    return;
+  }
+  if (file.size > MOBILE_UPLOAD_LIMIT) {
+    showMessage('移动网页端单个文件最多 500 MB，更大的文件请使用桌面客户端（支持断点续传）。');
+    return;
+  }
   const btn = byID('file-upload-btn');
   btn.disabled = true;
   showMessage('');
@@ -441,13 +492,14 @@ byID('mobile-sign-in').addEventListener('submit', async event => {
   showMessage('');
   try {
     const body = {
-      organization: byID('mobile-org').value.trim().toLowerCase(),
-      email: byID('mobile-email').value.trim(),
+      account: byID('mobile-email').value.trim(),
       password: byID('mobile-password').value,
     };
+    const organization = byID('mobile-org').value.trim().toLowerCase();
+    if (organization) body.organization = organization;
     const totp = byID('mobile-totp').value.trim();
     if (totp) body.totp = totp;
-    await webApi('/v1/auth/login', 'POST', body);
+    await webApi('/v1/auth/direct/login', 'POST', body);
     byID('mobile-password').value = '';
     byID('mobile-totp').value = '';
     await bootstrap();
@@ -455,6 +507,8 @@ byID('mobile-sign-in').addEventListener('submit', async event => {
     if (error.code === 'TOTP_REQUIRED') {
       byID('mobile-totp-field').hidden = false;
       byID('mobile-totp').focus();
+    } else if (error.code === 'MULTIPLE_ORGANIZATIONS') {
+      byID('mobile-org').focus();
     }
     showMessage(error.message);
   }
