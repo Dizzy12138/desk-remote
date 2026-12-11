@@ -418,6 +418,7 @@ private fun SessionScreen(model: DeskViewModel) {
                 } else {
                     Button(onClick = { picker.launch(arrayOf("*/*")) }) { Text(stringResource(R.string.files_pick)) }
                 }
+                DownloadProgressView(model)
             }
         }
 
@@ -437,12 +438,36 @@ private fun UploadProgressView(model: DeskViewModel) {
             LinearProgressIndicator(progress = { u.fraction }, modifier = Modifier.fillMaxWidth())
         }
         is UploadUi.Sending -> {
-            Text("${stringResource(R.string.files_sending)} ${u.name} · ${u.sent / 1_048_576}/${u.total / 1_048_576} MB")
+            val route = stringResource(if (u.direct) R.string.files_route_direct else R.string.files_route_relay)
+            Text("${stringResource(R.string.files_sending)} ${u.name} · ${u.sent / 1_048_576}/${u.total / 1_048_576} MB · $route")
             LinearProgressIndicator(progress = { u.fraction }, modifier = Modifier.fillMaxWidth())
         }
         is UploadUi.Retrying -> Text("${stringResource(R.string.files_retrying)}（${u.attempt}）")
-        is UploadUi.Done -> Text("${stringResource(R.string.files_done)}：${u.name}")
+        is UploadUi.Done -> {
+            val route = stringResource(if (u.direct) R.string.files_route_direct else R.string.files_route_relay)
+            Text("${stringResource(R.string.files_done)}：${u.name}（$route）")
+        }
         is UploadUi.Failed -> Text("${u.name}：${u.message}", color = MaterialTheme.colorScheme.error)
+    }
+}
+
+@Composable
+private fun DownloadProgressView(model: DeskViewModel) {
+    when (val d = model.download) {
+        null -> Unit
+        is DownloadUi.Receiving -> {
+            val route = stringResource(if (d.direct) R.string.files_route_direct else R.string.files_route_relay)
+            Text("${stringResource(R.string.files_receiving)} ${d.name} · ${d.received / 1_048_576} MB · $route")
+            val fraction = d.fraction
+            if (fraction != null) {
+                LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+        }
+        is DownloadUi.WaitingForRelay -> Text("${d.name}：${stringResource(R.string.files_waiting_relay)}")
+        is DownloadUi.Done -> Text(stringResource(R.string.files_received, d.name, d.path))
+        is DownloadUi.Failed -> Text("${d.name}：${d.message}", color = MaterialTheme.colorScheme.error)
     }
 }
 

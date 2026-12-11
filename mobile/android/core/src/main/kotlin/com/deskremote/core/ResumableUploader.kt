@@ -89,6 +89,8 @@ class ResumableUploader(
         onCheckpoint: (UploadCheckpoint) -> Unit = {},
         onProgress: (UploadProgress) -> Unit = {},
         cancelled: () -> Boolean = { false },
+        /** SHA-256 already computed by the caller (e.g. for a failed peer-to-peer attempt): skips hashing again. */
+        knownSha256: String? = null,
     ): UploadStatus {
         val total = source.size
         require(total > 0) { "不能传输空文件" }
@@ -118,7 +120,7 @@ class ResumableUploader(
             limit = chunkSize.toLong()
         }
         if (checkpoint == null) {
-            val sha = sha256Hex(source, { onProgress(UploadProgress.Hashing(it, total)) }, cancelled)
+            val sha = knownSha256?.lowercase() ?: sha256Hex(source, { onProgress(UploadProgress.Hashing(it, total)) }, cancelled)
             val created = withRetry(onProgress, cancelled) { api.createUpload(lease, source.name, total, sha) }
             checkpoint = UploadCheckpoint(lease, created.id, source.name, total, sha)
             onCheckpoint(checkpoint)

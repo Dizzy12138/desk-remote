@@ -173,6 +173,8 @@ data class SessionState(
     val stream: StreamNegotiation? = null,
     val controls: Controls? = null,
     val streamPath: String? = null,
+    /** Peer-to-peer file endpoint on the host's mesh address; `null` = relay only. */
+    val p2p: P2pEndpoint? = null,
 ) {
     val isActive: Boolean get() = state == "active"
     val isPending: Boolean get() = state == "pending"
@@ -252,6 +254,66 @@ data class UploadStatus(
     val direction: String? = null,
     val createdAt: Long? = null,
 )
+
+// ---------------------------------------------------------------- peer-to-peer files
+
+/**
+ * `p2p` of an active session: the host listens on `http://<address>:<port>` (mesh address only) and accepts
+ * `Authorization: Bearer <token>` for this session.
+ */
+@Serializable
+data class P2pEndpoint(val address: String, val port: Int = P2pFileClient.DEFAULT_PORT, val token: String) {
+    override fun toString(): String = "P2pEndpoint(address=$address, port=$port, token=***)"
+}
+
+/** Body of `POST /v1/sessions/:id/p2p-files`. */
+@Serializable
+data class P2pFileRecord(val fileId: String, val name: String, val size: Long, val sha256: String, val stage: String) {
+    companion object {
+        const val DELIVERED = "delivered"
+    }
+}
+
+/** `PUT /v1/p2p/files/:fileId` answer once the host verified the whole file. */
+@Serializable
+data class P2pUploadResult(val complete: Boolean = false, val sha256: String? = null)
+
+/**
+ * `update` event of the controller event stream (`GET /v1/controller/events`): `clipboard-updated`,
+ * `file-transferred` (relay), `file-offered` (host offers a file over the mesh) and `file-delivered`.
+ */
+@Serializable
+data class SessionUpdate(
+    val type: String,
+    val fileId: String? = null,
+    val name: String? = null,
+    val size: Long? = null,
+    val sha256: String? = null,
+    val direction: String? = null,
+    val via: String? = null,
+) {
+    /** The file this update is about, when it carries every field a transfer needs. */
+    val file: OfferedFile?
+        get() {
+            val id = fileId ?: return null
+            val n = name ?: return null
+            val s = size ?: return null
+            return OfferedFile(id, n, s, sha256?.lowercase())
+        }
+
+    val isFromHost: Boolean get() = direction == null || direction == HOST_TO_CONTROLLER
+
+    companion object {
+        const val FILE_OFFERED = "file-offered"
+        const val FILE_TRANSFERRED = "file-transferred"
+        const val FILE_DELIVERED = "file-delivered"
+        const val CLIPBOARD_UPDATED = "clipboard-updated"
+        const val HOST_TO_CONTROLLER = "host-to-controller"
+    }
+}
+
+/** A host file the controller should fetch: over the mesh (`file-offered`) or from the relay (`file-transferred`). */
+data class OfferedFile(val fileId: String, val name: String, val size: Long, val sha256: String?)
 
 // ---------------------------------------------------------------- network enrollment
 

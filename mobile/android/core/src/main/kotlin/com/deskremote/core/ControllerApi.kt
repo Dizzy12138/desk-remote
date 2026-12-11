@@ -2,6 +2,7 @@ package com.deskremote.core
 
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
+import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -160,6 +161,32 @@ class ControllerApi(
         return http.executeRaw(http.request("GET", "v1/sessions/${seg(lease)}/files/${seg(fileId)}", headers = headers)) {
             it in 200..299 || it == 416
         }
+    }
+
+    // ------------------------------------------------------------ peer-to-peer files (bookkeeping only)
+
+    /** Confirms a peer-to-peer download whose SHA-256 matched (`stage: 'delivered'`): audit + notify the host. */
+    fun recordP2pDelivered(lease: String, fileId: String, name: String, size: Long, sha256: String) {
+        http.execute(
+            http.request("POST", "v1/sessions/${seg(lease)}/p2p-files",
+                http.jsonBody(P2pFileRecord.serializer(), P2pFileRecord(fileId, name, size, sha256.lowercase(), P2pFileRecord.DELIVERED))),
+            OkResult.serializer(),
+        )
+    }
+
+    /** The offered file cannot be fetched over the mesh: asks the host to upload it through the relay instead. */
+    fun requestRelay(lease: String, fileId: String) {
+        http.execute(http.request("POST", "v1/sessions/${seg(lease)}/p2p-files/${seg(fileId)}/relay"), OkResult.serializer())
+    }
+
+    /**
+     * The controller event stream (`text/event-stream`) of [lease], not yet executed: [okhttp3.Call.cancel] is the
+     * only way to stop a blocked read from another thread. Read it with [ControllerEvents]. The server sends a
+     * keep-alive comment every 20 s, well inside the client's read timeout.
+     */
+    fun eventsCall(lease: String): Call {
+        val request = http.request("GET", "v1/controller/events?lease=${seg(lease)}", headers = mapOf("Accept" to "text/event-stream"))
+        return http.client.newCall(request)
     }
 
     @Serializable private data class PinBody(val pin: String)

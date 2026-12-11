@@ -36,7 +36,7 @@ Google Maven, then the Gradle Plugin Portal. The Kotlin plugins come from Maven 
 
 | Part | Status |
 | --- | --- |
-| `:core` (API client, models, resumable upload/download, session lifecycle, hysteresis, stream profile selection) | **Verified**: `./gradlew :core:test` runs 54 JUnit 5 tests, all green. The tests use OkHttp MockWebServer to simulate the server. |
+| `:core` (API client, models, resumable upload/download, peer-to-peer files with relay fallback, controller event stream, session lifecycle, hysteresis, stream profile selection) | **Verified**: `./gradlew :core:test` runs 79 JUnit 5 tests, all green. The tests use OkHttp MockWebServer to simulate the server and the host's peer-to-peer file endpoint. |
 | `:app` (Compose UI, EncryptedSharedPreferences with a Keystore-failure fallback, SAF picker, foreground session service, Tailscale/Moonlight hand-off) | **Not compiled or run.** The build environment could not reach `dl.google.com`, which hosts both the Android SDK and the Android Gradle Plugin. The code is written against the AGP 8.7 / Compose BOM 2024.12 / security-crypto 1.1.0-alpha06 APIs, but it has never been built. Expect small compile fixes on the first Android Studio build. |
 | End-to-end against a real server, Tailscale and Moonlight | Not tested. |
 

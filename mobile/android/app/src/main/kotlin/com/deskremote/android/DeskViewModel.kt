@@ -2,6 +2,7 @@ package com.deskremote.android
 
 import android.app.Application
 import android.net.Uri
+import android.os.Environment
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,7 +21,14 @@ import com.deskremote.core.DirectLoginRequest
 import com.deskremote.core.LatencyPathEstimator
 import com.deskremote.core.NetworkTicket
 import com.deskremote.core.OrganizationChoice
-import com.deskremote.core.ResumableUploader
+import com.deskremote.core.ControllerEvents
+import com.deskremote.core.DownloadProgress
+import com.deskremote.core.FileTransfers
+import com.deskremote.core.OfferedFile
+import com.deskremote.core.ReceiveOutcome
+import com.deskremote.core.ResumableDownloader
+import com.deskremote.core.SessionUpdate
+import com.deskremote.core.TransferRoute
 import com.deskremote.core.ServerUrl
 import com.deskremote.core.SessionEnd
 import com.deskremote.core.SessionEndedException
@@ -38,13 +46,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
+import java.io.File
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -53,10 +64,19 @@ enum class Screen { Login, Devices, Code, Mesh, Waiting, Session }
 
 sealed interface UploadUi {
     data class Hashing(val name: String, val fraction: Float) : UploadUi
-    data class Sending(val name: String, val fraction: Float, val sent: Long, val total: Long) : UploadUi
+    data class Sending(val name: String, val fraction: Float, val sent: Long, val total: Long, val direct: Boolean = false) : UploadUi
     data class Retrying(val name: String, val attempt: Int) : UploadUi
-    data class Done(val name: String) : UploadUi
+    data class Done(val name: String, val direct: Boolean = false) : UploadUi
     data class Failed(val name: String, val message: String) : UploadUi
+}
+
+/** Files the host sends to this phone (peer-to-peer `file-offered`, or relay `file-transferred`). */
+sealed interface DownloadUi {
+    data class Receiving(val name: String, val fraction: Float?, val received: Long, val direct: Boolean) : DownloadUi
+    /** The mesh path failed: the host is re-sending the file through the server. */
+    data class WaitingForRelay(val name: String) : DownloadUi
+    data class Done(val name: String, val path: String) : DownloadUi
+    data class Failed(val name: String, val message: String) : DownloadUi
 }
 
 sealed interface MeshUi {
@@ -112,6 +132,8 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var clipboardInput by mutableStateOf("")
     var upload by mutableStateOf<UploadUi?>(null)
+        private set
+    var download by mutableStateOf<DownloadUi?>(null)
         private set
     var path by mutableStateOf<StreamPath?>(null)
         private set
@@ -370,6 +392,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         pinSubmitted = false
         pairingDone = false
         upload = null
+        download = null
         profileChanged = false
         path = null
         latencyMs = null
@@ -412,7 +435,11 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.Session
         val end = coroutineScope {
             val probe = full.address?.let { address -> launch { probePath(api, lease, address) } }
-            lifecycle.keepAlive(lease).also { probe?.cancel() }
+            val files = if (full.capabilities.fileTransfer) launch { receiveFiles(api, lease) } else null
+            lifecycle.keepAlive(lease).also {
+                probe?.cancel()
+                files?.cancel()
+            }
         }
         sessionEnded(lease, end)
     }
@@ -497,6 +524,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         uploadJob = null
         session = null
         upload = null
+        download = null
         SessionService.stop(getApplication())
     }
 
@@ -635,16 +663,18 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 val resume = store.pendingUpload?.takeIf { it.uri == uri.toString() && it.lease == lease }?.checkpoint()
                 val job = coroutineContext[Job]!!
+                var direct = false
                 val result = io {
-                    ResumableUploader(api).upload(
-                        lease, source, resume,
+                    FileTransfers(api, http).send(
+                        lease, session?.takeIf { it.lease == lease }?.p2p, source, resume,
                         onCheckpoint = { cp ->
                             store.pendingUpload = SecureStore.PendingUpload(uri.toString(), cp.lease, cp.uploadId, cp.name, cp.size, cp.sha256)
                         },
+                        onRoute = { route -> direct = route == TransferRoute.DIRECT },
                         onProgress = { p ->
                             upload = when (p) {
                                 is UploadProgress.Hashing -> UploadUi.Hashing(name, p.bytes.toFloat() / p.total)
-                                is UploadProgress.Sending -> UploadUi.Sending(name, p.offset.toFloat() / p.total, p.offset, p.total)
+                                is UploadProgress.Sending -> UploadUi.Sending(name, p.offset.toFloat() / p.total, p.offset, p.total, direct)
                                 is UploadProgress.Retrying -> UploadUi.Retrying(name, p.attempt)
                             }
                         },
@@ -652,7 +682,8 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                     )
                 }
                 store.pendingUpload = null
-                upload = UploadUi.Done(result.name ?: name)
+                // One notice per file: the host's later `file-delivered` update for a direct send is not shown again.
+                upload = UploadUi.Done(result.name, result.route == TransferRoute.DIRECT)
             } catch (e: CancellationException) {
                 upload = null
                 throw e
@@ -668,6 +699,124 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                 upload = UploadUi.Failed(name, e.message ?: app.getString(R.string.error_unexpected))
             }
         }
+    }
+
+    // ---- incoming files
+
+    /**
+     * Follows the controller event stream while the session lasts and fetches the files the host sends, one at a
+     * time: `file-offered` peer-to-peer first (relay requested on failure), `file-transferred` from the relay.
+     */
+    private suspend fun receiveFiles(api: ControllerApi, lease: String) = coroutineScope {
+        val updates = Channel<SessionUpdate>(Channel.UNLIMITED)
+        launch { followEvents(api, lease, updates) }
+        // Each file is announced once: updates are de-duplicated by file id, the host's `file-delivered` for our own
+        // direct sends is skipped (the send already said "sent"), and the relay copy of an offer we could not fetch
+        // directly (new file id, `file-transferred`) replaces its "waiting for relay" line in the single status slot.
+        val seen = HashSet<String>()
+        for (update in updates) {
+            if (!update.isFromHost) continue // our own uploads (`file-delivered` from the host): already shown as sent
+            val file = update.file ?: continue
+            when (update.type) {
+                SessionUpdate.FILE_OFFERED -> if (seen.add(file.fileId)) receiveOffered(api, lease, file)
+                SessionUpdate.FILE_TRANSFERRED -> if (seen.add(file.fileId)) receiveRelayed(api, lease, file)
+                else -> Unit
+            }
+        }
+    }
+
+    /** Reconnects with backoff (2 s … 30 s) until cancelled. The read is unblocked by cancelling its call. */
+    private suspend fun followEvents(api: ControllerApi, lease: String, updates: Channel<SessionUpdate>) {
+        var failures = 0
+        while (true) {
+            val events = ControllerEvents(api)
+            val ok = coroutineScope {
+                val reader = async(Dispatchers.IO) {
+                    runCatching { events.listen(lease, onUpdate = { updates.trySend(it) }) }.isSuccess
+                }
+                try {
+                    reader.await()
+                } finally {
+                    events.cancel()
+                }
+            }
+            failures = if (ok) 0 else failures + 1
+            delay(minOf(30_000L, 2_000L shl minOf(failures, 4)))
+        }
+    }
+
+    private suspend fun receiveOffered(api: ControllerApi, lease: String, file: OfferedFile) {
+        val target = receiveTarget(file.name)
+        val job = currentCoroutineContext()[Job]!!
+        download = DownloadUi.Receiving(file.name, null, 0, direct = true)
+        try {
+            val outcome = io {
+                FileTransfers(api, http).receive(
+                    lease, session?.takeIf { it.lease == lease }?.p2p, file, target,
+                    onProgress = { p -> downloadProgress(file, p, direct = true) },
+                    cancelled = { !job.isActive },
+                )
+            }
+            download = when (outcome) {
+                is ReceiveOutcome.Delivered -> DownloadUi.Done(file.name, outcome.file.path)
+                is ReceiveOutcome.RelayRequested -> DownloadUi.WaitingForRelay(file.name)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            download = DownloadUi.Failed(file.name, failureText(e))
+        }
+    }
+
+    private suspend fun receiveRelayed(api: ControllerApi, lease: String, file: OfferedFile) {
+        val target = receiveTarget(file.name)
+        val job = currentCoroutineContext()[Job]!!
+        download = DownloadUi.Receiving(file.name, 0f, 0, direct = false)
+        try {
+            val saved = io {
+                ResumableDownloader(api).download(
+                    lease, file.fileId, target, file.sha256,
+                    onProgress = { p -> downloadProgress(file, p, direct = false) },
+                    cancelled = { !job.isActive },
+                )
+            }
+            download = DownloadUi.Done(file.name, saved.path)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            download = DownloadUi.Failed(file.name, failureText(e))
+        }
+    }
+
+    private fun downloadProgress(file: OfferedFile, p: DownloadProgress, direct: Boolean) {
+        if (p is DownloadProgress.Receiving) {
+            val total = p.total ?: file.size.takeIf { it > 0 }
+            download = DownloadUi.Receiving(file.name, total?.let { p.bytes.toFloat() / it }, p.bytes, direct)
+        }
+    }
+
+    private fun failureText(e: Exception): String = when (e) {
+        is DeskApiException -> e.message ?: str(R.string.error_unexpected)
+        is IOException -> str(R.string.error_network)
+        else -> str(R.string.error_unexpected)
+    }
+
+    /** App-specific Downloads folder (no storage permission needed); never overwrites an existing file. */
+    private fun receiveTarget(name: String): File {
+        val app = getApplication<Application>()
+        val dir = app.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(app.filesDir, "received")
+        dir.mkdirs()
+        val safe = name.replace('\\', '/').substringAfterLast('/')
+            .replace(Regex("[\\u0000-\\u001f\\u007f:*?\"<>|]"), "_").trim().trimStart('.').ifBlank { "file" }
+        val base = safe.substringBeforeLast('.', safe)
+        val ext = safe.substring(base.length)
+        var candidate = File(dir, safe)
+        var n = 1
+        while (candidate.exists() || ResumableDownloader.partFile(candidate).exists()) {
+            candidate = File(dir, "$base ($n)$ext")
+            n += 1
+        }
+        return candidate
     }
 
     fun cancelUpload() {

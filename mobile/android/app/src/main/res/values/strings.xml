@@ -113,6 +113,11 @@
     <string name="files_cancel">取消发送</string>
     <string name="files_disabled">组织策略已禁止文件传输</string>
     <string name="files_too_large">文件超过组织上限（%1$d MB）</string>
+    <string name="files_route_direct">直连</string>
+    <string name="files_route_relay">服务器中转</string>
+    <string name="files_receiving">正在接收</string>
+    <string name="files_waiting_relay">直连失败，等待对方通过服务器重新发送…</string>
+    <string name="files_received">已收到 %1$s，保存在 %2$s</string>
 
     <string name="session_end">结束会话</string>
     <string name="session_ended">会话已结束</string>

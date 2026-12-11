@@ -33,8 +33,58 @@ class ResumableDownloader(
         expectedSha256: String? = null,
         onProgress: (DownloadProgress) -> Unit = {},
         cancelled: () -> Boolean = { false },
+    ): File = RangedFetcher(retry, sleeper).fetch({ from -> api.openDownload(lease, fileId, from) }, target, expectedSha256, onProgress, cancelled)
+
+    companion object {
+        fun partFile(target: File): File = File(target.path + ".part")
+
+        /** `bytes 100-199/1000` → (100, 199, 1000). */
+        fun parseContentRange(header: String?): Triple<Long, Long, Long>? {
+            val match = Regex("^bytes (\\d+)-(\\d+)/(\\d+)$").find(header?.trim() ?: return null) ?: return null
+            val (a, b, c) = match.destructured
+            return Triple(a.toLong(), b.toLong(), c.toLong())
+        }
+
+        /** `bytes STAR/1000` (416 response) → 1000. */
+        fun parseTotal(header: String?): Long? {
+            val text = header?.trim() ?: return null
+            return Regex("/(\\d+)$").find(text)?.groupValues?.get(1)?.toLongOrNull()
+        }
+
+        fun decodeFileName(header: String?): String? =
+            header?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
+
+        fun sha256File(file: File): String {
+            val digest = MessageDigest.getInstance("SHA-256")
+            FileInputStream(file).use { input ->
+                val buffer = ByteArray(256 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read == -1) break
+                    digest.update(buffer, 0, read)
+                }
+            }
+            return digest.digest().toHex()
+        }
+    }
+}
+
+/**
+ * The ranged-download loop shared by the relay ([ResumableDownloader]) and the mesh ([P2pFileClient]): [open]
+ * is called with the number of bytes already in `<target>.part` and must return a 200 / 206 / 416 response.
+ */
+internal class RangedFetcher(
+    private val retry: RetryPolicy,
+    private val sleeper: Sleeper,
+) {
+    fun fetch(
+        open: (Long) -> okhttp3.Response,
+        target: File,
+        expectedSha256: String?,
+        onProgress: (DownloadProgress) -> Unit,
+        cancelled: () -> Boolean,
     ): File {
-        val part = partFile(target)
+        val part = ResumableDownloader.partFile(target)
         part.parentFile?.mkdirs()
         var failures = 0
         var announcedSha: String? = expectedSha256?.lowercase()
@@ -43,7 +93,7 @@ class ResumableDownloader(
             if (cancelled()) throw CancelledException()
             val start = if (part.exists()) part.length() else 0L
             try {
-                api.openDownload(lease, fileId, start).use { response ->
+                open(start).use { response ->
                     response.header("X-Desk-SHA256")?.lowercase()?.let { header ->
                         if (announcedSha != null && announcedSha != header) {
                             // The file behind this id changed: never splice two different files together.
@@ -54,7 +104,7 @@ class ResumableDownloader(
                     }
                     when (response.code) {
                         416 -> {
-                            val size = parseTotal(response.header("Content-Range"))
+                            val size = ResumableDownloader.parseTotal(response.header("Content-Range"))
                             if (size != null && size == start) {
                                 total = size // the .part file is already complete
                             } else {
@@ -63,7 +113,7 @@ class ResumableDownloader(
                             }
                         }
                         206 -> {
-                            val range = parseContentRange(response.header("Content-Range"))
+                            val range = ResumableDownloader.parseContentRange(response.header("Content-Range"))
                                 ?: throw IOException("服务器返回了无效的 Content-Range")
                             if (range.first != start) {
                                 throw IOException("服务器返回的续传位置与本地不一致")
@@ -87,7 +137,7 @@ class ResumableDownloader(
                 onProgress(DownloadProgress.Verifying)
                 val expected = announcedSha
                 if (expected != null) {
-                    val actual = sha256File(part)
+                    val actual = ResumableDownloader.sha256File(part)
                     if (actual != expected) {
                         part.delete()
                         throw ChecksumMismatchException(expected, actual)
@@ -134,38 +184,7 @@ class ResumableDownloader(
         }
     }
 
-    companion object {
-        fun partFile(target: File): File = File(target.path + ".part")
-
-        /** `bytes 100-199/1000` → (100, 199, 1000). */
-        fun parseContentRange(header: String?): Triple<Long, Long, Long>? {
-            val match = Regex("^bytes (\\d+)-(\\d+)/(\\d+)$").find(header?.trim() ?: return null) ?: return null
-            val (a, b, c) = match.destructured
-            return Triple(a.toLong(), b.toLong(), c.toLong())
-        }
-
-        /** `bytes STAR/1000` (416 response) → 1000. */
-        fun parseTotal(header: String?): Long? {
-            val text = header?.trim() ?: return null
-            return Regex("/(\\d+)$").find(text)?.groupValues?.get(1)?.toLongOrNull()
-        }
-
-        fun decodeFileName(header: String?): String? =
-            header?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
-
-        fun sha256File(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            FileInputStream(file).use { input ->
-                val buffer = ByteArray(256 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read == -1) break
-                    digest.update(buffer, 0, read)
-                }
-            }
-            return digest.digest().toHex()
-        }
-
+    private companion object {
         private fun moveIntoPlace(part: File, target: File) {
             try {
                 Files.move(part.toPath(), target.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
