@@ -46,7 +46,7 @@ async function main(environment) {
     mailWebhookUrl: environment.DESK_MAIL_WEBHOOK_URL || null,
     mailWebhookToken: environment.DESK_MAIL_WEBHOOK_TOKEN || null,
     mailFrom: environment.DESK_MAIL_FROM || null,
-    sms: smsFromEnvironment(environment),
+    sms: log => smsFromEnvironment(environment, log),
     streamLimits: {
       relayMaxTier: environment.DESK_RELAY_MAX_TIER || '1080p60',
       relayMaxKbps: Number(environment.DESK_RELAY_MAX_KBPS || '12000'),

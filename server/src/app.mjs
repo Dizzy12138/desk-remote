@@ -70,6 +70,7 @@ const adminHeaders = {
  * @param options.policyDebounceMs  optional coalescing window for Headscale policy publishes
  * @param options.metricsToken optional bearer token required on `GET /metrics`
  * @param options.mailer       MailerProvider instance (or built from `mailWebhookUrl` / `mailWebhookToken`)
+ * @param options.sms          SmsProvider instance, or `log => SmsProvider` factory (receives the app logger)
  * @param options.smsAllowedPrefixes  E.164 prefixes SMS codes may be sent to (`DESK_SMS_ALLOWED_PREFIXES`, default `+86`)
  * @param options.streamLimits  `{ relayMaxTier, relayMaxKbps }` caps for relayed streams (`DESK_RELAY_MAX_TIER`, `DESK_RELAY_MAX_KBPS`)
  * @param options.allowSelfSignup  enable public self-service 14-day trial registration (`DESK_ALLOW_SELF_SIGNUP`, default `true`)
@@ -120,7 +121,8 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     fromAddress: mailFrom ?? 'noreply@deskremote.example.com',
     log: app.log,
   });
-  const resolvedSms = sms ?? createSmsProvider({ log: app.log });
+  // `sms` may be a factory so providers built from the environment can log gateway failures with the app logger.
+  const resolvedSms = (typeof sms === 'function' ? sms(app.log) : sms) ?? createSmsProvider({ log: app.log });
 
   app.decorate('desk', {
     db,

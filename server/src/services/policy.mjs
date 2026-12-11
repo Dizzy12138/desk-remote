@@ -93,8 +93,11 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
       log.error({ err: error, shard: shardId }, 'network policy publish failed');
       throw issue(503, 'NETWORK_SYNC_FAILED', '无法同步 Headscale 网络权限');
     } finally {
-      await client.query('SELECT pg_advisory_unlock($1, hashtext($2))', [policyLockNamespace, shardId]).catch(() => {});
-      client.release();
+      // The lock is session-scoped: a connection that could not unlock must not go back to the pool still holding it,
+      // or every later publish for this shard (on any instance) would block forever.
+      const unlocked = await client.query('SELECT pg_advisory_unlock($1, hashtext($2))', [policyLockNamespace, shardId])
+        .then(() => true, () => false);
+      client.release(!unlocked);
     }
   }
 

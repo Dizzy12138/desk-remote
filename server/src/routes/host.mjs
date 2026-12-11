@@ -36,13 +36,18 @@ export default async function hostRoutes(app) {
         const { id, networkShard } = await identify(request);
         const shard = requireNetwork().forShard(networkShard);
         const tag = await networkTag(db, role, id);
+        const current = await one(db, 'SELECT server, key FROM network_admissions WHERE tag = $1 AND expires > $2', [tag, now()]);
+        if (current) return current;
+        // Publish (so the policy owns this tag) before taking a pooled connection for the transaction below: the
+        // publisher needs a connection of its own, and doing it inside the transaction let a burst of enrollments
+        // hold every pooled connection while each waited for one more, hanging the whole API.
+        await app.desk.publishPolicy(networkShard);
         // Serialize per tag across instances so concurrent requests share one key.
         return transaction(db, async client => {
           await client.query('SELECT pg_advisory_xact_lock(hashtext($1))', [admissionLock + tag]);
           const existing = await one(client, 'SELECT server, key FROM network_admissions WHERE tag = $1 AND expires > $2',
             [tag, now()]);
           if (existing) return existing;
-          await app.desk.publishPolicy(networkShard);
           if (await shard.hasTag(tag)) {
             throw issue(409, 'NETWORK_NODE_EXISTS', '该设备已绑定一个组网节点，请恢复原节点或由管理员移除旧节点');
           }

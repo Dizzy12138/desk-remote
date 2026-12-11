@@ -9,7 +9,11 @@ const migrationsDirectory = new URL('../migrations/', import.meta.url);
 
 export function createPool(connectionString, options = {}) {
   if (!connectionString) throw new Error('设置 DATABASE_URL（PostgreSQL 连接串）。');
-  const pool = new pg.Pool({ connectionString, max: options.max ?? 10, application_name: 'desk-remote' });
+  // A bounded wait for a pooled connection turns pool exhaustion into failed requests instead of a silent hang.
+  const pool = new pg.Pool({
+    connectionString, max: options.max ?? 10, application_name: 'desk-remote',
+    connectionTimeoutMillis: options.connectionTimeoutMillis ?? 15_000,
+  });
   pool.on('error', err => options.onError?.(err));
   return pool;
 }

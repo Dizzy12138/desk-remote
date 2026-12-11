@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import pg from 'pg';
+import { createDeskServer } from '../src/app.mjs';
 import { createClusterBus } from '../src/providers/redis.mjs';
 import { toCsv } from '../src/services/billing.mjs';
 import { sweepSessions } from '../src/services/sessions.mjs';
@@ -320,4 +321,68 @@ test('sweeper and foreign-key indexes exist', async context => {
     SELECT indexname FROM pg_indexes WHERE indexname = ANY($1)
   `, [['web_sessions_expires_idx', 'web_sessions_last_seen_idx', 'controllers_host_device_idx', 'deployments_owner_user_idx']]);
   assert.equal(rows.length, 4);
+});
+
+test('a non-ASCII CSRF header is rejected as a CSRF failure, not a server error', async context => {
+  const { request, base } = await startServer(context);
+  const invited = await request('POST', '/v1/admin/users', admin, { email: 'wu@example.com', name: 'Wu', role: 'admin' });
+  const setup = await fetch(`${base}/v1/auth/setup`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ token: invited.data.setupToken, password: 'correct horse battery' }),
+  });
+  assert.equal(setup.status, 200);
+  const login = await fetch(`${base}/v1/auth/login`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ organization: 'default', email: 'wu@example.com', password: 'correct horse battery' }),
+  });
+  const cookie = login.headers.getSetCookie()[0].split(';')[0];
+  const { csrf } = await login.json();
+  const forged = `\u00e9${'a'.repeat(csrf.length - 1)}`;
+  const changed = await fetch(`${base}/v1/admin/controllers`, {
+    method: 'POST', headers: { cookie, 'x-desk-csrf': forged, 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'X' }),
+  });
+  assert.equal(changed.status, 403);
+  assert.equal((await changed.json()).code, 'CSRF_FAILED');
+});
+
+test('a burst of network enrollments cannot exhaust the connection pool', async context => {
+  const network = fakeNetwork();
+  const { request, databaseUrl } = await startServer(context, { network });
+  const credentials = [];
+  for (let i = 0; i < 3; i++) {
+    const credential = String(i).repeat(32);
+    const { data: { invitation } } = await request('POST', '/v1/invitations', admin);
+    assert.equal((await request('POST', '/v1/enroll', null, { invitation, credential, name: `Host ${i}` })).status, 200);
+    credentials.push(credential);
+  }
+  // A second instance on the same database with a deliberately tiny pool.
+  const pool = new pg.Pool({ connectionString: databaseUrl, max: 2 });
+  pool.on('error', () => {});
+  const small = await createDeskServer({ pool, adminKey: admin, network, sweepInterval: 3_600_000 });
+  const burst = Promise.all(credentials.map(credential => small.inject({
+    method: 'POST', url: '/v1/network/host', headers: { authorization: `Bearer ${credential}` },
+  })));
+  const outcome = await Promise.race([burst, new Promise(resolve => setTimeout(() => resolve('hung'), 5_000))]);
+  try {
+    assert.notEqual(outcome, 'hung', 'enrollment requests deadlocked on the pool');
+    for (const response of outcome) assert.equal(response.statusCode, 200, response.body);
+  } finally {
+    if (outcome !== 'hung') await small.close();
+    // A deadlocked pool cannot be ended gracefully; dropping the test database terminates its connections.
+    if (outcome !== 'hung') await pool.end();
+  }
+});
+
+test('concurrent identical registration requests return one pending request', async context => {
+  const { request } = await startServer(context);
+  const id = '3f1c2a4b-5d6e-4f70-8a9b-0c1d2e3f4a5b';
+  const devices = await Promise.all(Array.from({ length: 5 }, () =>
+    request('POST', '/v1/device-request', 'd'.repeat(40), { id, name: 'Mac' })));
+  for (const result of devices) assert.equal(result.status, 200, JSON.stringify(result.data));
+  assert.equal(new Set(devices.map(result => result.data.code)).size, 1);
+  const controllers = await Promise.all(Array.from({ length: 5 }, () =>
+    request('POST', '/v1/controller-request', 'e'.repeat(40), { name: 'Laptop' })));
+  for (const result of controllers) assert.equal(result.status, 200, JSON.stringify(result.data));
+  assert.equal(new Set(controllers.map(result => result.data.code)).size, 1);
 });

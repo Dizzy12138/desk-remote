@@ -72,14 +72,25 @@ export default async function registrationRoutes(app) {
       if (existing.id !== id) throw issue(409, 'CREDENTIAL_CONFLICT', '设备凭据已有注册申请');
       return { state: 'pending', ...existing };
     }
-    if (await one(db, 'SELECT 1 FROM devices WHERE id = $1 UNION ALL SELECT 1 FROM device_requests WHERE id = $1', [id])) {
+    // A concurrent identical request may have inserted this id since the credential lookup above.
+    const owner = await one(db, 'SELECT credential, code, expires FROM device_requests WHERE id = $1', [id]);
+    if (owner?.credential === credential) return { state: 'pending', id, code: owner.code, expires: owner.expires };
+    if (owner || await one(db, 'SELECT 1 FROM devices WHERE id = $1', [id])) {
       throw issue(409, 'DEVICE_ID_CONFLICT', '设备 ID 已被使用');
     }
     await enforcePendingLimits(db, 'device_requests', request.ip, timestamp);
     const code = await uniqueApprovalCode(db, 'device_requests');
     const expires = timestamp + durations.approval;
-    await db.query('INSERT INTO device_requests (credential, code, id, name, source_ip, expires) VALUES ($1, $2, $3, $4, $5, $6)',
-      [credential, code, id, name.trim(), request.ip, expires]);
+    // A client retrying (or racing itself) must get its pending request back, not a 500 from the primary key.
+    const inserted = await db.query(`
+      INSERT INTO device_requests (credential, code, id, name, source_ip, expires) VALUES ($1, $2, $3, $4, $5, $6)
+      ON CONFLICT DO NOTHING
+    `, [credential, code, id, name.trim(), request.ip, expires]);
+    if (!inserted.rowCount) {
+      const raced = await one(db, 'SELECT id, code, expires FROM device_requests WHERE credential = $1', [credential]);
+      if (raced?.id === id) return { state: 'pending', ...raced };
+      throw issue(409, 'DEVICE_ID_CONFLICT', '设备 ID 已被使用');
+    }
     return { state: 'pending', code, expires, id };
   });
 
@@ -116,8 +127,15 @@ export default async function registrationRoutes(app) {
     await enforcePendingLimits(db, 'controller_requests', request.ip, timestamp, 'AND controller_id IS NULL');
     const code = await uniqueApprovalCode(db, 'controller_requests');
     const expires = timestamp + durations.approval;
-    await db.query('INSERT INTO controller_requests (credential, code, name, source_ip, expires) VALUES ($1, $2, $3, $4, $5)',
-      [credential, code, name.trim(), request.ip, expires]);
+    const inserted = await db.query(`
+      INSERT INTO controller_requests (credential, code, name, source_ip, expires) VALUES ($1, $2, $3, $4, $5)
+      ON CONFLICT (credential) DO NOTHING
+    `, [credential, code, name.trim(), request.ip, expires]);
+    if (!inserted.rowCount) {
+      const raced = await one(db, 'SELECT code, expires FROM controller_requests WHERE credential = $1', [credential]);
+      if (raced) return raced;
+      throw issue(409, 'REQUEST_CONFLICT', '申请冲突，请重试');
+    }
     return { code, expires };
   });
 

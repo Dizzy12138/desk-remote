@@ -2301,10 +2301,29 @@
         }
       },
       "patch": {
-        "summary": "Renew a session lease",
+        "summary": "Renew a session lease; mobile controllers may hold it up to 10 minutes while suspended behind Moonlight",
         "tags": [
           "controller"
         ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "holdSeconds": {
+                    "type": "integer",
+                    "minimum": 45,
+                    "maximum": 600
+                  }
+                },
+                "nullable": true
+              }
+            }
+          }
+        },
         "parameters": [
           {
             "schema": {
@@ -3509,8 +3528,8 @@
           },
           {
             "schema": {
-              "type": "integer",
-              "minimum": 0
+              "type": "string",
+              "pattern": "^\\d{1,15}$"
             },
             "in": "query",
             "name": "from",
@@ -3518,8 +3537,8 @@
           },
           {
             "schema": {
-              "type": "integer",
-              "minimum": 0
+              "type": "string",
+              "pattern": "^\\d{1,15}$"
             },
             "in": "query",
             "name": "to",
@@ -3527,9 +3546,8 @@
           },
           {
             "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 10000
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,4}$"
             },
             "in": "query",
             "name": "limit",
@@ -3564,8 +3582,8 @@
           },
           {
             "schema": {
-              "type": "integer",
-              "minimum": 0
+              "type": "string",
+              "pattern": "^\\d{1,15}$"
             },
             "in": "query",
             "name": "from",
@@ -3573,8 +3591,8 @@
           },
           {
             "schema": {
-              "type": "integer",
-              "minimum": 0
+              "type": "string",
+              "pattern": "^\\d{1,15}$"
             },
             "in": "query",
             "name": "to",
@@ -3582,9 +3600,8 @@
           },
           {
             "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 10000
+              "type": "string",
+              "pattern": "^[1-9]\\d{0,4}$"
             },
             "in": "query",
             "name": "limit",

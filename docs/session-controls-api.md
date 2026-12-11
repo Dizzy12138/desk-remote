@@ -18,6 +18,11 @@
   - `privacyScreen`、`remoteLock`：组织是否允许；
   - `resumableUpload: true`：服务端支持断点续传。
 
+### 被控端事件流结束
+
+- 设备被删除或停用后，`/v1/host/events` 会发送 `ended` 事件后关闭，内容为 `{ type, code: 'DEVICE_UNAUTHORIZED', status: 401, message }`。
+- 客户端收到后应停止重连，并提示重新登记。
+
 ### 被控端行为约定
 
 - `privacyScreen = true`：本地显示器显示黑屏遮罩，遮罩不出现在采集画面中，远端看到的是真实桌面。

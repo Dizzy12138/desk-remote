@@ -52,8 +52,11 @@ export async function webSession(app, request, { allowRestricted = false } = {})
   }
   if (!safeMethods.has(request.method)) {
     const supplied = request.headers['x-desk-csrf'];
-    if (typeof supplied !== 'string' || supplied.length !== row.csrf.length ||
-        !timingSafeEqual(Buffer.from(supplied), Buffer.from(row.csrf))) {
+    // Compare byte lengths, not string lengths: a same-length header with non-ASCII characters would otherwise make
+    // timingSafeEqual throw and surface as a 500.
+    const suppliedBytes = typeof supplied === 'string' ? Buffer.from(supplied) : null;
+    const expectedBytes = Buffer.from(row.csrf);
+    if (!suppliedBytes || suppliedBytes.length !== expectedBytes.length || !timingSafeEqual(suppliedBytes, expectedBytes)) {
       throw issue(403, 'CSRF_FAILED', '请求校验失败，请刷新页面后重试');
     }
   }
