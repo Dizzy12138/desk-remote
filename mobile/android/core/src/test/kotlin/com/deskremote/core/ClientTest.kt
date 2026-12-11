@@ -165,8 +165,8 @@ class ClientTest {
     @Test
     fun `lease renewal is bounded by a whole-call timeout`() {
         val server = MockWebServer()
-        // Headers arrive at once, the body never does: only a call timeout can end this.
-        server.enqueue(json(200, """{"ok":true}""").throttleBody(1, 10, java.util.concurrent.TimeUnit.SECONDS))
+        // The request is read but never answered: with a 30 s read timeout only the call timeout ends this early.
+        server.enqueue(MockResponse().setSocketPolicy(okhttp3.mockwebserver.SocketPolicy.NO_RESPONSE))
         server.start()
         try {
             val client = OkHttpClient.Builder().retryOnConnectionFailure(false).readTimeout(30, java.util.concurrent.TimeUnit.SECONDS).build()

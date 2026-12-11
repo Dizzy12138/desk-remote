@@ -2,12 +2,14 @@ package com.deskremote.android
 
 import android.app.Application
 import android.net.Uri
+import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.deskremote.core.AccountClient
+import com.deskremote.core.CancelledException
 import com.deskremote.core.ControllerApi
 import com.deskremote.core.ControllerSessionBackend
 import com.deskremote.core.Controls
@@ -30,15 +32,19 @@ import com.deskremote.core.StreamProfile
 import com.deskremote.core.StreamProfiles
 import com.deskremote.core.StreamReport
 import com.deskremote.core.UploadProgress
+import okhttp3.HttpUrl
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.SerializationException
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -62,8 +68,10 @@ sealed interface MeshUi {
 
 class DeskViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SecureStore(app)
+    private val http = AppServices.http
+    private var api: ControllerApi? = restoreApi()
 
-    var screen by mutableStateOf(if (store.controllerKey != null && store.serverUrl != null) Screen.Devices else Screen.Login)
+    var screen by mutableStateOf(if (api != null) Screen.Devices else Screen.Login)
         private set
     var busy by mutableStateOf(false)
         private set
@@ -114,18 +122,24 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     var profileChanged by mutableStateOf(false)
         private set
 
-    private var api: ControllerApi? = null
-    private var sessionJobs = mutableListOf<Job>()
+    /** Consent wait, renewal and path probing of the current session; cancelling it stops all three. */
+    private var sessionJob: Job? = null
     private var uploadJob: Job? = null
+    private var serverCheckJob: Job? = null
 
     init {
-        if (screen == Screen.Devices) {
-            api = ControllerApi(ServerUrl.require(store.serverUrl!!), store.controllerKey!!)
-            refreshDevices()
-        }
+        if (api != null) refreshDevices()
+    }
+
+    private fun restoreApi(): ControllerApi? {
+        val key = store.controllerKey ?: return null
+        val url = (store.serverUrl?.let(ServerUrl::parse) as? ServerUrl.Result.Ok)?.url ?: return null
+        return ControllerApi(url, key, http)
     }
 
     // ================================================================ helpers
+
+    private fun str(@StringRes id: Int, vararg args: Any): String = getApplication<Application>().getString(id, *args)
 
     private fun launchBusy(block: suspend () -> Unit) {
         if (busy) return
@@ -136,36 +150,52 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                 block()
             } catch (e: CancellationException) {
                 throw e
-            } catch (e: DeskApiException) {
-                handleApiError(e)
-            } catch (e: IOException) {
-                message = getApplication<Application>().getString(R.string.error_network)
-            } catch (e: IllegalArgumentException) {
-                message = e.message
+            } catch (e: Exception) {
+                // Never let an unexpected exception escape: an uncaught one in viewModelScope kills the app.
+                report(e)
             } finally {
                 busy = false
             }
         }
     }
 
+    private fun report(e: Throwable) {
+        message = when (e) {
+            is DeskApiException -> {
+                handleApiError(e)
+                return
+            }
+            is IOException -> str(R.string.error_network)
+            is SerializationException -> str(R.string.error_unexpected)
+            is IllegalArgumentException -> e.message ?: str(R.string.error_unexpected)
+            else -> str(R.string.error_unexpected)
+        }
+    }
+
     private fun handleApiError(e: DeskApiException) {
         when (e.code) {
-            DeskApiException.CONTROLLER_UNAUTHORIZED -> {
-                // Key rotated on another phone, or controller disabled: sign in again.
-                store.signOut()
-                api = null
-                screen = Screen.Login
-                message = e.message
-            }
+            // Key rotated on another phone, or controller disabled: sign in again.
+            DeskApiException.CONTROLLER_UNAUTHORIZED -> forceSignOut(e.message)
             DeskApiException.NETWORK_NOT_READY -> {
                 screen = Screen.Mesh
-                message = getApplication<Application>().getString(R.string.mesh_not_ready)
+                message = str(R.string.mesh_not_ready)
             }
             else -> message = e.message
         }
     }
 
-    private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { block() }
+    private fun forceSignOut(reason: String?) {
+        clearSession()
+        store.signOut()
+        api = null
+        devices = emptyList()
+        mesh = MeshUi.Unknown
+        screen = Screen.Login
+        message = reason
+    }
+
+    /** Runs blocking client code on the IO pool; cancelling the coroutine interrupts the thread. */
+    private suspend fun <T> io(block: () -> T): T = runInterruptible(Dispatchers.IO) { block() }
 
     private fun requireApi(): ControllerApi = api ?: throw IllegalStateException("not signed in")
 
@@ -177,36 +207,55 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
 
     // ================================================================ login
 
+    /** Debounced: asks the typed server whether SMS sign-in is available. */
     fun checkServer() {
-        val url = (ServerUrl.parse(serverInput) as? ServerUrl.Result.Ok)?.url ?: return
-        viewModelScope.launch {
-            smsAvailable = runCatching { io { AccountClient(url).options() }.smsEnabled }.getOrDefault(false)
+        serverCheckJob?.cancel()
+        val input = serverInput
+        val url = (ServerUrl.parse(input) as? ServerUrl.Result.Ok)?.url
+        if (url == null) {
+            smsAvailable = false
+            smsMode = false
+            return
+        }
+        serverCheckJob = viewModelScope.launch {
+            delay(SERVER_CHECK_DEBOUNCE_MS)
+            val enabled = try {
+                io { AccountClient(url, http).options() }.smsEnabled
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                false
+            }
+            if (serverInput == input) {
+                smsAvailable = enabled
+                if (!enabled) smsMode = false
+            }
         }
     }
 
-    private var account: Pair<String, AccountClient>? = null
+    private var account: Pair<HttpUrl, AccountClient>? = null
 
     /** One account client (and cookie jar) per server URL, kept across the SMS-send and login calls. */
-    private fun accountClient(): AccountClient {
+    private fun accountClient(): Pair<HttpUrl, AccountClient> {
         val url = when (val parsed = ServerUrl.parse(serverInput)) {
             is ServerUrl.Result.Ok -> parsed.url
             is ServerUrl.Result.Invalid -> throw IllegalArgumentException(parsed.reason)
         }
-        account?.let { (saved, client) -> if (saved == url.toString()) return client }
-        store.serverUrl = url.toString()
-        return AccountClient(url).also { account = url.toString() to it }
+        account?.let { if (it.first == url) return it }
+        return (url to AccountClient(url, http)).also { account = it }
     }
 
     fun sendSms() = launchBusy {
-        val client = accountClient()
+        val (_, client) = accountClient()
         io { client.sendLoginSms(accountInput.trim()) }
-        message = getApplication<Application>().getString(R.string.login_sms_sent)
+        message = str(R.string.login_sms_sent)
     }
 
     fun login() = launchBusy {
-        val client = accountClient()
+        val (url, client) = accountClient()
+        val accountName = accountInput.trim()
         val request = DirectLoginRequest(
-            account = accountInput.trim(),
+            account = accountName,
             password = passwordInput.takeIf { !smsMode && it.isNotEmpty() },
             smsCode = smsCodeInput.trim().takeIf { smsMode && it.isNotEmpty() },
             totp = totpInput.trim().takeIf { totpNeeded && it.isNotEmpty() },
@@ -214,16 +263,21 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         )
         try {
             val result = io { client.login(request) }
-            if (result.restricted) {
-                message = getApplication<Application>().getString(R.string.login_totp_enroll_required)
-                io { client.logout() }
-                return@launchBusy
+            val controller = try {
+                if (result.restricted) {
+                    message = str(R.string.login_totp_enroll_required)
+                    return@launchBusy
+                }
+                io { client.provisionMobileController() }
+            } finally {
+                // The controller key is all the app keeps: always end the cookie session, also when provisioning
+                // failed (e.g. 403 CONTROLLER_DISABLED), so no signed-in browser session lingers on the server.
+                withContext(NonCancellable) { runCatching { io { client.logout() } } }
             }
-            val controller = io { client.provisionMobileController() }
-            io { client.logout() } // the controller key is all the app keeps
+            store.serverUrl = url.toString()
             store.controllerKey = controller.key
-            store.lastAccount = accountInput.trim()
-            api = ControllerApi(ServerUrl.require(store.serverUrl!!), controller.key)
+            store.lastAccount = accountName
+            api = ControllerApi(url, controller.key, http)
             passwordInput = ""
             smsCodeInput = ""
             totpInput = ""
@@ -244,9 +298,8 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                     organization = organizations.firstOrNull()?.slug
                     message = e.message
                 }
-                DeskApiException.TOTP_ENROLLMENT_REQUIRED ->
-                    message = getApplication<Application>().getString(R.string.login_totp_enroll_required)
-                else -> message = e.message
+                DeskApiException.TOTP_ENROLLMENT_REQUIRED -> message = str(R.string.login_totp_enroll_required)
+                else -> handleApiError(e)
             }
         }
     }
@@ -286,51 +339,82 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
 
     fun connect(device: Device) = launchBusy {
         val api = requireApi()
-        begin(io { api.startSession(device.id) })
+        begin(api, io { api.startSession(device.id) })
     }
 
     fun connectByCode() {
         val code = codeInput.trim()
-        val password = codePasswordInput.trim()
-        if (!ControllerApi.DEVICE_CODE.matches(code) || !ControllerApi.CONNECTION_PASSWORD.matches(password)) {
-            message = getApplication<Application>().getString(R.string.code_invalid)
+        val password = codePasswordInput
+        if (!ControllerApi.DEVICE_CODE.matches(code) || !ControllerApi.isValidConnectionPassword(password)) {
+            message = str(R.string.code_invalid)
             return
         }
         launchBusy {
             val api = requireApi()
-            begin(io { api.directSession(code, password) })
+            val state = io { api.directSession(code, password) }
             codePasswordInput = ""
+            begin(api, state)
         }
     }
 
-    private suspend fun begin(initial: SessionState) {
-        val api = requireApi()
+    /**
+     * Shows the new session at once and runs its lifecycle in [sessionJob]: consent wait (cancellable from the
+     * waiting screen), then renewal and path probing until the session ends or the user ends it.
+     */
+    private fun begin(api: ControllerApi, initial: SessionState) {
+        clearSession()
+        val lease = initial.lease
         session = initial
+        controls = initial.controls ?: Controls()
         pinInput = ""
         pinSubmitted = false
         pairingDone = false
         upload = null
         profileChanged = false
+        path = null
+        latencyMs = null
+        recommended = null
+        screen = if (initial.isPending) Screen.Waiting else Screen.Session
+        // Started now, while the app is in the foreground: Android 12+ refuses to start it later from the background.
+        SessionService.start(getApplication())
+        sessionJob = viewModelScope.launch {
+            try {
+                runSession(api, initial)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: SessionEndedException) {
+                sessionEnded(lease, e.end)
+            } catch (e: Exception) {
+                sessionEnded(lease, SessionEnd.Failed(e))
+            }
+        }
+    }
+
+    private suspend fun runSession(api: ControllerApi, initial: SessionState) {
+        val lease = initial.lease
         val lifecycle = SessionLifecycle(ControllerSessionBackend(api))
         val active = if (initial.isPending) {
-            screen = Screen.Waiting
-            try {
-                lifecycle.awaitConsent(initial.lease) { session = it }
-            } catch (e: SessionEndedException) {
-                session = null
-                screen = Screen.Devices
-                message = e.message
-                return
-            }
+            lifecycle.awaitConsent(lease) { if (session?.lease == lease) session = it }
         } else initial
         // The create response carries no controls; read the full state once.
-        val full = runCatching { io { api.session(active.lease) } }.getOrDefault(active)
+        val full = try {
+            io { api.session(lease) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            active
+        }
+        if (session?.lease != lease) return
         session = full
-        controls = full.controls ?: Controls()
+        controls = full.controls ?: controls
         path = StreamPath.fromWire(full.streamPath)
         recommended = full.stream?.let { StreamProfiles.select(it, path ?: StreamPath.DIRECT, maxHeight = screenLongSide()) }
         screen = Screen.Session
-        startSessionJobs(lifecycle, full)
+        val end = coroutineScope {
+            val probe = full.address?.let { address -> launch { probePath(api, lease, address) } }
+            lifecycle.keepAlive(lease).also { probe?.cancel() }
+        }
+        sessionEnded(lease, end)
     }
 
     private fun screenLongSide(): Int {
@@ -338,25 +422,14 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         return maxOf(metrics.widthPixels, metrics.heightPixels).let { long -> maxOf(1080, minOf(long, 2160)) }
     }
 
-    private fun startSessionJobs(lifecycle: SessionLifecycle, state: SessionState) {
-        cancelSessionJobs()
-        sessionJobs += viewModelScope.launch {
-            val end = lifecycle.keepAlive(state.lease)
-            onSessionEnded(end)
-        }
-        val address = state.address ?: return
-        sessionJobs += viewModelScope.launch { probePath(state, address) }
-    }
-
     /**
      * Every 15 s: TCP connect latency to the host's Sunshine port over the mesh → estimated path (heuristic,
      * see LatencyPathEstimator) → debounced → reported; the server answers with the recommended profile.
      */
-    private suspend fun probePath(state: SessionState, address: String) {
-        val api = requireApi()
+    private suspend fun probePath(api: ControllerApi, lease: String, address: String) {
         val estimator = LatencyPathEstimator()
         val advisor = StreamAdvisor(initialPath = path)
-        while (viewModelScope.isActive) {
+        while (true) {
             val measured = io { connectLatency(address, SUNSHINE_PORT) }
             if (measured != null) {
                 latencyMs = measured
@@ -364,9 +437,14 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                 val changed = advisor.onProbe(sample)
                 if (changed != null) {
                     path = changed
-                    runCatching {
-                        io { api.reportStream(state.lease, StreamReport(changed.wire, recommended?.tier, measured)) }
-                    }.onSuccess { result ->
+                    val result = try {
+                        io { api.reportStream(lease, StreamReport(changed.wire, recommended?.tier, measured.coerceAtMost(60_000.0))) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (result != null) {
                         val next = StreamProfiles.select(result.stream, changed, maxHeight = screenLongSide())
                         if (advisor.needsRestart(recommended, next)) {
                             profileChanged = recommended != null
@@ -389,42 +467,65 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         null
     }
 
-    private fun onSessionEnded(end: SessionEnd) {
-        cancelSessionJobs()
-        uploadJob?.cancel()
-        session = null
+    /** The server ended session [lease] (or it could no longer be renewed). Ignored for a session already left. */
+    private fun sessionEnded(lease: String, end: SessionEnd) {
+        if (session?.lease != lease) return
+        val apiError = (end as? SessionEnd.Failed)?.error as? DeskApiException
+        if (apiError?.code == DeskApiException.CONTROLLER_UNAUTHORIZED) {
+            forceSignOut(apiError.message)
+            return
+        }
+        clearSession()
         screen = Screen.Devices
         message = when (end) {
-            is SessionEnd.Expired -> end.error?.message ?: getApplication<Application>().getString(R.string.session_ended)
+            is SessionEnd.Expired -> end.error?.message ?: str(R.string.session_ended)
+            is SessionEnd.Failed -> when (val error = end.error) {
+                is DeskApiException -> error.message
+                is IOException -> str(R.string.error_network)
+                else -> str(R.string.error_unexpected)
+            }
             else -> SessionEndedException(end).message
         }
         refreshDevices()
     }
 
-    private fun cancelSessionJobs() {
-        sessionJobs.forEach { it.cancel() }
-        sessionJobs.clear()
+    /** Stops everything tied to the current session locally (does not tell the server). */
+    private fun clearSession() {
+        sessionJob?.cancel()
+        sessionJob = null
+        uploadJob?.cancel()
+        uploadJob = null
+        session = null
+        upload = null
+        SessionService.stop(getApplication())
     }
 
     fun endSession() {
         val lease = session?.lease ?: return
-        cancelSessionJobs()
-        uploadJob?.cancel()
         val api = api
-        session = null
+        clearSession()
         screen = Screen.Devices
+        val release = AppServices.scope.launch { runCatching { api?.endSession(lease) } }
         viewModelScope.launch {
-            withContext(NonCancellable + Dispatchers.IO) { runCatching { api?.endSession(lease) } }
-            runCatching { refreshDevicesNow() }
+            release.join()
+            if (api != null && this@DeskViewModel.api === api) {
+                try {
+                    devices = io { api.devices() }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // the list refreshes on the next attempt
+                }
+            }
         }
     }
 
+    /** Releases the session on the server without touching the screen (sign-out, ViewModel cleared). */
     private fun endSessionQuietly() {
         val lease = session?.lease ?: return
         val api = api
-        cancelSessionJobs()
-        session = null
-        viewModelScope.launch(NonCancellable + Dispatchers.IO) { runCatching { api?.endSession(lease) } }
+        clearSession()
+        AppServices.scope.launch { runCatching { api?.endSession(lease) } }
     }
 
     fun cancelWaiting() = endSession()
@@ -440,8 +541,10 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
             launch()
             return
         }
+        // The hold runs in the app scope: if it takes longer than 3 s it still completes after Moonlight opens.
+        val hold = AppServices.scope.async { runCatching { client.renew(lease, holdSeconds = HOLD_SECONDS) } }
         viewModelScope.launch {
-            withTimeoutOrNull(3_000) { runCatching { io { client.renew(lease, holdSeconds = 600) } } }
+            withTimeoutOrNull(3_000) { hold.await() }
             launch()
         }
     }
@@ -449,8 +552,9 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     /** Called when the app goes to the background (usually behind Moonlight): hold the lease for 10 minutes. */
     fun holdSessionInBackground() {
         val lease = session?.lease ?: return
+        if (session?.isActive != true) return
         val client = api ?: return
-        viewModelScope.launch { runCatching { io { client.renew(lease, holdSeconds = 600) } } }
+        AppServices.scope.launch { runCatching { client.renew(lease, holdSeconds = HOLD_SECONDS) } }
     }
 
     // ---- controls
@@ -459,13 +563,17 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         val lease = session?.lease ?: return
         launchBusy {
             val api = requireApi()
-            controls = io { api.setControls(lease, update) }
+            val updated = io { api.setControls(lease, update) }
+            if (session?.lease == lease) controls = updated
         }
     }
 
     fun lockNow() {
         val lease = session?.lease ?: return
-        launchBusy { io { requireApi().lockNow(lease) } }
+        launchBusy {
+            val api = requireApi()
+            io { api.lockNow(lease) }
+        }
     }
 
     // ---- pairing
@@ -474,20 +582,22 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         val lease = session?.lease ?: return
         val pin = pinInput.trim()
         if (!Regex("^\\d{4}$").matches(pin)) {
-            message = getApplication<Application>().getString(R.string.session_pin_body)
+            message = str(R.string.session_pin_body)
             return
         }
         launchBusy {
-            io { requireApi().submitPairingPin(lease, pin) }
+            val api = requireApi()
+            io { api.submitPairingPin(lease, pin) }
             pinSubmitted = true
-            message = getApplication<Application>().getString(R.string.session_pin_sent)
+            message = str(R.string.session_pin_sent)
         }
     }
 
     fun confirmPaired() {
         val lease = session?.lease ?: return
         launchBusy {
-            io { requireApi().pairingComplete(lease) }
+            val api = requireApi()
+            io { api.pairingComplete(lease) }
             pairingDone = true
         }
     }
@@ -499,9 +609,10 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         val text = clipboardInput
         if (text.isEmpty()) return
         launchBusy {
-            io { requireApi().sendClipboard(lease, text) }
+            val api = requireApi()
+            io { api.sendClipboard(lease, text) }
             clipboardInput = ""
-            message = getApplication<Application>().getString(R.string.clipboard_sent)
+            message = str(R.string.clipboard_sent)
         }
     }
 
@@ -510,6 +621,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     fun sendFile(uri: Uri) {
         val lease = session?.lease ?: return
         val capabilities = session?.capabilities ?: return
+        val api = api ?: return
         if (uploadJob?.isActive == true) return
         val app = getApplication<Application>()
         uploadJob = viewModelScope.launch {
@@ -524,7 +636,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                 val resume = store.pendingUpload?.takeIf { it.uri == uri.toString() && it.lease == lease }?.checkpoint()
                 val job = coroutineContext[Job]!!
                 val result = io {
-                    ResumableUploader(requireApi()).upload(
+                    ResumableUploader(api).upload(
                         lease, source, resume,
                         onCheckpoint = { cp ->
                             store.pendingUpload = SecureStore.PendingUpload(uri.toString(), cp.lease, cp.uploadId, cp.name, cp.size, cp.sha256)
@@ -544,12 +656,16 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: CancellationException) {
                 upload = null
                 throw e
+            } catch (e: CancelledException) {
+                upload = null
             } catch (e: DeskApiException) {
-                if (e.code == DeskApiException.UPLOAD_NOT_FOUND) store.pendingUpload = null
+                // The server dropped the upload (gone, or the finished file failed its checksum): never resume it.
+                if (e.code == DeskApiException.UPLOAD_NOT_FOUND || e.code == "FILE_CHECKSUM_MISMATCH") store.pendingUpload = null
                 upload = UploadUi.Failed(name, e.message ?: "")
+            } catch (e: IOException) {
+                upload = UploadUi.Failed(name, app.getString(R.string.error_network))
             } catch (e: Exception) {
-                upload = if (e is com.deskremote.core.CancelledException) null
-                else UploadUi.Failed(name, e.message ?: app.getString(R.string.error_network))
+                upload = UploadUi.Failed(name, e.message ?: app.getString(R.string.error_unexpected))
             }
         }
     }
@@ -560,6 +676,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        serverCheckJob?.cancel()
         endSessionQuietly()
         super.onCleared()
     }
@@ -567,5 +684,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     private companion object {
         const val SUNSHINE_PORT = 47989
         const val PROBE_INTERVAL_MS = 15_000L
+        const val SERVER_CHECK_DEBOUNCE_MS = 600L
+        const val HOLD_SECONDS = 600
     }
 }

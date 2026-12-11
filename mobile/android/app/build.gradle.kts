@@ -2,6 +2,8 @@ plugins {
     id("com.android.application")
     kotlin("android")
     kotlin("plugin.compose")
+    // SecureStore.PendingUpload is @Serializable: without the plugin its serializer() is never generated.
+    kotlin("plugin.serialization")
 }
 
 android {

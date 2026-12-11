@@ -2,10 +2,10 @@ package com.deskremote.android
 
 import android.content.ContentResolver
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import com.deskremote.core.UploadSource
 import com.deskremote.core.skipFully
-import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 
@@ -37,22 +37,20 @@ class ContentUploadSource(
     }
 
     override fun open(offset: Long): InputStream {
-        // Seek directly when the provider hands out a real file descriptor; otherwise skip forward.
+        // Seek directly when the provider hands out a seekable file descriptor; otherwise skip forward.
+        // AutoCloseInputStream owns the descriptor: closing the stream closes it exactly once.
         resolver.openFileDescriptor(uri, "r")?.let { pfd ->
-            val stream = FileInputStream(pfd.fileDescriptor)
-            runCatching { stream.channel.position(offset) }.onSuccess {
-                return object : java.io.FilterInputStream(stream) {
-                    override fun close() {
-                        super.close()
-                        pfd.close()
-                    }
-                }
-            }
-            stream.close()
-            pfd.close()
+            val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
+            if (offset == 0L || runCatching { stream.channel.position(offset) }.isSuccess) return stream
+            runCatching { stream.close() }
         }
         val input = resolver.openInputStream(uri) ?: throw IOException("无法打开文件")
-        input.skipFully(offset)
+        try {
+            input.skipFully(offset)
+        } catch (e: IOException) {
+            input.close()
+            throw e
+        }
         return input
     }
 }

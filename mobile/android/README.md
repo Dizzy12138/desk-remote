@@ -36,8 +36,8 @@ Google Maven, then the Gradle Plugin Portal. The Kotlin plugins come from Maven 
 
 | Part | Status |
 | --- | --- |
-| `:core` (API client, models, resumable upload/download, session lifecycle, hysteresis, stream profile selection) | **Verified**: `./gradlew :core:test` runs 46 JUnit 5 tests, all green. The tests use OkHttp MockWebServer to simulate the server. |
-| `:app` (Compose UI, EncryptedSharedPreferences, SAF picker, Tailscale/Moonlight hand-off) | **Not compiled or run.** The build environment could not reach `dl.google.com`, which hosts both the Android SDK and the Android Gradle Plugin. The code is written against the AGP 8.7 / Compose BOM 2024.12 / security-crypto 1.1.0-alpha06 APIs, but it has never been built. Expect small compile fixes on the first Android Studio build. |
+| `:core` (API client, models, resumable upload/download, session lifecycle, hysteresis, stream profile selection) | **Verified**: `./gradlew :core:test` runs 54 JUnit 5 tests, all green. The tests use OkHttp MockWebServer to simulate the server. |
+| `:app` (Compose UI, EncryptedSharedPreferences with a Keystore-failure fallback, SAF picker, foreground session service, Tailscale/Moonlight hand-off) | **Not compiled or run.** The build environment could not reach `dl.google.com`, which hosts both the Android SDK and the Android Gradle Plugin. The code is written against the AGP 8.7 / Compose BOM 2024.12 / security-crypto 1.1.0-alpha06 APIs, but it has never been built. Expect small compile fixes on the first Android Studio build. |
 | End-to-end against a real server, Tailscale and Moonlight | Not tested. |
 
 The core tests cover:
@@ -47,7 +47,11 @@ The core tests cover:
   - 409 `UPLOAD_OFFSET_MISMATCH` continues from the returned `offset` with no backoff.
   - 502/503/429 back off exponentially; the client gives up after `maxAttempts` attempts without progress.
   - An upload resumes from a saved checkpoint after an app restart, without re-creating it.
-  - Non-transient errors such as 413 `FILE_TOO_LARGE` fail at once. Cancellation stops the upload.
+  - 409 with an unchanged `offset` (an earlier request still holds the writer claim) backs off instead of failing.
+  - If the response to the last chunk is lost, or the app died after the server finished, the upload is resolved
+    from `GET .../files` (the upload id becomes the file id) instead of failing or uploading again.
+  - Non-transient errors such as 413 `FILE_TOO_LARGE` fail at once. Cancellation stops the upload; an interrupted
+    thread is never retried.
 - **Download**: writes to `.part` and resumes with `Range` (206 / `Content-Range`).
   - A dropped connection mid-body is resumed.
   - An existing `.part` is continued. If it is already complete (416), it is verified and kept.
@@ -56,7 +60,8 @@ The core tests cover:
 - **Session lifecycle**:
   - While waiting for consent: polls `pending`, rides out transient errors, and stops on rejection or consent timeout.
   - Renews every 15 s, retries quickly on transport errors, and reports host disconnects with the exact reason.
-  - Declares the lease lost after 45 s without a successful renewal.
+  - Declares the lease lost after 45 s without a successful renewal, counting time spent inside hanging calls;
+    renew and poll calls are bounded by a 12 s whole-call timeout.
 - **Hysteresis**: a path change needs two identical probe results in a row. Includes the latency dead band and the
   `StreamAdvisor` decision about when to report.
 - **Stream profiles**: picks the ladder for the measured path and caps it by the phone's limits.
@@ -65,7 +70,8 @@ The core tests cover:
 - **JSON decoding** for sessions (pending, active, no network), devices, capabilities, controls, stream reports,
   upload status, error bodies (`offset`, `organizations`), network tickets and login.
 - **Account sign-in**: the cookie is kept and the CSRF token is sent to `/v1/me/mobile-controller`. Also covers the
-  bearer header, route shapes, a base-path prefix, and the rule that only HTTPS server URLs are accepted.
+  bearer header, route shapes, a base-path prefix, the rule that only HTTPS server URLs are accepted, ids that would
+  change the route being refused, and 6–64 character connection passwords (Windows hosts generate 8).
 
 ## How it authenticates
 
@@ -86,8 +92,8 @@ invalidates the first one. The app returns to the login screen on `CONTROLLER_UN
 ## Using the app
 
 1. **Server and login**: enter the server address, for example `desk.example.com`.
-   - HTTPS only. `http://` is accepted only for `localhost`, `127.0.0.1` and `10.0.2.2` (emulator), both in
-     `ServerUrl` and in `network_security_config.xml`.
+   - HTTPS only. `http://` is accepted only for `localhost`, `127.0.0.1` and `10.0.2.2` (emulator): `ServerUrl`
+     accepts them, and only **debug** builds allow that cleartext (`src/debug/res/xml/network_security_config.xml`).
 2. **Mesh (组网设置)**: the app gets a one-time key from `POST /v1/network/controller` and shows the login server and
    the key, each with a copy button. "打开 Tailscale" launches `com.tailscale.ipn`, or opens its store page if it is
    not installed. In Tailscale:
@@ -96,8 +102,9 @@ invalidates the first one. The app returns to the login screen on `CONTROLLER_UN
 
    `NETWORK_NODE_EXISTS` means this controller already has a node. Sessions answered with `NETWORK_NOT_READY` send
    you back to this screen.
-3. **Connect**: tap a device in the list, or enter a device code (9 digits) and a password (12 characters). If the
-   host requires consent, the app polls until the host user allows the connection.
+3. **Connect**: tap a device in the list, or enter a device code (9 digits) and the host's connection password
+   (6–64 characters) or one-time assistance password. Only its SHA-256 is sent. If the host requires consent, the
+   app polls until the host user allows the connection (cancellable from the waiting screen).
 4. **Session screen**:
    - Add the host's mesh IP in Moonlight (`com.limelight`); the IP has a copy button.
    - Enter the 4-digit PIN that Moonlight shows. The app sends it with `PUT /v1/sessions/:id/pairing-pin`.
@@ -110,9 +117,11 @@ invalidates the first one. The app returns to the login screen on `CONTROLLER_UN
 
 ## Known limitations and follow-ups
 
-- **Renewal runs in the ViewModel.** If Android kills the app process while Moonlight is in the foreground, the lease
-  would lapse; `MainActivity.onStop` therefore asks the server to hold the lease for 10 minutes (`holdSeconds: 600`).
-  A foreground service (`dataSync` / `connectedDevice` type) would remove the 10-minute bound.
+- **Renewal runs in the ViewModel, kept alive by `SessionService`.** While a session exists a `connectedDevice`
+  foreground service (ongoing notification, `POST_NOTIFICATIONS` asked on Android 13+) keeps the process from being
+  cached and frozen behind Moonlight, so renewals continue. Before switching to Moonlight and in `onStop` the app also
+  asks the server to hold the lease for 10 minutes (`holdSeconds: 600`), which covers a process kill. If Android
+  refuses to start the service, only the 10-minute hold applies.
 - **Uploads also run in the foreground coroutine.** A checkpoint (upload id + content URI) is persisted, so picking
   the same file again in the same session resumes it. WorkManager would make uploads survive process death on their
   own.

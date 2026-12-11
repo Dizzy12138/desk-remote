@@ -1,6 +1,10 @@
 package com.deskremote.android
 
+import android.Manifest
+import android.app.Activity
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -39,7 +43,11 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -48,6 +56,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import com.deskremote.core.ControlsUpdate
 import com.deskremote.core.Device
 import com.deskremote.core.StreamProfiles
@@ -61,6 +70,27 @@ fun DeskApp(model: DeskViewModel) {
             snackbar.showSnackbar(it)
             model.message = null
         }
+    }
+    val context = LocalContext.current
+    // Android 13+: the ongoing-session notification of SessionService needs the notification permission. Ask once
+    // per launch when a session starts; the session works without it (the notification is just hidden).
+    val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    var notificationAsked by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(model.screen) {
+        val inSession = model.screen == Screen.Waiting || model.screen == Screen.Session
+        if (inSession && !notificationAsked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationAsked = true
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    when (model.screen) {
+        Screen.Code, Screen.Mesh -> BackHandler { model.navigate(Screen.Devices) }
+        // Back on the session screen must not finish the activity (on Android 11 and older that clears the
+        // ViewModel and ends the session): send the task to the background instead, like Home.
+        Screen.Session -> BackHandler { (context as? Activity)?.moveTaskToBack(true) }
+        else -> Unit
     }
     val title = when (model.screen) {
         Screen.Login -> R.string.login_title
@@ -214,7 +244,8 @@ private fun CodeScreen(model: DeskViewModel) {
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number), modifier = Modifier.fillMaxWidth(),
         )
         OutlinedTextField(
-            value = model.codePasswordInput, onValueChange = { model.codePasswordInput = it.trim().take(12) },
+            // 6–64 characters, spaces allowed inside: trimmed only when submitted.
+            value = model.codePasswordInput, onValueChange = { model.codePasswordInput = it.take(64) },
             label = { Text(stringResource(R.string.code_password)) }, singleLine = true,
             visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password), modifier = Modifier.fillMaxWidth(),
