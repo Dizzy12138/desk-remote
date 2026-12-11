@@ -27,6 +27,12 @@ targets:
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
         UILaunchScreen: {}
+        # Peer-to-peer file transfer talks plain HTTP to the host's mesh (WireGuard-encrypted) address.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        # Received session files (Documents/DeskRemote) are visible in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
         UISupportedInterfaceOrientations:
