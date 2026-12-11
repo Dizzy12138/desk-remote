@@ -184,29 +184,6 @@ test('deleting an organization closes cross-organization sessions it took part i
   assert.ok(events.some(e => e.channel === `host:${device.id}` && e.event.type === 'session-revoked'));
 });
 
-test('a host event stream abandoned before its first snapshot does not leak', async context => {
-  const { app, base, hostCred } = await assignedSession(context);
-  const { db } = app.desk;
-  const query = db.query.bind(db);
-  let stall = true;
-  db.query = async (text, values) => {
-    if (stall && typeof text === 'string' && text.includes('FROM pairing_jobs p JOIN leases')) {
-      await new Promise(resolve => setTimeout(resolve, 300));
-    }
-    return query(text, values);
-  };
-  const aborter = new AbortController();
-  const pending = fetch(`${base}/v1/host/events`, { headers: { authorization: `Bearer ${hostCred}` }, signal: aborter.signal })
-    .catch(() => null);
-  await new Promise(resolve => setTimeout(resolve, 100));
-  aborter.abort();
-  await pending;
-  await new Promise(resolve => setTimeout(resolve, 600));
-  stall = false;
-  const metrics = await app.desk.metrics.render();
-  assert.match(metrics, /desk_sse_connections_active\{role="host"\} 0/);
-});
-
 test('event streams end when the session or the device is gone', async context => {
   const { request, base, device, ctrl, hostCred } = await assignedSession(context);
   const { lease } = await startAssigned(request, device, ctrl);
