@@ -352,6 +352,7 @@ internal static class HostService
         string? code = null;
         string? codeFor = null;
         long codeAt = 0;
+        long nextEnrollAttempt = 0;
 
         try
         {
@@ -360,10 +361,21 @@ internal static class HostService
                 try
                 {
                     client.ReloadIdentity();
-                    if (!client.Registered && await Installation.Profile() is { } profile && profile.Mode != "controller")
+                    if (!client.Registered && Environment.TickCount64 >= nextEnrollAttempt &&
+                        await Installation.Profile() is { } profile && profile.Mode != "controller")
                     {
-                        await client.Enroll(profile);
-                        if (client.Registered) Installation.ForgetInstallTicket();
+                        try
+                        {
+                            await client.Enroll(profile);
+                            if (client.Registered) Installation.ForgetInstallTicket();
+                        }
+                        catch (DeskApiException error) when (error.StatusCode is >= 400 and < 500 and not 408 and not 429)
+                        {
+                            // An expired or revoked ticket will not start working on its own: retry rarely rather
+                            // than every 14 s for the lifetime of the machine.
+                            nextEnrollAttempt = Environment.TickCount64 + 30 * 60_000;
+                            LogService($"Enrollment rejected ({error.StatusCode} {error.Code}): {error.Message}");
+                        }
                     }
 
                     if (client.Registered)

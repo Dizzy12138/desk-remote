@@ -65,7 +65,7 @@ internal static class MachineSecurity
         {
             directory.Create(desired);
             directory.Refresh();
-            if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint) || !IsPrivateDirectory(path, interactiveRead))
+            if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
                 throw new UnauthorizedAccessException($"无法保护目录 {path}。");
             return;
         }

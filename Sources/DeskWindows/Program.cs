@@ -1300,6 +1300,27 @@ internal sealed class DeskWindow : Form
             advancedPanel.Controls.Add(serverBox);
             advancedPanel.Controls.Add(Row(resetServerBtn));
 
+            var verifyCodeBox = new TextBox { PlaceholderText = "6 位验证码", Width = 200, Visible = false };
+            var sendCodeBtn = new Button { Text = "获取验证码", AutoSize = true, Visible = false };
+            bool verifyByEmail = false;
+            sendCodeBtn.Click += async (_, _) =>
+            {
+                string server = string.IsNullOrWhiteSpace(serverBox.Text) ? DeskClient.OfficialServer : serverBox.Text.Trim();
+                sendCodeBtn.Enabled = false;
+                try
+                {
+                    if (verifyByEmail) await client.SendEmailCode(server, accountBox.Text);
+                    else await client.SendSmsCode(server, accountBox.Text, registerRadio.Checked ? "register" : "login");
+                    errorLabel.Text = "验证码已发送，请查收后填写。";
+                }
+                catch (Exception ex) { errorLabel.Text = ex.Message; }
+                finally
+                {
+                    errorLabel.Visible = true;
+                    if (!sendCodeBtn.IsDisposed) sendCodeBtn.Enabled = true;
+                }
+            };
+
             void UpdateModeUi()
             {
                 bool isRegister = registerRadio.Checked;
@@ -1312,6 +1333,7 @@ internal sealed class DeskWindow : Form
                 }
                 submitBtn.Text = isRegister ? "注册并登录" : "立即登录";
                 errorLabel.Visible = false;
+                verifyCodeBox.Visible = sendCodeBtn.Visible = false;
             }
 
             loginRadio.CheckedChanged += (_, _) => UpdateModeUi();
@@ -1365,10 +1387,11 @@ internal sealed class DeskWindow : Form
                         account: rawAccount,
                         password: rawPassword,
                         name: nameBox.Text,
-                        smsCode: null,
+                        smsCode: verifyCodeBox.Visible && !verifyByEmail ? verifyCodeBox.Text : null,
                         totp: totpBox.Visible ? totpBox.Text : null,
                         organization: orgBox.Visible ? orgBox.Text : null,
-                        bindHost: requestedBindHost
+                        bindHost: requestedBindHost,
+                        emailCode: verifyCodeBox.Visible && verifyByEmail ? verifyCodeBox.Text : null
                     );
                     dialog.DialogResult = DialogResult.OK;
                     dialog.Close();
@@ -1377,6 +1400,12 @@ internal sealed class DeskWindow : Form
                 {
                     if (apiEx.Code == "TOTP_REQUIRED") totpBox.Visible = true;
                     if (apiEx.Code == "MULTIPLE_ORGANIZATIONS") orgBox.Visible = true;
+                    if (apiEx.Code is "SMS_CODE_REQUIRED" or "EMAIL_CODE_REQUIRED")
+                    {
+                        // Sign-up must prove the phone or email once the server has a channel to send codes on.
+                        verifyByEmail = apiEx.Code == "EMAIL_CODE_REQUIRED";
+                        verifyCodeBox.Visible = sendCodeBtn.Visible = true;
+                    }
                     if (apiEx.Code == "ACCOUNT_NOT_FOUND")
                     {
                         switchModeBtn.Text = "去免费注册";
@@ -1420,6 +1449,7 @@ internal sealed class DeskWindow : Form
             root.Controls.Add(nameBox);
             root.Controls.Add(totpBox);
             root.Controls.Add(orgBox);
+            root.Controls.Add(Row(verifyCodeBox, sendCodeBtn));
             root.Controls.Add(bindHostCheck);
             root.Controls.Add(errorLabel);
             root.Controls.Add(switchModeBtn);
@@ -1743,9 +1773,10 @@ internal sealed class DeskWindow : Form
     /// </summary>
     private void RefreshServiceRole()
     {
-        var state = HostService.IsRunning() ? HostServiceState.Read() : null;
+        bool running = HostService.IsRunning();
+        var state = running ? HostServiceState.Read() : null;
         serviceState = state;
-        serviceRole = !HostService.IsRunning() ? ServiceRole.None
+        serviceRole = !running ? ServiceRole.None
             : state is not { Registered: true } ? ServiceRole.Unregistered
             : !client.Registered || string.Equals(state.Id, client.Local?.Id, StringComparison.OrdinalIgnoreCase) ? ServiceRole.HostsThisDevice
             : ServiceRole.OtherDevice;

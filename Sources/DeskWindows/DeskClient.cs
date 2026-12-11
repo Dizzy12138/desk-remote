@@ -404,6 +404,13 @@ internal sealed class DeskClient
         await SendTo(origin, HttpMethod.Post, "v1/auth/sms/send", body: new { phone = phone.Trim(), purpose });
     }
 
+    /// <summary>Email verification code for direct registration (<c>POST /v1/auth/email/send</c>).</summary>
+    internal async Task SendEmailCode(string serverInput, string email)
+    {
+        string origin = SecureServer(serverInput).AbsoluteUri;
+        await SendTo(origin, HttpMethod.Post, "v1/auth/email/send", body: new { email = email.Trim(), purpose = "register" });
+    }
+
     internal async Task<DirectAuthOutcome> DirectAuthenticate(
         bool register,
         string serverInput,
@@ -413,7 +420,8 @@ internal sealed class DeskClient
         string? smsCode,
         string? totp,
         string? organization,
-        bool bindHost)
+        bool bindHost,
+        string? emailCode = null)
     {
         string origin = SecureServer(serverInput).AbsoluteUri;
         var payload = new Dictionary<string, object?>
@@ -427,6 +435,8 @@ internal sealed class DeskClient
         if (register)
         {
             if (!string.IsNullOrWhiteSpace(name)) payload["name"] = name.Trim();
+            // Required by the server when an email channel is configured (EMAIL_CODE_REQUIRED); login has no such field.
+            if (!string.IsNullOrWhiteSpace(emailCode)) payload["emailCode"] = emailCode.Trim();
         }
         else
         {
@@ -634,8 +644,6 @@ internal sealed class DeskClient
         var payload = await ReadPayload(response, CancellationToken.None);
         if (!response.IsSuccessStatusCode)
             throw ApiError(response, payload, $"管理服务返回 HTTP {(int)response.StatusCode}。");
-        if (payload.ValueKind == JsonValueKind.Undefined)
-            throw new InvalidDataException($"管理服务返回了无法识别的响应（HTTP {(int)response.StatusCode}）。");
         return payload;
     }
 
