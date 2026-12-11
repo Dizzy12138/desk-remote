@@ -76,6 +76,8 @@ internal sealed class PendingUpload(string lease, string filePath)
     internal DateTime LastWriteUtc { get; set; }
     /// <summary>Set once the direct (mesh) attempt failed: the transfer continues through the relay only.</summary>
     internal bool PeerFailed { get; set; }
+    /// <summary>Id of the direct upload on the host (keeps its partial bytes addressable for HEAD and resume).</summary>
+    internal string? PeerFileId { get; set; }
 }
 internal record ClipboardState(int Sequence, string? Direction, string? Text, bool Unchanged = false);
 internal record TransferredFile(string Id, string Direction, string Name, long Size, string Sha256, long CreatedAt);

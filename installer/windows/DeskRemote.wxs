@@ -142,7 +142,7 @@
       Execute="deferred"
       Impersonate="no"
       Return="check"
-      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;if (-not (Get-Service DeskRemoteNetwork -ErrorAction SilentlyContinue)) [\{] &amp; '[NETWORKFOLDER]tailscaled.exe' install-system-daemon; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] [\}]; Start-Service NetSetupSvc -ErrorAction SilentlyContinue; Start-Service DeskRemoteNetwork; $p='[SUNSHINEFOLDER]sunshine.exe'; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule -Name 'DeskRemote.Stream.TCP' -DisplayName 'Desk Remote Streaming TCP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort 47984,47989,48010 | Out-Null; New-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -DisplayName 'Desk Remote Streaming UDP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 | Out-Null&quot;" />
+      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;if (-not (Get-Service DeskRemoteNetwork -ErrorAction SilentlyContinue)) [\{] &amp; '[NETWORKFOLDER]tailscaled.exe' install-system-daemon; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] [\}]; Start-Service NetSetupSvc -ErrorAction SilentlyContinue; Start-Service DeskRemoteNetwork; $p='[SUNSHINEFOLDER]sunshine.exe'; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule -Name 'DeskRemote.Stream.TCP' -DisplayName 'Desk Remote Streaming TCP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort 47984,47989,48010 | Out-Null; New-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -DisplayName 'Desk Remote Streaming UDP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 | Out-Null; Remove-NetFirewallRule -Name 'DeskRemote.Files.TCP' -ErrorAction SilentlyContinue; New-NetFirewallRule -Name 'DeskRemote.Files.TCP' -DisplayName 'Desk Remote File Transfer' -Program '[INSTALLFOLDER]Desk Remote.exe' -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort 47900 | Out-Null&quot;" />
 
     <CustomAction
       Id="CleanupNetworkAndFirewall"
@@ -150,7 +150,7 @@
       Execute="deferred"
       Impersonate="no"
       Return="ignore"
-      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Stop-Service DeskRemoteNetwork -Force -ErrorAction SilentlyContinue; &amp; '[NETWORKFOLDER]tailscaled.exe' uninstall-system-daemon; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP' -ErrorAction SilentlyContinue&quot;" />
+      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Stop-Service DeskRemoteNetwork -Force -ErrorAction SilentlyContinue; &amp; '[NETWORKFOLDER]tailscaled.exe' uninstall-system-daemon; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP','DeskRemote.Files.TCP' -ErrorAction SilentlyContinue&quot;" />
 
     <InstallExecuteSequence>
       <Custom Action="ConfigureNetworkAndFirewall" After="InstallFiles" Condition="NOT Installed OR REINSTALL" />

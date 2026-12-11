@@ -111,6 +111,7 @@ internal sealed class DeskWindow : Form
     private readonly Panel activeHostBar = new() { Dock = DockStyle.Top, AutoSize = true, BackColor = ActiveBg, Padding = new Padding(12, 8, 12, 8), Visible = false };
     private readonly Label activeHostLabel = new() { AutoSize = true, Anchor = AnchorStyles.Left };
     private readonly Button disconnectHostButton;
+    private readonly Button sendToControllerButton;
 
     private readonly Panel sessionToolsBar = new() { Dock = DockStyle.Top, AutoSize = true, BackColor = PendingBg, Padding = new Padding(12, 8, 12, 8), Visible = false };
     private readonly ComboBox sessionDisplaySelect = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 190, Visible = false };
@@ -184,6 +185,16 @@ internal sealed class DeskWindow : Form
 
     // Host side: applies privacy screen / input blocking / lock-on-end pushed by the controller.
     private readonly SessionGuard sessionGuard;
+    // Host side: direct (mesh) file port 47900, open only while this app (not the service) hosts and reports it.
+    private readonly PeerFileServer peerFiles;
+    private readonly HashSet<string> relayedOffers = new(StringComparer.Ordinal);
+
+    // Controller side: offered files handed to the relay after the direct download failed, by SHA-256; the relay's
+    // file-transferred event finishes them into the same target (resuming the partial file).
+    private sealed record PendingRelay(string Lease, string Name, long Size, string Target);
+    private readonly Dictionary<string, PendingRelay> relayRequested = new(StringComparer.Ordinal);
+    private readonly HashSet<string> handledOffers = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim peerDownloads = new(2, 2);
 
     // Controller side: session controls, file transfer queue and mid-session stream adaptation.
     private bool updatingControlChecks;
@@ -201,6 +212,11 @@ internal sealed class DeskWindow : Form
     {
         initialLaunchUri = launchUri;
         streaming = new(client);
+        peerFiles = new PeerFileServer(
+            receiveDirectory: () => Directory.CreateDirectory(ReceivedFilesDirectory).FullName,
+            targetPath: DeskClient.AvailableFilePath,
+            log: SessionGuard.Log,
+            onReceived: OnPeerFileReceived);
         sessionGuard = new SessionGuard(() => hostSseConnected, message =>
         {
             if (closing) return;
@@ -303,7 +319,8 @@ internal sealed class DeskWindow : Form
         disconnectHostButton.BackColor = Danger;
         disconnectHostButton.ForeColor = Color.White;
         disconnectHostButton.FlatAppearance.BorderColor = Danger;
-        activeHostBar.Controls.Add(Row(activeHostLabel, disconnectHostButton));
+        sendToControllerButton = MakeButton("发送文件给对方…", SendFileToController);
+        activeHostBar.Controls.Add(Row(activeHostLabel, sendToControllerButton, disconnectHostButton));
 
         var content = new TableLayoutPanel
         {
@@ -437,6 +454,7 @@ internal sealed class DeskWindow : Form
             ipcCts.Cancel();
             timer.Stop();
             streaming.StopHost();
+            peerFiles.Stop();
             if ((player is { HasExited: false } || waitingForRemoteConsent) && !closeAfterRelease)
             {
                 args.Cancel = true;
@@ -448,6 +466,7 @@ internal sealed class DeskWindow : Form
         {
             // Exiting during an incoming session ends it for this PC: honour lock-on-end, always drop overlay/hooks.
             sessionGuard.Dispose(honourLockOnEnd: true);
+            peerFiles.Dispose();
             ipcCts.Dispose();
             tray.Visible = false;
             trayMenu.Dispose();
@@ -586,6 +605,20 @@ internal sealed class DeskWindow : Form
                                 // requests, session controls or disconnects until it finishes.
                                 _ = ReceiveIncomingFile(activeLease, fileId, envelope.Name, token);
                             }
+                            else if (envelope.Type == "file-relay-requested" && envelope.FileId is { } relayId &&
+                                     peerFiles.TryGetOffer(relayId, out var offer) && offer.Lease == activeLease)
+                            {
+                                // The controller could not pull an offered file directly: send it through the relay.
+                                bool first;
+                                lock (relayedOffers) first = relayedOffers.Add(offer.FileId);
+                                if (first) _ = RelayOfferedFile(offer, token);
+                            }
+                            else if (envelope.Type == "file-delivered" && envelope.Direction == "host-to-controller" &&
+                                     envelope.FileId is { } deliveredId && peerFiles.TryGetOffer(deliveredId, out var delivered) &&
+                                     !IsDisposed && !closing)
+                            {
+                                BeginInvoke(() => status.Text = $"「{delivered.Name}」已直连送达对方。");
+                            }
                         }
                     },
                     onStateChanged: connected => hostSseConnected = connected,
@@ -604,12 +637,16 @@ internal sealed class DeskWindow : Form
         }
     }
 
+    /// <summary>Where this app saves files received in a session (relayed and direct alike).</summary>
+    private static string ReceivedFilesDirectory =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "DeskRemote");
+
     private async Task ReceiveIncomingFile(string lease, string fileId, string? name, CancellationToken token)
     {
         string shown = Path.GetFileName(name ?? "") is { Length: > 0 } plain ? plain : "received.bin";
         try
         {
-            string downloads = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "DeskRemote");
+            string downloads = ReceivedFilesDirectory;
             Directory.CreateDirectory(downloads);
             string target = DeskClient.AvailableFilePath(downloads, name);
             await client.DownloadSessionFile(lease, fileId, target, asHost: true, token: token);
@@ -622,6 +659,130 @@ internal sealed class DeskWindow : Form
             SessionGuard.Log($"Receiving file failed: {error.Message}");
             if (!IsDisposed && !closing)
                 BeginInvoke(() => tray.ShowBalloonTip(5000, "远控文件接收失败", $"「{shown}」：{error.Message}", ToolTipIcon.Warning));
+        }
+    }
+
+    /// <summary>A verified file arrived over the mesh: report it (audit + sender notice) and tell the user once.</summary>
+    private async Task OnPeerFileReceived(PeerReceivedFile file)
+    {
+        try
+        {
+            await client.ReportPeerFile(file.Lease, file.FileId, file.Name, file.Size, file.Sha256, "delivered", asHost: true);
+        }
+        catch (Exception error) when (error is DeskApiException or HttpRequestException or TaskCanceledException
+            or InvalidOperationException)
+        {
+            SessionGuard.Log($"Reporting direct file delivery failed: {error.Message}");
+        }
+        if (!IsDisposed && !closing)
+            BeginInvoke(() => tray.ShowBalloonTip(4000, "已接收远控文件", $"文件已保存至 {file.SavedPath}", ToolTipIcon.Info));
+    }
+
+    /// <summary>Host side: send files to the controller of the incoming session (direct offer, else the relay).</summary>
+    private Task SendFileToController()
+    {
+        if (activeHostSession is not { } session) return Task.CompletedTask;
+        using var dialog = new OpenFileDialog { Title = "选择要发送给控制端的文件", Multiselect = true };
+        if (dialog.ShowDialog(this) == DialogResult.OK) _ = SendFilesToController(session, dialog.FileNames);
+        return Task.CompletedTask;
+    }
+
+    private async Task SendFilesToController(HostSessionInfo session, string[] paths)
+    {
+        foreach (string path in paths)
+        {
+            if (closing || activeHostSession?.Lease != session.Lease) break;
+            string name = Path.GetFileName(path.TrimEnd('\\', '/'));
+            try
+            {
+                var info = new FileInfo(path);
+                if (!info.Exists || info.Length == 0)
+                {
+                    status.Text = $"「{name}」不是有效文件（暂不支持发送文件夹）。";
+                    continue;
+                }
+                var transfer = activeHostSession?.Transfer;
+                if (transfer is { MaxFileTransferMb: > 0 } && info.Length > PeerProtocol.MaxBytes(transfer))
+                {
+                    status.Text = $"「{name}」超过组织上限 {transfer.MaxFileTransferMb} MB。";
+                    continue;
+                }
+                status.Text = $"正在计算「{name}」的 SHA-256 校验值…";
+                string sha = await DeskClient.HashFile(info.FullName, info.Length, null, CancellationToken.None);
+                info.Refresh();
+                if (peerFiles.CanOffer(session.Lease))
+                {
+                    var offer = peerFiles.Offer(session.Lease, info.FullName, name, info.Length, sha, info.LastWriteTimeUtc);
+                    try
+                    {
+                        await client.ReportPeerFile(session.Lease, offer.FileId, name, info.Length, sha, "offered", asHost: true);
+                        status.Text = $"已通知对方直连接收「{name}」。";
+                        continue;
+                    }
+                    catch (DeskApiException error) when (error.StatusCode is 403 or 413)
+                    {
+                        // Policy refusal: the relay would be refused the same way.
+                        peerFiles.Withdraw(offer.FileId);
+                        throw;
+                    }
+                    catch (Exception error) when (error is DeskApiException or HttpRequestException or TaskCanceledException)
+                    {
+                        peerFiles.Withdraw(offer.FileId);
+                        SessionGuard.Log($"Direct file offer failed, using the relay: {error.Message}");
+                    }
+                }
+                await RelayToController(session.Lease, info, sha, CancellationToken.None);
+            }
+            catch (Exception error)
+            {
+                if (!closing) status.Text = $"「{name}」发送失败：{error.Message}";
+            }
+        }
+    }
+
+    /// <summary>Uploads a file for the controller through the server relay (resumable).</summary>
+    private async Task RelayToController(string lease, FileInfo info, string? sha256, CancellationToken token)
+    {
+        var upload = new PendingUpload(lease, info.FullName) { Sha256 = sha256, Size = info.Length, LastWriteUtc = info.LastWriteTimeUtc };
+        var progress = new Progress<TransferProgress>(p =>
+        {
+            if (p.Total > 0) PostStatus($"{p.Stage}「{upload.Name}」{p.Done * 100 / p.Total}%");
+        });
+        try
+        {
+            await client.UploadSessionFileResumable(upload, progress, token, asHost: true);
+        }
+        catch (DeskApiException error) when (error.StatusCode == 404 && upload.UploadId is null)
+        {
+            // Server without resumable uploads.
+            await client.UploadSessionFile(lease, info.FullName, asHost: true);
+        }
+        PostStatus($"「{upload.Name}」已通过服务端中转发送给对方。");
+    }
+
+    /// <summary>Status text from any thread (relays can be started from the host event stream).</summary>
+    private void PostStatus(string text)
+    {
+        if (IsDisposed || closing) return;
+        if (InvokeRequired) BeginInvoke(() => { if (!closing) status.Text = text; });
+        else status.Text = text;
+    }
+
+    private async Task RelayOfferedFile(PeerOffer offer, CancellationToken token)
+    {
+        try
+        {
+            var info = new FileInfo(offer.Path);
+            if (!info.Exists || info.Length != offer.Size || info.LastWriteTimeUtc != offer.LastWriteUtc)
+                throw new InvalidDataException("文件在提供后已被修改或删除，请重新发送。");
+            PostStatus($"对方无法直连接收「{offer.Name}」，改由服务端中转发送…");
+            await RelayToController(offer.Lease, info, offer.Sha256, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            SessionGuard.Log($"Relaying offered file failed: {error.Message}");
+            PostStatus($"「{offer.Name}」中转发送失败：{error.Message}");
         }
     }
 
@@ -774,6 +935,7 @@ internal sealed class DeskWindow : Form
         disconnect.Enabled = (player is not null && !busy) || waitingForRemoteConsent;
         disconnect.Text = waitingForRemoteConsent ? "取消请求" : "断开";
 
+        sendToControllerButton.Enabled = !busy && activeHostSession is not null;
         bool hasActiveSession = player is not null && activeOutgoingSession is not null;
         sessionToolsBar.Visible = hasActiveSession;
         if (hasActiveSession && activeOutgoingSession is { } active)
@@ -811,6 +973,7 @@ internal sealed class DeskWindow : Form
         try
         {
             streaming.StopHost();
+            peerFiles.Stop();
             localAddress = null;
             string exported = client.ExportHostIdentityForElevation();
             try
@@ -941,19 +1104,38 @@ internal sealed class DeskWindow : Form
                 });
                 try
                 {
-                    TransferredFile sent;
-                    if (caps.ResumableUpload)
+                    TransferredFile? sent = null;
+                    // Direct over the mesh first; a resumed relay upload (UploadId set) stays on the relay.
+                    if (!upload.PeerFailed && upload.UploadId is null && await CurrentPeerEndpoint(session) is { } peer)
+                    {
+                        try
+                        {
+                            upload.PeerFileId ??= Guid.NewGuid().ToString("D");
+                            sent = await client.UploadSessionFilePeer(upload, peer, upload.PeerFileId, progress, token);
+                        }
+                        catch (PeerTransferException direct)
+                        {
+                            // Offsets are not shared between the two paths: the relay starts from zero.
+                            upload.PeerFailed = true;
+                            SessionGuard.Log($"Direct upload of {upload.Name} failed ({direct.StatusCode}): {direct.Message}");
+                            if (!closing) status.Text = $"直连发送「{upload.Name}」未成功（{direct.Message}），改走服务端中转。";
+                        }
+                    }
+                    bool viaRelay = sent is null;
+                    if (sent is null && caps.ResumableUpload)
                     {
                         sent = await client.UploadSessionFileResumable(upload, progress, token);
                     }
-                    else
+                    else if (sent is null)
                     {
                         transferBar.Style = ProgressBarStyle.Marquee;
                         transferLabel.Text = $"正在发送并校验「{upload.Name}」{queueNote}…";
                         sent = await client.UploadSessionFile(upload.Lease, upload.FilePath);
                     }
                     pendingUpload = null;
-                    status.Text = $"文件「{sent.Name}」已通过 SHA-256 校验并发送成功。";
+                    status.Text = viaRelay
+                        ? $"文件「{sent.Name}」已通过 SHA-256 校验并发送成功。"
+                        : $"文件「{sent.Name}」已通过 SHA-256 校验并直连发送成功。";
                     transferLabel.Text = $"已发送「{sent.Name}」";
                 }
                 catch (TransferInterruptedException interrupted)
@@ -992,6 +1174,180 @@ internal sealed class DeskWindow : Form
         }
     }
 
+    /// <summary>The session's current direct endpoint (the host may have opened or moved its port since the start).</summary>
+    private async Task<PeerEndpoint?> CurrentPeerEndpoint(StreamLease session)
+    {
+        try
+        {
+            return (await client.PollSession(session.Lease)).P2p;
+        }
+        catch (Exception error) when (error is DeskApiException { StatusCode: >= 500 or 408 or 429 } or HttpRequestException
+            or TaskCanceledException or InvalidDataException or JsonException)
+        {
+            return activeOutgoingSession?.Lease == session.Lease ? activeOutgoingSession.P2p ?? session.P2p : session.P2p;
+        }
+    }
+
+    /// <summary>
+    /// Controller event stream during the session: pulls files the host offers over the mesh and finishes offered
+    /// files that had to be relayed. <c>file-delivered</c> is not shown again: the upload already reported success.
+    /// </summary>
+    private async Task WatchSessionFiles(StreamLease session, CancellationToken token)
+    {
+        int backoff = 1;
+        while (!token.IsCancellationRequested && activeOutgoingSession?.Lease == session.Lease)
+        {
+            try
+            {
+                await client.WatchControllerSession(session.Lease, update =>
+                {
+                    backoff = 1;
+                    if (!IsDisposed && !closing) BeginInvoke(() => OnSessionFileEvent(session, update, token));
+                    return Task.CompletedTask;
+                }, token);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+            catch (DeskApiException error) when (error.StatusCode is 401 or 403 or 404 or 409 or 410) { return; }
+            catch (Exception error) when (error is DeskApiException or HttpRequestException or IOException
+                or OperationCanceledException or JsonException)
+            {
+                backoff = Math.Min(backoff * 2, 16);
+            }
+            await Task.Delay(TimeSpan.FromSeconds(backoff), token).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        }
+    }
+
+    private void OnSessionFileEvent(StreamLease session, ControllerSessionEvent update, CancellationToken token)
+    {
+        if (closing || token.IsCancellationRequested || activeOutgoingSession?.Lease != session.Lease) return;
+        if (update.Type == "file-offered" && update.Direction is null or "host-to-controller" &&
+            update.FileId is { } fileId && PeerProtocol.IsSha256Hex(update.Sha256) && update.Size is > 0 &&
+            handledOffers.Add(fileId))
+        {
+            _ = ReceiveOfferedFile(session, fileId, update.Name, update.Size.Value, update.Sha256!.ToLowerInvariant(), token);
+        }
+        else if (update.Type == "file-transferred" && update.Direction == "host-to-controller" && update.FileId is { } relayedId &&
+                 update.Sha256?.ToLowerInvariant() is { } relayedSha && relayRequested.Remove(relayedSha, out var pending) &&
+                 pending.Lease == session.Lease)
+        {
+            _ = FinishRelayedOffer(session, relayedId, pending, token);
+        }
+    }
+
+    /// <summary>
+    /// Pulls a file the host offered: probe, then a resumable direct download verified against the offer's SHA-256.
+    /// On failure the host is asked to relay it, and the relay's <c>file-transferred</c> event completes it.
+    /// </summary>
+    private async Task ReceiveOfferedFile(StreamLease session, string fileId, string? name, long size, string sha256,
+        CancellationToken token)
+    {
+        string shown = Path.GetFileName(name ?? "") is { Length: > 0 } plain ? plain : "received.bin";
+        string target;
+        try
+        {
+            target = DeskClient.AvailableFilePath(Directory.CreateDirectory(ReceivedFilesDirectory).FullName, shown);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            status.Text = $"无法保存「{shown}」：{error.Message}";
+            return;
+        }
+        var meter = new TransferMeter();
+        var progress = new Progress<TransferProgress>(p =>
+        {
+            if (!closing && !transferring) ShowTransferProgress(p, meter, $"「{shown}」");
+        });
+        try
+        {
+            await peerDownloads.WaitAsync(token);
+            try
+            {
+                bool done = false;
+                if (await CurrentPeerEndpoint(session) is { } peer && await client.Peer.Ping(peer, token))
+                {
+                    try
+                    {
+                        await client.Peer.Download(peer, fileId, target, size, sha256, progress, token);
+                        done = true;
+                    }
+                    catch (PeerTransferException error)
+                    {
+                        SessionGuard.Log($"Direct download of {shown} failed ({error.StatusCode}): {error.Message}");
+                    }
+                }
+                if (done)
+                {
+                    try { await client.ReportPeerFile(session.Lease, fileId, shown, size, sha256, "delivered", asHost: false, token); }
+                    catch (Exception error) when (error is DeskApiException or HttpRequestException or TaskCanceledException)
+                    {
+                        SessionGuard.Log($"Reporting direct delivery failed: {error.Message}");
+                    }
+                    if (!closing)
+                    {
+                        transferLabel.Text = $"已接收「{shown}」";
+                        status.Text = $"已直连接收并校验「{shown}」，保存至 {target}";
+                    }
+                    return;
+                }
+                // Registered before asking, so the relay's file-transferred event cannot arrive first.
+                relayRequested[sha256] = new PendingRelay(session.Lease, shown, size, target);
+                try
+                {
+                    await client.RequestPeerRelay(session.Lease, fileId, token);
+                }
+                catch
+                {
+                    relayRequested.Remove(sha256);
+                    throw;
+                }
+                if (!closing) status.Text = $"无法直连接收「{shown}」，已请求对方改由服务端中转…";
+            }
+            finally { peerDownloads.Release(); }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            if (!closing) status.Text = $"接收「{shown}」失败：{error.Message}";
+        }
+        finally
+        {
+            if (!closing && !transferring && pendingUpload is null) transferBar.Visible = false;
+        }
+    }
+
+    /// <summary>Downloads a relayed copy of an offered file into the target chosen for it (resuming its .part).</summary>
+    private async Task FinishRelayedOffer(StreamLease session, string fileId, PendingRelay pending, CancellationToken token)
+    {
+        var meter = new TransferMeter();
+        var progress = new Progress<TransferProgress>(p =>
+        {
+            if (!closing && !transferring) ShowTransferProgress(p, meter, $"「{pending.Name}」");
+        });
+        try
+        {
+            await peerDownloads.WaitAsync(token);
+            try
+            {
+                await client.DownloadSessionFile(session.Lease, fileId, pending.Target, progress: progress, token: token);
+            }
+            finally { peerDownloads.Release(); }
+            if (!closing)
+            {
+                transferLabel.Text = $"已接收「{pending.Name}」";
+                status.Text = $"已通过服务端中转接收并校验「{pending.Name}」，保存至 {pending.Target}";
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            if (!closing) status.Text = $"接收「{pending.Name}」失败：{error.Message}";
+        }
+        finally
+        {
+            if (!closing && !transferring && pendingUpload is null) transferBar.Visible = false;
+        }
+    }
+
     private void ShowTransferProgress(TransferProgress p, TransferMeter meter, string subject)
     {
         transferBar.Visible = true;
@@ -999,7 +1355,7 @@ internal sealed class DeskWindow : Form
         if (p.Total > 0) transferBar.Value = (int)Math.Clamp(p.Done * 1000 / p.Total, 0, 1000);
         string amount = p.Total > 0 ? $"{FormatBytes(p.Done)} / {FormatBytes(p.Total)}" : FormatBytes(p.Done);
         string percent = p.Total > 0 ? $" {p.Done * 100 / p.Total}%" : "";
-        string speed = p.Stage is "正在发送" or "正在接收" && meter.Rate(p.Done) is { } rate and > 0 ? $" · {FormatBytes((long)rate)}/s" : "";
+        string speed = p.Stage is "正在发送" or "正在接收" or "正在直连发送" or "正在直连接收" && meter.Rate(p.Done) is { } rate and > 0 ? $" · {FormatBytes((long)rate)}/s" : "";
         transferLabel.Text = $"{p.Stage}{subject}{percent} · {amount}{speed}";
     }
 
@@ -1510,8 +1866,10 @@ internal sealed class DeskWindow : Form
         if (closing) return;
         ownCode.Text = info.Code;
         pendingHostSession = info.PendingSession;
+        if (activeHostSession?.Lease != info.ActiveSession?.Lease) lock (relayedOffers) relayedOffers.Clear();
         activeHostSession = info.ActiveSession;
         sessionGuard.Update(info.ActiveSession, pushedControls);
+        peerFiles.UpdateSession(info.ActiveSession?.Lease, info.ActiveSession?.Transfer);
 
         if (pendingHostSession is { } pending)
         {
@@ -1828,6 +2186,7 @@ internal sealed class DeskWindow : Form
         if (role is ServiceRole.HostsThisDevice or ServiceRole.OtherDevice)
         {
             streaming.StopHost();
+            peerFiles.Stop();
             localAddress = null;
             localHealth.Text = role == ServiceRole.HostsThisDevice
                 ? "无人值守服务运行中（支持锁屏与 UAC）"
@@ -1876,7 +2235,9 @@ internal sealed class DeskWindow : Form
         };
         if (failure != null) localHealth.Text += " · " + failure;
         RefreshControls();
-        await client.Heartbeat(issue, address, unattended: false, displays: DeskClient.ScreenInventory(), encoders: streaming.Encoders);
+        bool p2pFiles = peerFiles.Ensure(address);
+        await client.Heartbeat(issue, address, unattended: false, displays: DeskClient.ScreenInventory(), encoders: streaming.Encoders,
+            p2pFiles: p2pFiles);
     }
 
     private void UpdateDevices(Device[] latest)
@@ -1989,6 +2350,7 @@ internal sealed class DeskWindow : Form
             adaptCts = new CancellationTokenSource();
             _ = MonitorStream(player, session.Lease, stopStream);
             _ = AdaptStream(session, adaptCts.Token);
+            if (session.Capabilities is not { FileTransfer: false }) _ = WatchSessionFiles(session, adaptCts.Token);
             ShowStreamInfo();
             status.Text = streaming.LastProfile is { } profile && streaming.LastPath is { } path
                 ? $"远控会话已启动 · {StreamProfiles.Describe(profile, path)}"
@@ -2066,6 +2428,8 @@ internal sealed class DeskWindow : Form
             transferCts?.Cancel();
             uploadQueue.Clear();
             pendingUpload = null;
+            relayRequested.Clear();
+            handledOffers.Clear();
             KillQuietly(current);
             if (player is { } other && other != current) KillQuietly(other);
             player = null;

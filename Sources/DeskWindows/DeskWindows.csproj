@@ -17,6 +17,12 @@
     <EmbeddedResource Include="../../assets/desk-remote-mark.png" LogicalName="Desk.Brand.Mark.png" />
     <EmbeddedResource Include="../../assets/DeskRemote.ico" LogicalName="Desk.Brand.Icon.ico" />
   </ItemGroup>
+  <ItemGroup>
+    <!-- Unit tests live in their own project (Tests/DeskWindows.Tests.csproj). -->
+    <Compile Remove="Tests/**" />
+    <None Remove="Tests/**" />
+    <EmbeddedResource Remove="Tests/**" />
+  </ItemGroup>
   <ItemGroup Condition="'$(DeskResourceDirectory)' != ''">
     <EmbeddedResource Include="$(DeskResourceDirectory)/*" LogicalName="Desk.Install.%(Filename)%(Extension)" />
   </ItemGroup>

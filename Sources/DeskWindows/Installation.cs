@@ -338,6 +338,7 @@ internal static class Installation
             } else {
                 New-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -DisplayName 'Desk Remote Streaming UDP' -Program $program -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 | Out-Null
             }
+            {{FileTransferFirewallRule(Environment.ProcessPath)}}
             """;
         var options = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
         {
@@ -388,6 +389,7 @@ internal static class Installation
             } else {
                 New-Service -Name '{{HostService.ServiceName}}' -BinaryPathName {{Quote(binCmd)}} -DisplayName 'Desk Remote Unattended Host' -Description 'Desk Remote 无人值守远控服务（支持开机登录界面、锁屏与 UAC 远程控制）' -StartupType Automatic | Out-Null
             }
+            {{FileTransferFirewallRule(exe)}}
             Start-Service -Name '{{HostService.ServiceName}}'
             """;
 
@@ -411,6 +413,24 @@ internal static class Installation
         {
             throw new InvalidOperationException("已取消管理员授权，未启用无人值守服务。");
         }
+    }
+
+    /// <summary>
+    /// PowerShell that allows inbound TCP 47900 (peer-to-peer session files, <see cref="PeerProtocol.Port"/>) for this
+    /// program, from and to the mesh range only. Without it Windows Firewall drops the controller's direct connection
+    /// and transfers fall back to the server relay.
+    /// </summary>
+    private static string FileTransferFirewallRule(string? program)
+    {
+        if (string.IsNullOrWhiteSpace(program)) return "";
+        string quoted = "'" + program.Replace("'", "''") + "'";
+        return $$"""
+            if (Get-NetFirewallRule -Name 'DeskRemote.Files.TCP' -ErrorAction SilentlyContinue) {
+                Set-NetFirewallRule -Name 'DeskRemote.Files.TCP' -Program {{quoted}} -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -LocalPort {{PeerProtocol.Port}}
+            } else {
+                New-NetFirewallRule -Name 'DeskRemote.Files.TCP' -DisplayName 'Desk Remote File Transfer TCP' -Program {{quoted}} -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort {{PeerProtocol.Port}} | Out-Null
+            }
+            """;
     }
 
     private static Stream Required(string name) => Bundle.GetManifestResourceStream("Desk.Install." + name)
