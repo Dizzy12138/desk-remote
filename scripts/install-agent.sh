@@ -35,10 +35,11 @@ fi
 
 if [[ ${1:-} == --finish-registration ]]; then
     "$destination" finish-registration
-elif [[ ${1:-} == --url && $# -eq 2 ]]; then
-    "$destination" setup-url "$2"
-elif [[ ${1:-} == --rebind-url && $# -eq 2 ]]; then
-    "$destination" setup-url --rebind "$2"
+elif [[ ${1:-} == --url && $# -le 2 ]]; then
+    # The one-time enrollment ticket travels in DESK_SETUP_LINK (visible only to this user), not argv.
+    DESK_SETUP_LINK="${2:-${DESK_SETUP_LINK:-}}" "$destination" setup-url -
+elif [[ ${1:-} == --rebind-url && $# -le 2 ]]; then
+    DESK_SETUP_LINK="${2:-${DESK_SETUP_LINK:-}}" "$destination" setup-url --rebind -
 elif [[ ${1:-} == --managed ]]; then
     "$destination" setup-managed
 elif [[ $# -gt 0 ]]; then
@@ -56,8 +57,11 @@ trap 'rm -f "$temp_plist"' EXIT
 /usr/bin/plutil -insert ProgramArguments.0 -string "$destination" "$temp_plist"
 /usr/bin/plutil -insert ProgramArguments.1 -string run "$temp_plist"
 /usr/bin/plutil -insert RunAtLoad -bool YES "$temp_plist"
-/usr/bin/plutil -insert KeepAlive -bool YES "$temp_plist"
-/usr/bin/plutil -insert ThrottleInterval -integer 10 "$temp_plist"
+# Restart only after a crash or transient failure. `desk-agent run` exits 0 when the device is not registered
+# or its credential was revoked, so launchd does not hammer the server every few seconds.
+/usr/bin/plutil -insert KeepAlive -dictionary "$temp_plist"
+/usr/bin/plutil -insert KeepAlive.SuccessfulExit -bool NO "$temp_plist"
+/usr/bin/plutil -insert ThrottleInterval -integer 30 "$temp_plist"
 /usr/bin/plutil -insert StandardErrorPath -string "$support_dir/agent.log" "$temp_plist"
 /usr/bin/plutil -lint -s "$temp_plist"
 /bin/launchctl enable "$service" >/dev/null 2>&1 || true

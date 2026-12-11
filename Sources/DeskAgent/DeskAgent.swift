@@ -198,7 +198,9 @@ enum DeskAgent {
                 guard arguments.count == 2 || allowRebind else {
                     throw DeskError.response("用法：desk-agent setup-url [--rebind] <deskremote://enroll?...>")
                 }
-                let rawLink = allowRebind ? arguments[2] : arguments[1]
+                let given = allowRebind ? arguments[2] : arguments[1]
+                // "-" reads the link from DESK_SETUP_LINK so the one-time ticket never shows up in `ps`.
+                let rawLink = given == "-" ? (environment["DESK_SETUP_LINK"] ?? "") : given
                 let link = try DeskEnrollmentLink(string: rawLink)
                 guard link.mode != .controller else {
                     throw DeskError.response("此链接用于登记控制端，请在 Desk Remote 应用中打开。")
@@ -246,6 +248,9 @@ enum DeskAgent {
             }
         } catch {
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
+            // The LaunchAgent restarts `run` only after a failing exit. Errors that a restart cannot fix
+            // (not registered, credential revoked) exit 0 so launchd stops; re-registration restarts the agent.
+            if CommandLine.arguments.dropFirst().first == "run", isPermanentRunFailure(error) { exit(0) }
             exit(1)
         }
     }
@@ -464,6 +469,13 @@ enum DeskAgent {
             unattended: geteuid() == 0,
             displays: enumerateDisplays()
         )
+    }
+
+    private static func isPermanentRunFailure(_ error: any Error) -> Bool {
+        if !FileManager.default.fileExists(atPath: stateFile.path) { return true }
+        if (try? load())?.isRegistered == false { return true }
+        if case DeskError.unauthorized = error { return true }
+        return false
     }
 
     private static func monitor(state: AgentState, api: DeskAPI) async throws {

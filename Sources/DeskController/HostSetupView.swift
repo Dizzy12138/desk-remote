@@ -290,11 +290,11 @@ struct HostSetupView: View {
     }
 
     static func enrollWithURL(_ link: String) async throws -> String {
-        try await runInstaller(arguments: ["--url", link])
+        try await runInstaller(arguments: ["--url"], environment: ["DESK_SETUP_LINK": link])
     }
 
     static func rebindWithURL(_ link: String) async throws -> String {
-        try await runInstaller(arguments: ["--rebind-url", link])
+        try await runInstaller(arguments: ["--rebind-url"], environment: ["DESK_SETUP_LINK": link])
     }
 
     static func enrollManaged() async throws -> String {
@@ -324,13 +324,14 @@ struct HostSetupView: View {
         return (try? DeskAPI(server: server)) == nil ? nil : server
     }
 
-    private static func runInstaller(arguments: [String]) async throws -> String {
+    /// `environment` carries secrets such as the one-time enrollment link, which must not appear in argv.
+    private static func runInstaller(arguments: [String], environment extra: [String: String] = [:]) async throws -> String {
         guard let script = Bundle.main.url(forResource: "install-agent", withExtension: "sh") else {
             throw DeskError.response("当前构建缺少安装脚本，请打开打包后的应用。")
         }
         let agent = try bundledAgent()
         let output = try await run(executable: URL(fileURLWithPath: "/bin/bash"), arguments: [script.path] + arguments,
-                                   environment: ["DESK_AGENT_BINARY": agent.path])
+                                   environment: extra.merging(["DESK_AGENT_BINARY": agent.path]) { _, new in new })
         let message = String(decoding: output, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         return message.isEmpty ? "设备已注册。" : message
     }
