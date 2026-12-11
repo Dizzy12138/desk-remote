@@ -325,6 +325,8 @@ private struct ControllerView: View {
     @AppStorage("streamQuality") private var quality = StreamQuality.auto
 
     private static let accent = Color(red: 35 / 255, green: 87 / 255, blue: 222 / 255)
+    /// Short git commit stamped into Info.plist by scripts/build-mac.sh (absent in `swift run` builds).
+    private static let buildCommit = Bundle.main.object(forInfoDictionaryKey: "DeskBuildCommit") as? String
 
     var body: some View {
         VStack(spacing: 0) {
@@ -514,7 +516,8 @@ private struct ControllerView: View {
             .frame(width: 34, height: 34)
             .accessibilityHidden(true)
             Text("Desk Remote").font(.system(size: 19, weight: .semibold))
-            Text("v\(DeskClientInfo.version)").font(.caption).foregroundStyle(.secondary)
+            Text("v\(DeskClientInfo.version)\(Self.buildCommit.map { " (\($0))" } ?? "")").font(.caption).foregroundStyle(.secondary)
+                .help("构建提交；用于确认正在运行的是哪一次构建")
             Spacer()
             if model.settings != nil {
                 Picker("画质", selection: $quality) {

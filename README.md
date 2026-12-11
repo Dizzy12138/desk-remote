@@ -243,7 +243,7 @@ DESK_DEFAULT_SERVER='https://desk.example.org' scripts/build-mac.sh
 
 以下流程适用于旧版或未预置安装票据的客户端。
 
-**从客户端开始。** 在 Desk Remote 的「连接设置」里填管理地址，点「创建控制端密钥」。应用会打开网页后台并带入八位审批码。管理员登录后点「查看申请」，核对终端名称并批准。客户端会检测到批准，自动连接并把密钥保存到该 Mac 的钥匙串。申请有效期十分钟。
+**从客户端开始。** 在 Desk Remote 的「连接设置」里填管理地址，点「创建控制端密钥」。应用会打开网页后台并带入八位审批码。管理员登录后点「查看申请」，核对终端名称并批准。客户端会检测到批准，自动连接，并把密钥保存在该 Mac 的本地文件 `~/Library/Application Support/DeskRemote/controller.json` 中（仅本人可读写，不使用钥匙串）。申请有效期十分钟。
 
 **从网页后台开始。** 点「创建控制端」，再点「下载控制端配置」。在指定的控制端应用里点「导入控制端配置」，选择下载的文件即可连接。该文件包含控制端密钥，只交给对应的操作者。也可以手动输入已有密钥。
 
@@ -294,6 +294,22 @@ node scripts/smoke-agent.mjs ./local/desk-agent
 ```
 
 后两项使用本机回环地址和 PostgreSQL（`DESK_TEST_DATABASE_URL` / `DATABASE_URL`，默认 `postgres://desk:desk@127.0.0.1:5432/desk`），每个测试创建并删除独立的临时数据库，账号需要 `CREATEDB` 权限。代理集成测试需要空闲的本机 47989 端口来模拟 Sunshine。修改接口后运行 `npm run openapi --prefix server` 更新 `server/openapi.json`。
+
+### macOS 反复弹出钥匙串密码框
+
+当前版本的 macOS 客户端不读写钥匙串，不会弹出"想要使用钥匙串中的 DeskRemote.Controller"。如果仍然看到这个弹窗，说明正在运行旧版本（1.0 早期构建）：
+
+1. 打开 Desk Remote，查看标题旁的版本号。从 `scripts/build-mac.sh` 构建的应用会在括号里显示构建提交，例如 `v1.0.0 (d5a37b7)`。没有显示提交号，或提交号不是最新的，就说明运行的是旧版本。
+2. 查找并删除旧的应用副本，只保留新构建的那个：
+   ```bash
+   mdfind "kMDItemCFBundleIdentifier == 'com.deskremote.app'"
+   ```
+3. 删除旧版本留下的钥匙串项。删除时可能需要最后输入一次登录密码，之后不会再出现：
+   ```bash
+   security delete-generic-password -s DeskRemote.Controller -a operator
+   ```
+
+`scripts/build-mac.sh` 在构建时会检查产物，如果其中仍引用这个旧钥匙串项，构建会直接失败。
 
 ## 试点范围
 

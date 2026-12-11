@@ -78,7 +78,19 @@ fi
 if [[ -n "${DESK_SPARKLE_PUBLIC_KEY:-}" ]]; then
     /usr/bin/plutil -insert SUPublicEDKey -string "$DESK_SPARKLE_PUBLIC_KEY" "$info"
 fi
+commit="$(git rev-parse --short HEAD 2>/dev/null || true)"
+if [[ -n "$commit" ]]; then
+    /usr/bin/plutil -insert DeskBuildCommit -string "$commit" "$info"
+fi
 /usr/bin/plutil -lint "$info"
+# The legacy login Keychain prompts for the user's password after every ad-hoc rebuild; secrets live in
+# 0600 files instead (#15). Refuse to ship a binary that still reads the old Keychain item.
+for binary in "$bundle/Contents/MacOS/DeskController" "$bundle/Contents/Resources/desk-agent"; do
+    if /usr/bin/grep -aq 'DeskRemote.Controller' "$binary"; then
+        printf '%s\n' "$binary 仍引用旧钥匙串项 DeskRemote.Controller，已停止构建。" >&2
+        exit 1
+    fi
+done
 sign_identity="${DESK_CODESIGN_IDENTITY:--}"
 if [[ "$sign_identity" == "-" ]]; then
     /usr/bin/codesign --force --sign - "$bundle/Contents/Resources/desk-agent"
