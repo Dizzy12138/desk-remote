@@ -82,19 +82,35 @@ internal static class StreamLifecycle
 
     internal static async Task<NetworkPath> Prepare(string? state, string? pin,
         Func<bool, Task<NetworkPath>> probe, Func<Task<bool>> list, Func<string, CancellationToken, Task> pair,
-        Func<Task> complete, CancellationToken token, Func<PlaybackIdentity>? identity = null)
+        Func<Task> complete, CancellationToken token, Func<PlaybackIdentity>? identity = null,
+        ConnectTimeline? timeline = null)
     {
         if (state != "active") throw new InvalidDataException("会话未获授权或已结束。");
         if (pin is not null && (pin.Length != 4 || !pin.All(char.IsAsciiDigit)))
             throw new InvalidDataException("配对信息无效，请重新连接。");
 
         token.ThrowIfCancellationRequested();
-        var path = await probe(true);
-        token.ThrowIfCancellationRequested();
-        path.RequireDirect();
+        var probing = probe(true);
         // A freshly seeded INI contains no Moonlight credentials. In every other case,
         // including an unreadable or unfamiliar profile, first try the existing identity.
-        bool paired = (pin is null || identity?.Invoke() != PlaybackIdentity.Fresh) && await list();
+        // The read-only list overlaps the first direct check: it cannot pair or stream, the managed tunnel drops
+        // relayed traffic, and its answer is only used once the path is confirmed direct. A PIN is never sent
+        // before that confirmation.
+        Task<bool>? listing = pin is null || identity?.Invoke() != PlaybackIdentity.Fresh ? list() : null;
+        NetworkPath path;
+        try
+        {
+            path = await probing;
+            token.ThrowIfCancellationRequested();
+            path.RequireDirect();
+        }
+        catch
+        {
+            listing?.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
+            throw;
+        }
+        timeline?.Mark("direct");
+        bool paired = listing is not null && await listing;
         token.ThrowIfCancellationRequested();
         if (!paired)
         {
@@ -102,6 +118,8 @@ internal static class StreamLifecycle
             if (!await AwaitDesktop(ct => pair(pin, ct), list, identity, token))
                 throw new InvalidOperationException("自动配对失败，请检查远端串流服务后重试。");
         }
+        timeline?.Note("pairing", paired ? "skipped" : "pin");
+        timeline?.Mark("paired");
         token.ThrowIfCancellationRequested();
         if (pin is not null) await complete();
         token.ThrowIfCancellationRequested();
@@ -110,6 +128,8 @@ internal static class StreamLifecycle
         path.RequireDirect();
         return path;
     }
+
+    private static readonly TimeSpan PairingCheck = TimeSpan.FromMilliseconds(250);
 
     // The pair GUI can wait indefinitely for someone to dismiss its success dialog.
     // Only a fresh, authenticated list from the same profile can prove the host is ready.
@@ -120,15 +140,19 @@ internal static class StreamLifecycle
         Task dialog = pair(stopPair.Token);
         try
         {
-            for (int seconds = 1; !dialog.IsCompleted; seconds = Math.Min(seconds + 1, 3))
+            // Reading the identity is a local file check, so wait for it in short steps. Each list is a whole
+            // player process, so space those at a fixed second rather than a growing back-off.
+            var interval = PairingCheck;
+            while (!dialog.IsCompleted)
             {
-                var delay = Task.Delay(TimeSpan.FromSeconds(seconds), stopPair.Token);
+                var delay = Task.Delay(interval, stopPair.Token);
                 if (await Task.WhenAny(dialog, delay) == dialog) break;
                 token.ThrowIfCancellationRequested();
                 // A concurrent list would create a second identity if pair hasn't saved its keys yet.
-                if (identity is not null && identity() != PlaybackIdentity.Saved) continue;
+                if (identity is not null && identity() != PlaybackIdentity.Saved) { interval = PairingCheck; continue; }
                 if (await list()) return true;
                 token.ThrowIfCancellationRequested();
+                interval = TimeSpan.FromSeconds(1);
             }
         }
         finally
