@@ -27,6 +27,9 @@ assert version == ET.parse(root / 'Sources/DeskWindows/DeskWindows.csproj').find
 network_group = package.find('{*}ComponentGroup[@Id="NetworkDaemon"]')
 shortcut = package.find('.//{*}File[@Id="DeskRemoteExe"]/{*}Shortcut[@Id="StartMenuShortcut"]')
 assert shortcut is not None and shortcut.get('Advertise') == 'yes'
+icon = package.find('{*}Icon[@Id="' + shortcut.get('Icon') + '"]')
+assert icon is not None and icon.get('Id').endswith('.exe')
+assert icon.get('SourceFile') == package.find('.//{*}File[@Id="DeskRemoteExe"]').get('Source')
 network_keys = set()
 for component in network_group.findall('{*}Component'):
     files = component.findall('{*}File')

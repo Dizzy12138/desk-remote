@@ -25,8 +25,8 @@
     <util:CloseApplication Id="CloseDeskRemoteClient" Target="Desk Remote.exe" EndSessionMessage="yes"
                            CloseMessage="no" RebootPrompt="no" Timeout="15" />
 
-    <Icon Id="DeskRemoteIcon" SourceFile="$(var.RepoRoot)\assets\DeskRemote.ico" />
-    <Property Id="ARPPRODUCTICON" Value="DeskRemoteIcon" />
+    <Icon Id="DeskRemoteIcon.exe" SourceFile="$(var.StageDir)\Desk Remote.exe" />
+    <Property Id="ARPPRODUCTICON" Value="DeskRemoteIcon.exe" />
 
     <!-- Enterprise deployment properties: msiexec /i DeskRemote.msi SERVER="https://..." TICKET="..." MODE="deploy" /qn -->
     <Property Id="SERVER" Secure="yes" />
@@ -108,7 +108,7 @@
             Directory="ApplicationProgramsFolder"
             Name="Desk Remote"
             WorkingDirectory="INSTALLFOLDER"
-            Icon="DeskRemoteIcon"
+            Icon="DeskRemoteIcon.exe"
             Advertise="yes" />
         </File>
         <RemoveFolder Id="CleanStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
