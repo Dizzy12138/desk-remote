@@ -4,6 +4,8 @@
     Manufacturer="Desk Remote"
     Version="$(var.ProductVersion)"
     UpgradeCode="8F4E2B61-9A34-4D17-B5C8-71E02F94D3A1"
+    Language="2052"
+    Codepage="936"
     Scope="perMachine"
     InstallerVersion="500"
     Compressed="yes">

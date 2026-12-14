@@ -15,6 +15,10 @@ args.add_argument('--build', action='store_true')
 build = args.parse_args().build
 doc = ET.parse(installer / 'DeskRemote.wxs')
 package = doc.find('{*}Package')
+assert package.get('Language') == '2052' and package.get('Codepage') == '936'
+for node in package.iter():
+    for value in node.attrib.values():
+        value.encode('cp936')
 assert package.get('Scope') == 'perMachine'
 version = ET.parse(project).findtext('PropertyGroup/ProductVersion')
 assert version == ET.parse(root / 'Sources/DeskWindows/DeskWindows.csproj').findtext('PropertyGroup/Version')
