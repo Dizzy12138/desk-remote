@@ -8,7 +8,13 @@ go="${DESK_GO:-go}"
 version=v1.106.4
 case "$target" in
   windows) output="${DESK_WINDOWS_NETWORK_DIR:-$PWD/local/direct-win}"; export GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ;;
-  macos) output="${DESK_MAC_NETWORK_DIR:-$PWD/local/direct-mac}"; export CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=14.0 ;;
+  macos)
+    output="${DESK_MAC_NETWORK_DIR:-$PWD/local/direct-mac}"
+    export CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=14.0
+    # Include the deployment target in Go's cgo cache key as well as the link.
+    export CGO_CFLAGS="${CGO_CFLAGS:--O2 -g} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+    export CGO_LDFLAGS="${CGO_LDFLAGS:--O2 -g} -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
+    ;;
   *) exit 2 ;;
 esac
 mkdir -p "$output"

@@ -60,11 +60,17 @@ for arch in "${archs[@]}"; do
 done
 products="$(mktemp -d "${TMPDIR:-/tmp}/desk-mac-products.XXXXXX")"
 trap 'rm -rf "$products"' EXIT
+# Product-specific builds can reuse a SwiftPM plan containing only the
+# previous product. Build both executables together, once per architecture.
+bins=()
+for arch in "${archs[@]}"; do
+    swift build --arch "$arch" "$@"
+    bins+=("$(swift build --arch "$arch" --show-bin-path "$@")")
+done
 for product in DeskController desk-agent; do
     slices=()
-    for arch in "${archs[@]}"; do
-        swift build --arch "$arch" --product "$product" "$@"
-        slices+=("$(swift build --arch "$arch" --show-bin-path "$@")/$product")
+    for bin in "${bins[@]}"; do
+        slices+=("$bin/$product")
     done
     if (( ${#slices[@]} == 1 )); then
         cp "${slices[0]}" "$products/$product"

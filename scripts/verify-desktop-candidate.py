@@ -100,7 +100,11 @@ def check_pkg(path, work, expected_version):
     require(b'com.deskremote.agent' in (app / 'Contents/MacOS/DeskController').read_bytes(),
             '缺少前台旧身份恢复界面')
     tools = expanded / 'DeskNetwork.pkg/Payload/PrivilegedHelperTools'
-    direct = ROOT / 'local/direct-mac'
+    direct = Path(os.environ.get('DESK_MAC_NETWORK_DIR') or ROOT / 'local/direct-mac')
+    for binary in (app / 'Contents/MacOS/DeskController', resources / 'desk-agent',
+                   resources / 'Vendor/Moonlight.app/Contents/MacOS/Moonlight',
+                   tools / 'local.deskremote.tailscale', tools / 'local.deskremote.tailscaled'):
+        subprocess.run(['/usr/bin/lipo', binary, '-verify_arch', 'arm64', 'x86_64'], check=True)
     verify_network(direct, 'macos')
     for name in ('tailscale', 'tailscaled', 'maintenance', 'operator'):
         expected = direct / name if name.startswith('tailscale') else hooks / 'network-package' / (name + '.sh')
