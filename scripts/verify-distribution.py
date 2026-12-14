@@ -38,7 +38,7 @@ MAC_APPS = {
 MAC_DOWNLOADS = {
     "Moonlight": ("https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/Moonlight-6.2.0.dmg",
                   "43617e5210d53968fcfb4a46526d1625a9056c6fe97e731673c31193dae776fc"),
-    "Sunshine": ("https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg",
+    "Sunshine": ("https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg",
                  "795f03a389c5726f9a7b15f501dc1ddf204b442cae565859ac83aae027a9e07c"),
 }
 

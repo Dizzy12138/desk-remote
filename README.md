@@ -80,13 +80,14 @@ curl -sX POST https://desk.example.org/v1/platform/organizations \
 ### 套餐配额、自助试用、计费对接与合规（H5）
 
 - **零人工自助试用开通**：登录页支持「免费开通 14 天企业试用」（`POST /v1/public/signup` → 邮件一次性链接 `#verify-signup=<token>` → 自动开通 `trial` 套餐并直登后台生成设备登记链接）。
+- **个人免费版**：桌面客户端内直接注册（`POST /v1/auth/direct/register`）的个人空间使用 `personal` 套餐（5 设备 / 1 成员 / 2 并发会话），永不过期，不在公开价目表中列出。
 - **套餐、配额与宽限期保护**：内置 `trial`（14 天试用 + 3 天宽限期，10 设备 / 5 成员 / 3 并发会话）、`starter`、`business`、`enterprise` 与 `standard` 套餐，按套餐与组织级覆盖强制执行设备数、成员数、并发会话上限及 SSO / 审计导出 / 自定义域名功能开关。**到期进入宽限期（`grace`）时仅提示续费并暂停新设备登记，不中断已有远控连接**；超过宽限期（`expired`）自动回收会话并阻断新建连接。
 - **平台运营台、账单导出与计费 Webhook**：用 `DESK_ADMIN_KEY` 登录 `/admin#platform` 可可视化调整各组织套餐、配额、到期日、Headscale 分片并一键导出月度账单 CSV（`GET /v1/platform/billing/export`）；租户可在「活动记录」一键导出会话与审计 CSV（防公式注入转义）；外部计费系统通过 HMAC-SHA256 签名的幂等接口 `POST /v1/platform/billing/webhooks` 自动同步续费、升降级与停用。
 - **专属域名、状态页与合规文档**：支持 `<slug>.<DESK_BASE_DOMAIN>` 子域与客户自定义域名自动识别组织与 SSO 入口；公开状态页 `/status` 实时展示当前区域组件健康度与备案信息。开源许可证清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)，中国大陆区 ICP / 跨境边界与等保 2.0 技术控制项映射见 [`docs/compliance-cn-icp-mlps.md`](docs/compliance-cn-icp-mlps.md)。
 
 ### 远控、切屏与文件直连
 
-- **Windows 开机无人值守服务**。MSI 默认安装 `DeskRemoteHost` 系统服务，单文件 EXE 可在界面启用。登录前采集、锁屏界面和 UAC 弹窗的远控效果仍需 Windows 真机验收。
+- **Windows 开机无人值守服务**。`DeskRemoteHost` 系统服务按需启用：MSI 传入 `TICKET` 或 `UNATTENDED=1` 时自动启用，单文件 EXE 可在界面启用。单文件 EXE 绑定为被控端后默认开启「用户登录后启动」。登录前采集、锁屏界面和 UAC 弹窗的远控效果仍需 Windows 真机验收。
 - **多显示器识别与会话内实时切屏**：macOS 与 Windows 被控端自动上报显示器列表（分辨率、主副屏标识），控制端（桌面与移动端）可在会话进行中随时通过 `PATCH /v1/sessions/:id/display` 实时切换远端屏幕。
 - **文件直连**。组织允许且会话有效时，两端通过被控设备的组网地址和 TCP 47900 传输文件并校验 SHA-256。未验证对端时终止传输，服务端只记录传输元数据。
 - **移动端工作台**。移动端仍需外部软件，须单独验证兼容性。服务器已关闭剪贴板和文件内容转发。
@@ -177,6 +178,15 @@ Desk Remote 会在专属 Headscale 实例发布设备访问规则。两端自动
 
 先按[直连部署说明](docs/direct-only-1.0.1.md)构建两个平台的网络组件。正式打包前还要设置 `DESK_SOURCE_CONTACT` 和每个串流组件的源码下载地址与 SHA-256。内测构建设置 `DESK_BUILD_MODE=test`。
 
+第三方串流组件不入库，先用脚本从上游下载并按仓库内固定的 SHA-256 校验：
+
+```sh
+scripts/fetch-mac-vendor.sh        # Sunshine / Moonlight → local/vendor（在 Mac 上运行）
+scripts/fetch-windows-vendor.sh    # Sunshine / Moonlight → local/windows-vendor
+```
+
+Mac 默认构建 Apple 芯片 + Intel 通用二进制；本机快速调试可设 `DESK_MAC_ARCHS=arm64`（正式打包会拒绝单架构产物）。安装脚本中的版本号与构建号在打包时由应用的 Info.plist 写入。
+
 **macOS 通用安装包（Developer ID 签名 + Apple 公证）：**
 
 ```sh
@@ -256,7 +266,9 @@ DESK_DEFAULT_SERVER='https://desk.example.org' DESK_BUILD_MODE=test scripts/buil
 
 ## 一台 Mac 和一台 Windows 的双机测试
 
-Windows 10/11 x64 双击 EXE 后确认安装。日常从开始菜单启动，关闭窗口后可从托盘恢复。当前用户登录后启动与开机无人值守是独立设置。Mac 需要 Apple 芯片和 macOS 14 及以上。通过应用程序目录打开 Desk Remote，管理员安装时确认系统授权，接收端按提示授予录屏和辅助功能权限。
+Windows 10/11 x64 双击 EXE 后确认安装。日常从开始菜单启动，关闭窗口后可从托盘恢复。当前用户登录后启动与开机无人值守是独立设置。Mac 需要 macOS 14 及以上，安装包同时支持 Apple 芯片和 Intel；Intel Mac 只能控制其他设备，不能被控（内置串流组件仅有 Apple 芯片版本）。通过应用程序目录打开 Desk Remote，管理员安装时确认系统授权；被控端按提示在「屏幕与系统音频录制」和「辅助功能」中开启 **Sunshine**。同一台 Mac 的其他管理员账户可直接使用，标准账户需由管理员在该账户登录时点一次「修复组件」。
+
+连接只走设备直连，不经服务器中转。直连失败时客户端会自动做一次「网络检测」，说明是 UDP 被屏蔽、对称 NAT 还是没有公网地址，并给出换网络、使用手机热点或请网管放行出站 UDP（41641）与 STUN（UDP 3478）等建议；设置/支持页也可随时手动检测。
 
 ### 同一局域网
 
@@ -268,7 +280,7 @@ scripts/start-lan-pilot.sh
 
 如果网卡为其他名称，把 Mac 的局域网 IP 作为第一个参数。脚本使用 `DATABASE_URL`（默认本机 Docker PostgreSQL）和原管理员密钥，保持 `127.0.0.1:8787` 供已登记的 Mac 使用，并提供 `https://<Mac 局域网 IP>:8843/admin` 给另一台机器。保持终端运行。若系统询问，允许 Headscale 和 Node 接收局域网连接。
 
-1. 安装 Mac 1.0.1 或更新版通用安装包。后台组网和串流组件都在包内。通用安装包没有内置试点证书，管理服务需要受信任的 HTTPS 地址。首次接收远控时允许录屏和辅助功能权限。
+1. 安装 Mac 1.0.1 或更新版通用安装包。后台组网和串流组件都在包内。通用安装包没有内置试点证书，管理服务需要受信任的 HTTPS 地址。首次接收远控时为 Sunshine 开启录屏和辅助功能权限。
 2. 将 Windows 1.0.1 或更新版单文件 EXE 传到另一台电脑并双击。首次按 Desk Remote 引导确认系统授权，程序会安装自己的 Windows 后台组网服务、配置仅组网地址可访问的串流端口，并沿用本机已登记的身份或按内置配置登记。
 3. 先在任一被控端生成连接密码，另一端用其 9 位码连接，再交换方向。第一次建议选 1080p 60 FPS，双向通过后再切换到 4K 60 FPS。
 

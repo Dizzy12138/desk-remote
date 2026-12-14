@@ -36,7 +36,7 @@ Google Maven, then the Gradle Plugin Portal. The Kotlin plugins come from Maven 
 
 | Part | Status |
 | --- | --- |
-| `:core` (API client, models, resumable upload/download, peer-to-peer files with relay fallback, controller event stream, session lifecycle, hysteresis, stream profile selection) | **Verified**: `./gradlew :core:test` runs 79 JUnit 5 tests, all green. The tests use OkHttp MockWebServer to simulate the server and the host's peer-to-peer file endpoint. |
+| `:core` (API client, models, direct peer-to-peer file transfer (no server relay), controller event stream, session lifecycle, hysteresis, stream profile selection) | **Verified**: `./gradlew :core:test` runs 75 JUnit 5 tests, all green. The tests use OkHttp MockWebServer to simulate the server and the host's peer-to-peer file endpoint. |
 | `:app` (Compose UI, EncryptedSharedPreferences with a Keystore-failure fallback, SAF picker, foreground session service, Tailscale/Moonlight hand-off) | **Not compiled or run.** The build environment could not reach `dl.google.com`, which hosts both the Android SDK and the Android Gradle Plugin. The code is written against the AGP 8.7 / Compose BOM 2024.12 / security-crypto 1.1.0-alpha06 APIs, but it has never been built. Expect small compile fixes on the first Android Studio build. |
 | End-to-end against a real server, Tailscale and Moonlight | Not tested. |
 
@@ -65,7 +65,7 @@ The core tests cover:
 - **Hysteresis**: a path change needs two identical probe results in a row. Includes the latency dead band and the
   `StreamAdvisor` decision about when to report.
 - **Stream profiles**: picks the ladder for the measured path and caps it by the phone's limits.
-  - If the phone cannot decode HEVC or AV1, it falls back to H.264 at a higher bitrate, while keeping the relay cap.
+  - If the phone cannot decode HEVC or AV1, it falls back to H.264 at a higher bitrate.
   - Covers stepping down one rung and the display label.
 - **JSON decoding** for sessions (pending, active, no network), devices, capabilities, controls, stream reports,
   upload status, error bodies (`offset`, `organizations`), network tickets and login.
@@ -125,9 +125,8 @@ invalidates the first one. The app returns to the login screen on `CONTROLLER_UN
 - **Uploads also run in the foreground coroutine.** A checkpoint (upload id + content URI) is persisted, so picking
   the same file again in the same session resumes it. WorkManager would make uploads survive process death on their
   own.
-- **Path detection is a heuristic.** Android apps cannot run `tailscale ping`, so `LatencyPathEstimator` guesses the
-  path from the TCP connect latency to Sunshine port 47989: ≥ 80 ms means relay, ≤ 50 ms means direct, with a dead
-  band in between. The result is debounced (two identical probes) before it is reported to `POST /v1/sessions/:id/stream`.
-- **No download UI.** `ResumableDownloader` exists in `:core` and is tested, but the app does not show it yet.
+- **No relay reporting.** Android apps cannot run `tailscale ping`, so the app reports `direct` once, after the first
+  successful TCP connect to Sunshine port 47989, and never reports `relay` (the server ends the session on a relay path).
+  Connect latency only adjusts the quality advice (`LatencyQualityEstimator`).
 - **No client version header.** `X-Desk-Client-Version` is not sent by default, because `/v1/client/version` has no
   Android platform yet and a desktop minimum version would wrongly return 426.

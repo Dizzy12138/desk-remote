@@ -146,6 +146,12 @@ echo "{\"long\":\"x-deskremote-direct-only\",\"daemonLong\":\"${DAEMON_LONG:-x-d
     # An unattended installation at loginwindow defers approval to the first login.
     assert 'service bootstrap' in run(post, FIXTURE_UID='0') and not (state / 'operator.uid').exists()
     assert not access.exists()
+    # The boot job approves the first account that signs in after it.
+    boot = helpers / 'local.deskremote.operator'
+    assert 'operator 501' in run(boot)
+    assert access.read_text() == '501\n' and (state / 'operator.uid').read_text() == '501\n'
+    for name in ('access.uids', 'operator.uid', 'operator.ready'):
+        (state / name).unlink()
     # Access problems never fail the installation itself.
     assert 'operator 5' not in run(post, SET_ERROR='1', FIXTURE_ADMIN='0', OPERATOR_ERROR='1')
     assert not (state / 'operator.ready').exists()
@@ -167,7 +173,11 @@ echo "{\"long\":\"x-deskremote-direct-only\",\"daemonLong\":\"${DAEMON_LONG:-x-d
     assert 'service bootstrap' in run(main, 'repair', DAEMON_LONG='legacy', success=False)
     # The boot job re-applies access and leaves existing approvals alone.
     (state / 'operator.ready').write_text('501\n')
-    run(helpers / 'local.deskremote.operator')
+    run(boot)
+    assert access.read_text() == '501\n502\n503\n504\n'
+    # ...and never approves another account by itself once any account is approved.
+    (state / 'operator.ready').unlink()
+    assert 'operator 5' not in run(boot, FIXTURE_UID='505', FIXTURE_ADMIN='0')
     assert access.read_text() == '501\n502\n503\n504\n'
     # Upgrades from 1.0.1 seed the approved list from the single operator.
     saved = access.read_text()

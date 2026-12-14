@@ -66,7 +66,11 @@ for product in DeskController desk-agent; do
         swift build --arch "$arch" --product "$product" "$@"
         slices+=("$(swift build --arch "$arch" --show-bin-path "$@")/$product")
     done
-    /usr/bin/lipo -create "${slices[@]}" -output "$products/$product"
+    if (( ${#slices[@]} == 1 )); then
+        cp "${slices[0]}" "$products/$product"
+    else
+        /usr/bin/lipo -create "${slices[@]}" -output "$products/$product"
+    fi
     /usr/bin/lipo "$products/$product" -verify_arch "${archs[@]}"
 done
 mkdir -p "$PWD/local" "$bundle/Contents/MacOS" "$bundle/Contents/Resources"

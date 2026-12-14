@@ -316,6 +316,9 @@ final class MobileModel {
     /// Plain Chinese for an error. The direct-only refusals (409 `DIRECT_REQUIRED`, 410 `RELAY_DISABLED`) and
     /// failed direct file transfers get guidance; a bare status line is replaced by readable text.
     nonisolated static func describe(_ error: any Error) -> String {
+        if let deskError = error as? DeskError, case .directPathRequired(let message) = deskError {
+            return message + "\n" + directGuidance
+        }
         guard let deskError = error as? DeskError, case .response(let message, let status) = deskError else {
             return error.localizedDescription
         }

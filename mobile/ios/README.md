@@ -1,6 +1,6 @@
 # Desk Remote 移动控制端（iOS / iPadOS）
 
-SwiftUI 原生控制端，iOS 17 起。它负责登录、设备列表、发起和结束会话、会话控制、剪贴板和文件。画面串流使用 App Store 上的官方 **Moonlight**，私网接入使用官方 **Tailscale** App（填入 Desk Remote 的 Headscale 登录服务器）。
+SwiftUI 原生控制端，iOS 17 起。它负责登录、设备列表、发起和结束会话、会话控制和直连文件传输（本版本不经服务器中转，也不提供剪贴板同步）。画面串流使用 App Store 上的官方 **Moonlight**，私网接入使用官方 **Tailscale** App（填入 Desk Remote 的 Headscale 登录服务器）。
 
 > **未验证**：本目录在没有 Xcode 和 Swift 工具链的环境中编写，**从未编译或在真机上运行过**。第一次构建时可能需要修正编译错误。
 
@@ -33,12 +33,11 @@ open DeskRemoteMobile.xcodeproj
 4. **① 加入私网**：调用 `GET/POST /v1/network/controller`，显示登录服务器和一次性入网密钥，两者都有复制按钮。在 Tailscale 中选择“使用自定义协调服务器”，然后用 Auth Key 登录。
 5. **② 添加电脑**：复制被控电脑的私网 IP，在 Moonlight 中点“+”添加。
 6. **③ 配对**：Moonlight 会显示 4 位 PIN。把 PIN 填入本应用，应用调用 `PUT /v1/sessions/:id/pairing-pin`，被控端自动接受配对。之后点“配对完成”（`POST /v1/sessions/:id/pairing-complete`）。
-7. **④ 开始远控**：打开 Moonlight，选择 Desktop。在应用中选择 Tailscale 显示的连接方式（直连或中继），应用会上报 `POST /v1/sessions/:id/stream`，并显示推荐的分辨率、帧率和码率，供你在 Moonlight 设置中选用。
+7. **④ 开始远控**：打开 Moonlight，选择 Desktop。在应用中确认 Tailscale 显示为直连（本版本不支持中继，直连失败会结束会话并提示排查网络），应用会上报 `POST /v1/sessions/:id/stream`，并显示推荐的分辨率、帧率和码率，供你在 Moonlight 设置中选用。
 8. **会话中**：
    - 应用每 15 秒续期一次（`PATCH /v1/sessions/:id`），同时刷新状态。
-   - 会话控制：隐私屏、屏蔽对方键鼠、断开后锁屏、立即锁屏。是否显示取决于组织策略 `capabilities`。
-   - 发送剪贴板，或拉取远端剪贴板。
-   - 从“文件”App 选取文件发送：分 8 MiB 断点续传，完成后校验 SHA-256。
+   - 会话控制（隐私屏、屏蔽对方键鼠、锁屏）仅在服务端 `capabilities` 开放时显示；当前版本未开放。
+   - 从“文件”App 选取文件，经设备直连发送，完成后校验 SHA-256；直连不可用时提示排查网络，不经服务器中转。
    - 结束会话：`DELETE /v1/sessions/:id`。
 
 ## 已知限制

@@ -793,7 +793,8 @@ private struct ControllerView: View {
                         } else { setReceiving(enabled) }
                     }))
                     .toggleStyle(.switch).controlSize(.small)
-                    .disabled(registering || hostMonitor.actionBusy || hostMonitor.maintaining)
+                    .disabled(registering || hostMonitor.actionBusy || hostMonitor.maintaining ||
+                              (!hostMonitor.receiving && !HostCapability.canHost))
                     .alert("关闭接收并断开当前连接？", isPresented: $confirmingPause) {
                         Button("关闭接收", role: .destructive) { setReceiving(false) }
                         Button("取消", role: .cancel) {}
@@ -801,6 +802,10 @@ private struct ControllerView: View {
                 }
             }
             if let copied { Text(copied).font(.caption).foregroundStyle(Self.accent) }
+            if !HostCapability.canHost {
+                Label(HostCapability.unsupportedHostMessage, systemImage: "cpu")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             if let issue = hostMonitor.monitorIssue {
                 Label(issue, systemImage: "wifi.exclamationmark").foregroundStyle(.orange).font(.callout)
                 Button("重新检查") { Task { await hostMonitor.reload(recheck: true) } }
@@ -847,7 +852,7 @@ private struct ControllerView: View {
                 Button("打开诊断") { panel = .support }
             } else {
                 Text(registering ? "正在登记并获取设备码…" : "本机尚未登记为被控设备").foregroundStyle(.secondary)
-                if !registering {
+                if !registering && HostCapability.canHost {
                     if let deploymentProfile, localDeviceID == nil {
                         Button("重新登记") { Task { await registerLocalDevice(deploymentProfile) } }
                             .buttonStyle(DeskPrimaryButton())
@@ -883,6 +888,8 @@ private struct ControllerView: View {
             Label(detail, systemImage: device.healthReason == nil ? "desktopcomputer" : "exclamationmark.circle")
                 .font(.callout).foregroundStyle(device.healthReason == nil ? Color.secondary : .orange)
         }
+        // A "ready" host can still fail remote input silently when Sunshine lacks Accessibility.
+        HostPermissionChecklist()
         if let reason = device.healthReason {
             if ["capture-permission", "accessibility-permission", "capture", "stream"].contains(reason) {
                 PermissionHelp(reason: reason, model: model, monitor: hostMonitor)

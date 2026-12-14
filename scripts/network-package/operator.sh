@@ -1,5 +1,5 @@
 #!/bin/bash -p
-# shellcheck disable=SC2154 # base and cli come from the sourced maintenance helper.
+# shellcheck disable=SC2154 # base, cli and access come from the sourced maintenance helper.
 # Runs at every boot. Re-applies the approved accounts' socket access and, when
 # the system installer ran at loginwindow (MDM), approves the first account
 # that signs in. launchd retries a failed run (no console user yet) every 15 s.
@@ -16,5 +16,7 @@ for path in "$base" "$base/socket" "$base/state" "$cli" "$base/socket/tailscaled
 done
 [[ -S "$base/socket/tailscaled.sock" ]] || exit 1
 apply_access
-if [[ -s "$base/state/operator.ready" ]]; then exit 0; fi
+# Approve the first signed-in account only on a fresh unattended install.
+# Later accounts need an administrator (installation or 修复组件).
+if [[ -s "$base/state/operator.ready" || -s "$access" ]]; then exit 0; fi
 grant_console_user

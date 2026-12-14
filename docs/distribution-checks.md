@@ -1,6 +1,6 @@
 # 桌面安装包分发核对
 
-适用于 1.0.1 的 Apple Silicon macOS 包和 x64 Windows 包。正式构建使用 [README 中的签名命令](../README.md#1-构建与签名)。`DESK_BUILD_MODE=test` 只供内测，不能作为公开更新包。执行 `python3 -I scripts/test-package-notices.py` 可离线检查失败路径。测试不会签名、公证、安装或上传。
+适用于 1.0.1 起的 macOS 通用（Apple 芯片 + Intel）包和 x64 Windows 包；内置 Sunshine 仅有 Apple 芯片版本，Intel Mac 只作控制端。供应商文件由 `scripts/fetch-mac-vendor.sh`、`scripts/fetch-windows-vendor.sh` 按 `scripts/verify-distribution.py` 中固定的哈希下载校验。正式构建使用 [README 中的签名命令](../README.md#1-构建与签名)。`DESK_BUILD_MODE=test` 只供内测，不能作为公开更新包。执行 `python3 -I scripts/test-package-notices.py` 可离线检查失败路径。测试不会签名、公证、安装或上传。
 
 ## 随包组件
 

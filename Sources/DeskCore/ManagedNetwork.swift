@@ -80,7 +80,14 @@ public enum ManagedNetwork {
         return version.long.hasSuffix("-deskremote-direct-only") && version.daemonLong == version.long
     }
 
+    /// Root-owned 0700 directory. Administrators reach it through a group ACL; standard accounts only
+    /// after an administrator approved them (installation or 修复组件 while that account is signed in).
+    static let socketDirectory = "/Library/Application Support/DeskRemoteNetwork/socket"
+
     public static func requireDirectComponents() async throws {
+        if FileManager.default.fileExists(atPath: socketDirectory), access(socketDirectory, X_OK) != 0 {
+            throw DeskError.response("当前 Mac 账户尚未获准使用 Desk Remote 组网服务。请在「帮助与诊断」中点「修复组件」，由管理员授权后即可使用。")
+        }
         guard FileManager.default.isExecutableFile(atPath: executable.path),
               let (status, data) = try? await cli(executable, ["version", "--daemon", "--json"]), status == 0,
               supportsDirectOnly(data) else {

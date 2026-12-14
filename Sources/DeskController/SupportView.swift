@@ -3,6 +3,33 @@ import Darwin
 import DeskCore
 import SwiftUI
 
+/// The bundled Sunshine captures the screen and injects remote input, so macOS lists it, not
+/// Desk Remote, under Screen Recording and Accessibility.
+enum HostPermissions {
+    static var sunshine: URL? {
+        guard let url = Bundle.main.resourceURL?.appending(path: "Vendor/Sunshine.app"),
+              FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
+    /// Deep link into System Settings › Privacy & Security (Privacy_ScreenCapture, Privacy_Accessibility).
+    @MainActor static func open(_ pane: String) {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @MainActor static func revealSunshine() {
+        if let sunshine { NSWorkspace.shared.activateFileViewerSelecting([sunshine]) }
+    }
+
+    /// Key for the one-time checklist, per bundled Sunshine version (TCC keys on the app's identity).
+    static var checklistKey: String {
+        let version = sunshine.flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String }
+        return "hostPermissionChecklist.\(version ?? "unknown")"
+    }
+}
+
 struct PermissionHelp: View {
     let reason: String
     let model: ControllerModel
@@ -11,38 +38,25 @@ struct PermissionHelp: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if reason == "capture-permission" || reason == "accessibility-permission" {
-                let capture = reason == "capture-permission"
-                Text(capture ? "请在屏幕与系统音频录制中开启 Desk Remote。若系统单独列出 Sunshine，请检查内置组件的开关，再返回重新检测。" :
-                        "请在辅助功能中允许 desk-agent 和 Sunshine 控制键盘和鼠标。")
+            if reason == "capture" && !HostCapability.canHost {
+                Text(HostCapability.unsupportedHostMessage)
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Button(capture ? "打开录屏设置" : "打开辅助功能") {
-                    let pane = capture ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
-                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
-                        NSWorkspace.shared.open(url)
-                    }
+            } else if reason == "capture-permission" || reason == "accessibility-permission" {
+                let capture = reason == "capture-permission"
+                Text(capture ? "屏幕由 Desk Remote 内置的串流组件 Sunshine 采集。请在「系统设置 › 隐私与安全性 › 屏幕与系统音频录制」中打开「Sunshine」，再返回重新检测。" :
+                        "远程键盘和鼠标由内置的 Sunshine 执行。请在「系统设置 › 隐私与安全性 › 辅助功能」中打开「Sunshine」，再返回重新检测。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button(capture ? "打开屏幕录制设置" : "打开辅助功能设置") {
+                    HostPermissions.open(capture ? "Privacy_ScreenCapture" : "Privacy_Accessibility")
                 }
-                if capture, Bundle.main.bundleURL.pathExtension == "app" {
-                    Button("在访达中定位 Desk Remote") {
-                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
-                    }
-                }
-                if let helper = Bundle.main.resourceURL?.appending(path: "Vendor/Sunshine.app"),
-                   FileManager.default.fileExists(atPath: helper.path) {
-                    Text(capture ? "列表中没有 Desk Remote？将访达中选中的 Desk Remote 拖入权限列表。" : "列表中没有 Sunshine？将访达中选中的内置组件拖入权限列表。")
+                if HostPermissions.sunshine != nil {
+                    Text("列表中没有 Sunshine？点列表下方的「+」，选择访达中显示的 Sunshine。")
                         .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                    Button("在访达中定位 Sunshine") {
-                        NSWorkspace.shared.activateFileViewerSelecting([helper])
-                    }
+                    Button("在访达中显示 Sunshine") { HostPermissions.revealSunshine() }
                 }
             } else {
                 Text("确认显示器已连接并唤醒，桌面已解锁，然后重新检测。")
                     .font(.callout).foregroundStyle(.secondary)
-            }
-            if reason == "accessibility-permission" {
-                Button("在访达中定位 desk-agent") {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL.applicationSupportDirectory.appending(path: "DeskRemote/desk-agent")])
-                }
             }
             Button(checking ? "正在检测…" : "重新检测串流") {
                 checking = true
@@ -54,6 +68,37 @@ struct PermissionHelp: View {
                     } catch { model.sessionError = error.localizedDescription }
                 }
             }.disabled(checking)
+        }
+    }
+}
+
+/// One-time checklist for hosting. Sunshine asks for Screen Recording itself when it first starts,
+/// but nothing asks for Accessibility, and no process can read another app's Accessibility grant
+/// (the TCC database needs Full Disk Access). Without it remote input fails silently, so name the
+/// exact entries the user will see.
+struct HostPermissionChecklist: View {
+    @AppStorage(HostPermissions.checklistKey) private var done = false
+
+    var body: some View {
+        if !done, HostPermissions.sunshine != nil, HostCapability.canHost {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("首次接收前请确认两项系统权限").font(.callout.weight(.semibold))
+                Text("1. 屏幕与系统音频录制：打开「Sunshine」。首次启动时系统会弹窗询问，选择「打开系统设置」后开启。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Text("2. 辅助功能：打开「Sunshine」，否则对方只能看画面、无法操作键盘鼠标。列表中没有时，点「+」选择访达中显示的 Sunshine。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("屏幕录制") { HostPermissions.open("Privacy_ScreenCapture") }
+                    Button("辅助功能") {
+                        HostPermissions.open("Privacy_Accessibility")
+                        HostPermissions.revealSunshine()
+                    }
+                    Spacer()
+                    Button("已完成") { done = true }.buttonStyle(.borderedProminent)
+                }.controlSize(.small)
+            }
+            .padding(10)
+            .background(Color.orange.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
         }
     }
 }
@@ -84,7 +129,7 @@ private enum Maintenance: String, Identifiable {
         }
         let result = try await MacTools.run(URL(fileURLWithPath: "/usr/bin/osascript"), ["-e", script], timeout: 150)
         guard result.status == 0 else {
-            throw DeskError.response("操作已取消或未完成。请使用首次安装的 Mac 账号重试，必要时覆盖安装最新版。")
+            throw DeskError.response("操作已取消或未完成。请输入任一 Mac 管理员的名称和密码后重试，必要时覆盖安装最新版。")
         }
     }
 }
@@ -97,6 +142,7 @@ struct SupportView: View {
     @State private var checking = false
     @State private var network = "待检查"
     @State private var message: String?
+    @State private var networkCheck = NetworkCheck()
     private var active: Bool {
         model.busy || model.activeLease != nil || monitor.localDevice?.activeSession != nil ||
         monitor.localDevice?.pendingSession != nil || monitor.actionBusy
@@ -115,7 +161,8 @@ struct SupportView: View {
             ("控制账号", model.settings == nil ? "未登录" : (model.monitorError == nil ? "已登录" : "无法获取设备")),
             ("本机登记", registration), ("直连组件", network),
             ("版本检查", model.versionCheckFailed ? "协调服务不可达或响应异常" : (model.updateStatus == nil ? "暂无结果" : "已检查")),
-            ("串流组件", MacTools.application("Moonlight") != nil && MacTools.application("Sunshine") != nil ? "已安装" : "需要检查安装"),
+            ("串流组件", MacTools.application("Moonlight") == nil || MacTools.application("Sunshine") == nil ? "需要检查安装" :
+                (HostCapability.canHost ? "已安装" : "已安装（Intel 机型仅可控制其他设备）")),
             ("接收检测", !monitor.receiving || monitor.localDevice == nil ? "未检测" : (issue ?? "未报告异常")),
             ("当前会话", model.activeLease == nil ? "未发起连接" : model.videoState.label)
         ]
@@ -128,7 +175,9 @@ struct SupportView: View {
         checking = true
         defer { checking = false }
         do { try await ManagedNetwork.requireDirectComponents(); network = "仅直连，服务可用" }
-        catch { network = "组件或服务未就绪" }
+        catch {
+            network = error.localizedDescription.contains("尚未获准") ? "当前账户未获授权，请点「修复组件」" : "组件或服务未就绪"
+        }
         if Task.isCancelled { return }
         await monitor.reload(recheck: true)
         if model.settings != nil { await model.refresh() }
@@ -153,7 +202,7 @@ struct SupportView: View {
                 Button(checking ? "检查中…" : "重新检查") { Task { await check() } }.disabled(checking)
                 Button("复制诊断") {
                     let report = ["Desk Remote \(DeskClientInfo.version)", ProcessInfo.processInfo.operatingSystemVersionString] +
-                        status.map { "\($0.0)  \($0.1)" }
+                        status.map { "\($0.0)  \($0.1)" } + (networkCheck.result.map { ["网络检测", $0.report] } ?? [])
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(report.joined(separator: "\n"), forType: .string)
                     message = "诊断已复制，未包含地址、设备码、账号或密码。"
@@ -163,7 +212,12 @@ struct SupportView: View {
                     PermissionHelp(reason: reason, model: model, monitor: monitor)
                 }
             }
-            Text("两端需使用支持直连的版本。若无法建立点对点连接，请检查两端网络是否允许 UDP，或更换网络重试。不会回退到中继。")
+            GroupBox {
+                NetworkCheckView(check: networkCheck).padding(6)
+            } label: {
+                Text("网络检测")
+            }
+            Text("两端需使用支持直连的版本。若无法建立点对点连接，请在两端分别运行网络检测，或更换网络重试。不会回退到中继。")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let update = model.updateStatus, update.forceUpdate || update.updateAvailable {
                 if let url = model.updateDownloadURL { Link("下载 \(update.latestVersion) 更新", destination: url) }
@@ -182,7 +236,7 @@ struct SupportView: View {
             if !Maintenance.installed {
                 Text("未找到可用的维护工具，请覆盖安装最新通用包。").foregroundStyle(.orange)
             } else {
-                Text(active ? "请先结束远程会话，再修复或卸载。" : "修复会重启专属组网服务。卸载会保留设备身份、设置和下载文件。")
+                Text(active ? "请先结束远程会话，再修复或卸载。" : "修复会重启专属组网服务，并允许当前登录的账户使用它。卸载会保留设备身份、设置和下载文件。")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {
                     Button("修复组件…") { action = .repair }
@@ -201,6 +255,7 @@ struct SupportView: View {
         .disabled(monitor.maintaining)
         .interactiveDismissDisabled(monitor.maintaining)
         .task { await check() }
+        .onDisappear { networkCheck.cancel() }
         .alert(item: $action) { selected in
             let detail = selected == .repair ? "专属组网服务和已启用的登录代理会重启，可能中断连接。" :
                 "会移除本机应用和服务并退出。保留本机账户、设备身份和下载文件，不会删除管理后台的登记。"

@@ -101,3 +101,17 @@ private func netcheckJSON(udp: Bool = true, ipv6: Bool = false, ipv4CanSend: Boo
     #expect(!failed.advice.isEmpty)
     #expect(!failed.report.contains("203.0.113"))
 }
+
+@Test func failedProbeIsReportedAsDirectPathFailure() {
+    let relayed = DeskNetworkPath(direct: false, relay: "DERP(lax)", latencyMs: nil)
+    do {
+        try relayed.requireDirect()
+        Issue.record("A relayed path must not pass")
+    } catch let error as DeskError {
+        #expect(error.isDirectPathFailure)
+    } catch {
+        Issue.record("Unexpected error \(error)")
+    }
+    #expect(!DeskError.response("busy", status: 409).isDirectPathFailure)
+    #expect(DeskError.directPathRequired("未能建立设备直连").localizedDescription == "未能建立设备直连")
+}
