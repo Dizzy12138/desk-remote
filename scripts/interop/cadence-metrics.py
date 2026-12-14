@@ -117,6 +117,23 @@ def summarize(samples, *, playback=False):
     return result
 
 
+def interior(samples, side):
+    """Per-window rows for one side, for long runs such as fps-soak.py.
+
+    Same boundary rule as summarize(): the first and last windows with packets
+    are partial and dropped, interior windows without packets stay in as 0 FPS.
+    Returns [] when fewer than three windows carried video.
+    """
+    rows = sorted((s for s in samples if isinstance(s, dict) and s.get("side") == side),
+                  key=lambda s: s["elapsedMs"])
+    live = [i for i, s in enumerate(rows) if s.get("packets")]
+    if len(live) < 3:
+        return []
+    return [{"intervalMs": s["intervalMs"], "elapsedMs": s["elapsedMs"], "frames": s["frames"],
+             "fps": s["fps"], "maxGapMs": s["maxGapMs"], "packets": s["packets"]}
+            for s in rows[live[0] + 1:live[-1]]]
+
+
 def read(path, *, playback=False):
     try:
         flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)

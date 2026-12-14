@@ -7,15 +7,17 @@ work="$(mktemp -d /private/tmp/desk-controller.XXXXXXXX)"
 trap 'rm -rf -- "$work"' EXIT
 args=()
 if [[ $# -ne 0 ]]; then
-    [[ $# -ge 2 && $# -le 3 && "$2" = /* && -f "$2/pair-once.txt" ]] || exit 2
+    [[ $# -ge 2 && $# -le 4 && "$2" = /* && -f "$2/pair-once.txt" ]] || exit 2
     args=("$1" "$2/pair-once.txt" "$root/local/vendor/Moonlight.app/Contents/MacOS/Moonlight")
     case "$1" in
         --live-loss) [[ $# -eq 2 && ! -e "$2/native-1080p60.ready" ]] || exit 2 ;;
         --live-native)
-            duration="${3:-180}"
-            [[ -f "$2/native-1080p60.ready" && "$duration" =~ ^[1-9][0-9]{1,2}$ ]] || exit 2
+            # Optional fourth argument: the fixed tier for fps-soak.py (the Windows desktop stays native 1080p).
+            duration="${3:-180}" tier="${4:-1080p60}"
+            [[ $# -le 4 && -f "$2/native-1080p60.ready" && "$duration" =~ ^[1-9][0-9]{1,2}$ ]] || exit 2
+            [[ "$tier" =~ ^(1080p60|1440p60|2160p60)$ ]] || exit 2
             (( duration >= 60 && duration <= 420 )) || exit 2
-            args+=("$duration") ;;
+            args+=("$duration" "$tier") ;;
         *) exit 2 ;;
     esac
 fi

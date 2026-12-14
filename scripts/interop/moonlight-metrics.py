@@ -44,7 +44,7 @@ def parse(lines):
     live = global_stats = probe = False
     failure = first = bitrate = None
     for raw in lines:
-        line = raw.decode("utf-8", errors="replace").strip()
+        line = _text(raw)
         if "Test decode" in line or "Renderer '" in line:
             probe = True
         rate = re.search(r"Video bitrate: ([0-9]{1,6}) kbps$", line)
@@ -138,6 +138,70 @@ def parse(lines):
     return {"status": status, **setup, **stats}
 
 
+def _text(raw):
+    return raw.decode("utf-8", errors="replace").strip() if isinstance(raw, bytes) else raw.strip()
+
+
+def segments(lines):
+    """Every video stream in one log, in order, for long runs such as fps-soak.py.
+
+    Each row is parse() of that stream alone, plus numbers only: how many global
+    statistics blocks it printed (a recreated decoder prints one each and the
+    last one covers only the last decoder), live "Rendering frame rate" lines
+    after the first packet (Qt 6.2 prints none unless a build adds them), and
+    "Connection status update" transitions (1 = poor, 0 = okay) with times.
+    """
+    chunks, chunk, stopped = [], [], False
+    for raw in lines:
+        line = _text(raw)
+        if chunk and ("Starting video stream..." in line or stopped and "Video stream is " in line):
+            chunks.append(chunk)
+            chunk, stopped = [], False
+        stopped = stopped or "Stopping video stream..." in line
+        chunk.append(line)
+    chunks.append(chunk)
+    rows = []
+    for chunk in chunks:
+        row = parse(line.encode() for line in chunk)
+        if row["status"] in ("probe_only", "unrecognized"):
+            continue
+        blocks, live, poor = 0, [], []
+        packet = global_stats = False
+        start = end = None
+        for line in chunk:
+            stamp = timestamp(line)
+            if stamp is not None:
+                start = stamp if start is None else start
+                end = stamp
+            if "Received first video packet after " in line:
+                packet = True
+            if "Global video stats" in line:
+                blocks += 1
+                global_stats = True
+            elif "Starting video stream..." in line:
+                global_stats = False
+            status = re.search(r"Connection status update: ([01])$", line)
+            if status and stamp is not None:
+                poor.append([stamp, int(status[1])])
+            rate = re.search(r"Rendering frame rate: " + NUMBER + " FPS$", line)
+            if rate and packet and not global_stats and stamp is not None:
+                live.append([stamp, float(rate[1])])
+        row["statsBlocks"] = blocks
+        if live:
+            row["liveRendering"] = live
+        # A poor period still open at the end of the stream lasts until its last timestamped line.
+        events, total, longest, since = 0, 0.0, 0.0, None
+        for stamp, state in poor + [[end, 0]] if poor else []:
+            if state == 1 and since is None:
+                since, events = stamp, events + 1
+            elif state == 0 and since is not None:
+                span = max(0.0, stamp - since)
+                total, longest, since = total + span, max(longest, span), None
+        row.update(poorEvents=events, poorSeconds=round(total, 3), longestPoorSeconds=round(longest, 3))
+        rows.append(row)
+    return rows
+
+
 def read(path):
     try:
         flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
@@ -149,8 +213,23 @@ def read(path):
     return {"status": "read_error"}
 
 
+def read_segments(path):
+    try:
+        flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+        with os.fdopen(os.open(path, flags), "rb") as file:
+            if stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                return segments(file)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        sys.exit("Pass one or more explicit Moonlight log paths.")
-    for filename in sys.argv[1:]:
-        print(json.dumps(read(filename), separators=(",", ":"), allow_nan=False))
+    every = sys.argv[1:2] == ["--segments"]
+    files = sys.argv[2:] if every else sys.argv[1:]
+    if not files:
+        sys.exit("Pass one or more explicit Moonlight log paths (--segments: one JSON array per path).")
+    for filename in files:
+        value = read_segments(filename) if every else read(filename)
+        print(json.dumps(value if value is not None else {"status": "read_error"},
+                         separators=(",", ":"), allow_nan=False))

@@ -75,9 +75,16 @@ struct ControllerSessionProbe {
             }
         ))
         defer { model.disconnect() }
+        // live-native takes a fixed tier from fps-soak.py (default 1080p60).
+        let tier = scenario == "live-native" ? (env["DESK_TEST_TIER"] ?? "1080p60") : "1080p60"
+        guard let size = ["1080p60": (1920, 1080), "1440p60": (2560, 1440), "2160p60": (3840, 2160)][tier] else {
+            throw Failure("invalid tier")
+        }
+        let quality: StreamQuality = scenario == "adapt-manual" ? .ultra : ultra ? .auto :
+            tier == "2160p60" ? .ultra : tier == "1440p60" ? .high : .standard
         let connecting = ContinuousClock.now
         let connect = Task {
-            await model.connect(code: "123456789", password: "fixture-password", quality: scenario == "adapt-manual" ? .ultra : (ultra ? .auto : .standard))
+            await model.connect(code: "123456789", password: "fixture-password", quality: quality)
         }
         if scenario == "cancel-recovery" {
             try await waitFor({ model.connectionStage?.contains("等待远端") == true }, "missing startup progress")
@@ -136,13 +143,13 @@ struct ControllerSessionProbe {
                 let deadline = started + .seconds(seconds)
                 var next = started
                 while ContinuousClock.now < deadline {
-                    guard let profile = model.activeProfile, profile.width == 1920, profile.height == 1080,
+                    guard let profile = model.activeProfile, profile.width == size.0, profile.height == size.1,
                           profile.fps == 60, model.activePath?.direct == true, model.activeLease == lease,
                           model.sessionError == nil, model.videoState == .packet || model.videoState == .rendering
                     else { throw Failure(model.sessionError ?? "native live session interrupted") }
                     if ContinuousClock.now >= next {
                         let elapsed = (ContinuousClock.now - started).components.seconds
-                        let line = "1080p60 elapsed=\(elapsed)s signal=\(model.videoState.label) loss=\(model.videoLoss)\n"
+                        let line = "\(tier) elapsed=\(elapsed)s signal=\(model.videoState.label) loss=\(model.videoLoss)\n"
                         FileHandle.standardOutput.write(Data(line.utf8))
                         next += .seconds(15)
                     }

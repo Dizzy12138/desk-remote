@@ -262,7 +262,10 @@ def clean_test_players(folder):
             shutil.rmtree(path, ignore_errors=True)
 
 
-def exercise(binary, case, folder, seconds=0):
+TIERS = {"1080p60": (1920, 1080, 12000), "1440p60": (2560, 1440, 25000), "2160p60": (3840, 2160, 50000)}
+
+
+def exercise(binary, case, folder, seconds=0, tier="1080p60"):
     player = folder / ("Moonlight" if case == "resume" else "player")
     live = case in ("live-loss", "live-native")
     if live:
@@ -296,7 +299,8 @@ exec """ + shlex.quote(sys.argv[4]) + ' "$cmd" 127.0.0.1:48989 "$@"\n')
     def watch_video():
         # Keep an open descriptor until the process exits, so the normal player cleanup
         # cannot remove the end-of-stream summary before we read it. Output numbers only.
-        parse = runpy.run_path(str(Path(__file__).with_name("moonlight-metrics.py")))["parse"]
+        metrics = runpy.run_path(str(Path(__file__).with_name("moonlight-metrics.py")))
+        parse = metrics["parse"]
         handles = {}
         seen = set()
         while not server.released.wait(0.3):
@@ -329,6 +333,11 @@ exec """ + shlex.quote(sys.argv[4]) + ' "$cmd" 127.0.0.1:48989 "$@"\n')
                 source.seek(0)
                 summaries.append(parse(source))
                 print("Summary", json.dumps(summaries[-1]), flush=True)
+                if case == "live-native":
+                    # Numbers only, every stream and connection-status change, for fps-soak.py.
+                    source.seek(0)
+                    print("Soak segments", json.dumps(metrics["segments"](source), separators=(",", ":")),
+                          flush=True)
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.key = secrets.token_hex(32)
@@ -366,6 +375,10 @@ exec """ + shlex.quote(sys.argv[4]) + ' "$cmd" 127.0.0.1:48989 "$@"\n')
         if case in ("auto-4k", "sync-4k"):
             server.snapshot["stream"]["quality"] = "auto"
             server.snapshot["stream"]["direct"].update(tier="2160p60", width=3840, height=2160, bitrateKbps=50000)
+        if case == "live-native" and tier != "1080p60":
+            width, height, bitrate = TIERS[tier]
+            server.snapshot["stream"]["quality"] = tier
+            server.snapshot["stream"]["direct"].update(tier=tier, width=width, height=height, bitrateKbps=bitrate)
         if live:
             pin = Path(sys.argv[3])
             if pin.is_symlink() or pin.stat().st_mode & 0o077 or pin.stat().st_uid != os.getuid():
@@ -386,7 +399,7 @@ exec """ + shlex.quote(sys.argv[4]) + ' "$cmd" 127.0.0.1:48989 "$@"\n')
             watcher.start()
         try:
             env = dict(os.environ, TMPDIR=str(folder), HOME=str(folder), CFFIXED_USER_HOME=str(folder),
-                       DESK_TEST_OPERATOR=server.key, DESK_TEST_SECONDS=str(seconds))
+                       DESK_TEST_OPERATOR=server.key, DESK_TEST_SECONDS=str(seconds), DESK_TEST_TIER=tier)
             with subprocess.Popen([binary, str(server.server_port), case], cwd=folder, env=env,
                                   start_new_session=True) as proc:
                 try:
@@ -453,7 +466,7 @@ exec """ + shlex.quote(sys.argv[4]) + ' "$cmd" 127.0.0.1:48989 "$@"\n')
             if case == "live-native":
                 if status != 0:
                     raise RuntimeError("Controller exited before the native measurement completed")
-                result = validate_native(summaries, actual, seconds)
+                result = validate_native(summaries, actual, seconds, tier)
                 print("Native result", json.dumps(result, separators=(",", ":")), flush=True)
                 return
             if (status != 0 or actual[:2] != ["acquire", "pair"] or actual.count("stream") != 2
@@ -482,7 +495,8 @@ def print_timing(folder):
         print("\n".join(timing["report"](summaries)).rstrip(), flush=True)
 
 
-def validate_native(summaries, actions, seconds):
+def validate_native(summaries, actions, seconds, tier="1080p60"):
+    width, height, _ = TIERS[tier]
     if ([a for a in actions if a not in ("renew", "list")] !=
             ["acquire", "pair", "paired", "report", "stream", "quit", "release"] or
             actions.count("renew") < seconds // 30):
@@ -490,12 +504,12 @@ def validate_native(summaries, actions, seconds):
     if len(summaries) != 1:
         raise RuntimeError("Expected a single native playback session")
     row = summaries[0]
-    if ((row.get("configuredWidth"), row.get("configuredHeight"), row.get("targetFps")) != (1920, 1080, 60)
-            or (row.get("width", 1920), row.get("height", 1080)) != (1920, 1080)
+    if ((row.get("configuredWidth"), row.get("configuredHeight"), row.get("targetFps")) != (width, height, 60)
+            or (row.get("width", width), row.get("height", height)) != (width, height)
             or row.get("status") != "ok" or row.get("durationSeconds", 0) < seconds - 1
             or any(row.get(field, 0) <= 0 for field in ("renderingFps", "decodingFps", "incomingFps"))):
-        raise RuntimeError("Missing native 1080p60 rendering evidence or duration")
-    return dict(row, requestedSeconds=seconds, injectedLoss=False, leaseRenewals=actions.count("renew"),
+        raise RuntimeError(f"Missing native {tier} rendering evidence or duration")
+    return dict(row, tier=tier, requestedSeconds=seconds, injectedLoss=False, leaseRenewals=actions.count("renew"),
                 leaseReleased=True, controlPlane="loopback-fixture")
 
 
@@ -510,8 +524,11 @@ def validate_playback(summaries):
 
 if __name__ == "__main__":
     executable = Path(sys.argv[1]).resolve()
-    if len(sys.argv) == 6 and sys.argv[2] == "--live-native":
+    if len(sys.argv) in (6, 7) and sys.argv[2] == "--live-native":
         duration = int(sys.argv[5])
+        tier = sys.argv[6] if len(sys.argv) == 7 else "1080p60"
+        if tier not in TIERS:
+            sys.exit("Unknown tier")
         marker = Path(sys.argv[3]).with_name("native-1080p60.ready")
         original = marker.lstat()
         if (not 60 <= duration <= 420 or not stat.S_ISREG(original.st_mode) or
@@ -520,7 +537,7 @@ if __name__ == "__main__":
             sys.exit("Expected the current private native lab marker and 60–420 seconds")
         try:
             with tempfile.TemporaryDirectory(prefix="live-") as directory:
-                exercise(executable, "live-native", Path(directory), duration)
+                exercise(executable, "live-native", Path(directory), duration, tier)
             # The player and lease are already closed. Let the 5 s sample
             # and 2 s peer heartbeat deliver the final paired window before
             # removing the coordinator marker. Never delay an abort.

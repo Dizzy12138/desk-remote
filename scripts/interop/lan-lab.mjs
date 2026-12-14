@@ -113,6 +113,7 @@ const write = (name, data) => writeFileSync(work + '/' + name, data, { mode: 0o6
 try {
   const binary = resolve(output, 'deskprobe.exe');
   const motion = streaming && readFileSync(new URL('./DeskMotionProbe.cs', import.meta.url));
+  const motionScript = streaming && readFileSync(new URL('./wpf-motion.ps1', import.meta.url));
   const host = (native || lossTest) && readFileSync('local/interop/desk-stream-host.exe');
   const sunshine = (native || lossTest) && readFileSync('local/windows-vendor/Sunshine.zip');
   let ready = false;
@@ -129,9 +130,9 @@ try {
                (req.url === '/host.exe' || req.url === '/sunshine.zip')) {
       res.setHeader('Content-Type', 'application/octet-stream');
       res.end(req.url === '/host.exe' ? host : sunshine);
-    } else if (streaming && ready && req.method === 'GET' && req.url === '/motion.cs') {
+    } else if (streaming && ready && req.method === 'GET' && (req.url === '/motion.cs' || req.url === '/motion.ps1')) {
       res.setHeader('Content-Type', 'text/plain');
-      res.end(motion);
+      res.end(req.url === '/motion.cs' ? motion : motionScript);
     } else res.writeHead(404).end();
   }), 18528);
   console.log('LAN check listening.');
@@ -256,6 +257,7 @@ try {
   }
   if (lossTest) console.log('Controlled loss test only. Host utility SHA-256:', createHash('sha256').update(host).digest('hex'));
   if (streaming) console.log('Motion test source SHA-256:', createHash('sha256').update(motion).digest('hex'));
+  if (streaming) console.log('Motion script SHA-256:', createHash('sha256').update(motionScript).digest('hex'));
   if (streaming) console.log('Stream mode: Windows must explicitly run deskprobe.exe --accept-stream. Ctrl+C closes the lab.');
   console.log('Ready. Verify SHA-256 before running the test on Windows:', createHash('sha256').update(readFileSync(binary)).digest('hex'));
 } catch (e) {
