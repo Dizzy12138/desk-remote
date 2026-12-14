@@ -3,9 +3,9 @@ name: clients
 on:
   push:
     branches: [main]
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
   pull_request:
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
 
 permissions:
   contents: read
@@ -19,6 +19,43 @@ jobs:
         run: |
           swift build
           swift test
+
+  android:
+    # The runner image ships the Android SDK (ANDROID_HOME), so the app module is included and compiled here.
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+      - name: Accept SDK licenses and install the compile platform
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+      - name: Core unit tests
+        run: ./gradlew --no-daemon :core:test
+      - name: Compile and unit-test the app
+        run: ./gradlew --no-daemon -PwithApp=true :app:assembleDebug :app:testDebugUnitTest
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: desk-remote-android-debug
+          path: mobile/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - name: Upload test reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-test-reports
+          path: |
+            mobile/android/core/build/reports/tests
+            mobile/android/app/build/reports
+          if-no-files-found: ignore
 
   windows:
     runs-on: ubuntu-latest
