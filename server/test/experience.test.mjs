@@ -371,4 +371,47 @@ test('mobile web workspace PWA assets and personal mobile controller provisionin
   assert.notEqual(rotated.data.key, provisioned.data.key);
   const oldKeyAttempt = await request('GET', '/v1/devices', provisioned.data.key);
   assert.equal(oldKeyAttempt.status, 401);
+
+  // Per-installation controllers: a second phone or the PWA no longer signs the first one out.
+  const phoneA = await web.call('POST', '/v1/me/mobile-controller', { installationId: 'android-aaaaaaaa', deviceName: 'Pixel 8' });
+  assert.equal(phoneA.status, 200);
+  assert.notEqual(phoneA.data.id, rotated.data.id);
+  assert.equal(phoneA.data.name, '移动端 · Pixel 8');
+  assert.equal(phoneA.data.installationId, 'android-aaaaaaaa');
+  const phoneB = await web.call('POST', '/v1/me/mobile-controller', { installationId: 'ios-bbbbbbbbbbbb' });
+  assert.equal(phoneB.status, 200);
+  assert.notEqual(phoneB.data.id, phoneA.data.id);
+  const legacyAgain = await web.call('POST', '/v1/me/mobile-controller');
+  assert.equal(legacyAgain.status, 200);
+  assert.equal(legacyAgain.data.id, rotated.data.id);
+  for (const key of [phoneA.data.key, phoneB.data.key, legacyAgain.data.key]) {
+    assert.equal((await request('GET', '/v1/devices', key)).status, 200);
+  }
+
+  // Signing in again on phone A reuses its controller and rotates only its key.
+  const phoneAAgain = await web.call('POST', '/v1/me/mobile-controller', { installationId: 'android-aaaaaaaa', deviceName: 'Pixel 8' });
+  assert.equal(phoneAAgain.status, 200);
+  assert.equal(phoneAAgain.data.id, phoneA.data.id);
+  assert.equal((await request('GET', '/v1/devices', phoneA.data.key)).status, 401);
+  assert.equal((await request('GET', '/v1/devices', phoneAAgain.data.key)).status, 200);
+  assert.equal((await request('GET', '/v1/devices', phoneB.data.key)).status, 200);
+  assert.equal((await request('GET', '/v1/devices', legacyAgain.data.key)).status, 200);
+
+  // Concurrent first sign-ins of one installation converge on a single controller.
+  const racing = await Promise.all([1, 2, 3].map(() => web.call('POST', '/v1/me/mobile-controller', { installationId: 'pwa-cccccccc' })));
+  assert.deepEqual(racing.map(result => result.status), [200, 200, 200]);
+  assert.equal(new Set(racing.map(result => result.data.id)).size, 1);
+
+  // Malformed installation ids are rejected with a readable message.
+  const invalid = await web.call('POST', '/v1/me/mobile-controller', { installationId: 'bad id!' });
+  assert.equal(invalid.status, 400);
+  assert.match(invalid.data.message, /安装标识/);
+
+  // An administrator's disable applies to the installation's controller too.
+  const disabled = await request('PATCH', `/v1/admin/controllers/${phoneB.data.id}`, admin, { disabled: true });
+  assert.equal(disabled.status, 200);
+  const blocked = await web.call('POST', '/v1/me/mobile-controller', { installationId: 'ios-bbbbbbbbbbbb' });
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.data.code, 'CONTROLLER_DISABLED');
+  assert.equal((await request('GET', '/v1/devices', phoneAAgain.data.key)).status, 200);
 });

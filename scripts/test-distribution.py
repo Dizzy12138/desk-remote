@@ -87,11 +87,21 @@ with tempfile.TemporaryDirectory(prefix="desk-distribution-") as folder:
         reject(package, expanded, app, network)
     metadata.write_text(valid)
     package(expanded, app, network)
+    # Shipped hooks must be the staged copies with this release written in.
+    stage_hooks = runpy.run_path(str(scripts / "mac-installer/stage-scripts.py"))["stage"]
+    hooks = root / "hooks"
+    for part in ("host-package", "network-package"):
+        stage_hooks(scripts / part, hooks / part, "1.0.1", "1001")
+    reject(package, expanded, app, network, hooks)
+    for pkg, part in (("DeskNetwork.pkg", "network-package"), ("DeskRemoteApp.pkg", "host-package")):
+        shutil.rmtree(expanded / pkg / "Scripts")
+        shutil.copytree(hooks / part, expanded / pkg / "Scripts")
+    package(expanded, app, network, hooks)
     (network / "driver").chmod(0o755)
-    reject(package, expanded, app, network)
+    reject(package, expanded, app, network, hooks)
     (network / "driver").chmod(0o644)
     (expanded / "DeskRemoteApp.pkg/Scripts/postinstall").write_bytes(b"changed")
-    reject(package, expanded, app, network)
+    reject(package, expanded, app, network, hooks)
     for name, (identifier, version, _) in verify["MAC_APPS"].items():
         contents = app / (name + ".app/Contents")
         (contents / "MacOS").mkdir(parents=True)

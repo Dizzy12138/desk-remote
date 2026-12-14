@@ -73,13 +73,18 @@ if [[ -n "${DESK_PKG_OUTPUT:-}" ]]; then
     fi
     mkdir -p "$(dirname "$DESK_PKG_OUTPUT")"
     version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$stage/Contents/Info.plist")"
+    build="$(/usr/bin/plutil -extract CFBundleVersion raw "$stage/Contents/Info.plist")"
+    hooks="$temp_dir/hooks"
+    for part in host-package network-package; do
+        python3 -I scripts/mac-installer/stage-scripts.py "scripts/$part" "$hooks/$part" "$version" "$build"
+    done
     components="$temp_dir/desk-components.plist"
     /usr/bin/pkgbuild --analyze --root "$stage_root" "$components"
     /usr/bin/plutil -replace 0.BundleIsRelocatable -bool NO "$components"
     /usr/bin/plutil -replace 0.BundleHasStrictIdentifier -bool NO "$components"
     /usr/bin/plutil -replace 0.BundleOverwriteAction -string upgrade "$components"
     /usr/bin/pkgbuild --root "$stage_root" --component-plist "$components" --install-location /Applications \
-      --ownership recommended --identifier local.deskremote.app --version "$version" --scripts scripts/host-package "$desk_pkg"
+      --ownership recommended --identifier local.deskremote.app --version "$version" --scripts "$hooks/host-package" "$desk_pkg"
     if [[ -z "$vendor" ]]; then
         mv "$desk_pkg" "$DESK_PKG_OUTPUT"
     else
@@ -92,11 +97,12 @@ if [[ -n "${DESK_PKG_OUTPUT:-}" ]]; then
         /usr/bin/install -m 644 "$network/LICENSE" "$network_root/Application Support/DeskRemoteNetwork/LICENSE"
         /usr/bin/install -m 644 scripts/network-package/local.deskremote.network.plist \
           "$network_root/LaunchDaemons/local.deskremote.network.plist"
-        /usr/bin/install -m 755 scripts/network-package/operator.sh "$network_root/PrivilegedHelperTools/local.deskremote.operator"
+        /usr/bin/install -m 755 "$hooks/network-package/operator.sh" "$network_root/PrivilegedHelperTools/local.deskremote.operator"
+        /usr/bin/install -m 755 "$hooks/network-package/maintenance.sh" "$network_root/PrivilegedHelperTools/local.deskremote.maintenance"
         /usr/bin/install -m 644 scripts/network-package/local.deskremote.operator.plist "$network_root/LaunchDaemons/local.deskremote.operator.plist"
         /usr/bin/plutil -lint "$network_root/LaunchDaemons/local.deskremote.network.plist"
         /usr/bin/pkgbuild --root "$network_root" --install-location /Library --ownership recommended \
-          --identifier local.deskremote.network-agent --version "$version" --scripts scripts/network-package "$network_pkg"
+          --identifier local.deskremote.network-agent --version "$version" --scripts "$hooks/network-package" "$network_pkg"
         /usr/bin/productbuild --synthesize --package "$network_pkg" --package "$desk_pkg" "$temp_dir/Distribution"
         /usr/bin/productbuild --distribution "$temp_dir/Distribution" --package-path "$temp_dir" "$DESK_PKG_OUTPUT"
     fi

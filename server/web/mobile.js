@@ -1,5 +1,6 @@
 const byID = id => document.getElementById(id);
 const STORAGE_KEY = 'desk.mobile.controllerKey';
+const INSTALLATION_KEY = 'desk.mobile.installationId';
 
 let csrfToken = null;
 let controllerKey = sessionStorage.getItem(STORAGE_KEY) || null;
@@ -81,8 +82,23 @@ async function ensureMobileController() {
   await provisionMobileController();
 }
 
+// One controller per browser installation, so signing in on a phone app or another browser does not sign this one out.
+function installationId() {
+  try {
+    let id = localStorage.getItem(INSTALLATION_KEY);
+    if (!id || !/^[A-Za-z0-9._:-]{8,128}$/.test(id)) {
+      id = `pwa-${crypto.randomUUID()}`;
+      localStorage.setItem(INSTALLATION_KEY, id);
+    }
+    return id;
+  } catch {
+    return null;
+  }
+}
+
 async function provisionMobileController() {
-  const provisioned = await webApi('/v1/me/mobile-controller', 'POST');
+  const id = installationId();
+  const provisioned = await webApi('/v1/me/mobile-controller', 'POST', id ? { installationId: id, deviceName: '浏览器' } : undefined);
   controllerKey = provisioned.key;
   sessionStorage.setItem(STORAGE_KEY, controllerKey);
 }

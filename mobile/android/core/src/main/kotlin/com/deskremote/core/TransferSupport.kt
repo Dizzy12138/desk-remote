@@ -4,11 +4,69 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.net.URLDecoder
+import java.io.InputStream
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+
+// Building blocks of the peer-to-peer file transfer (see P2pFileClient and FileTransfers).
+
+/** Something to upload: reopenable at an arbitrary offset (files, Android content URIs). */
+interface UploadSource {
+    val name: String
+    val size: Long
+
+    /** Opens a stream positioned at [offset]. */
+    fun open(offset: Long): InputStream
+}
+
+class FileUploadSource(private val file: File, override val name: String = file.name) : UploadSource {
+    override val size: Long get() = file.length()
+    override fun open(offset: Long): InputStream = FileInputStream(file).also { stream ->
+        if (offset > 0) stream.channel.position(offset)
+    }
+}
+
+/** Skips exactly [count] bytes or throws (InputStream.skip may skip fewer). */
+fun InputStream.skipFully(count: Long) {
+    var remaining = count
+    while (remaining > 0) {
+        val skipped = skip(remaining)
+        if (skipped > 0) {
+            remaining -= skipped
+        } else {
+            if (read() == -1) throw IOException("源文件比预期短")
+            remaining -= 1
+        }
+    }
+}
+
+fun sha256Hex(source: UploadSource, progress: (Long) -> Unit = {}, cancelled: () -> Boolean = { false }): String {
+    val digest = MessageDigest.getInstance("SHA-256")
+    source.open(0).use { input ->
+        val buffer = ByteArray(256 * 1024)
+        var total = 0L
+        while (true) {
+            if (cancelled()) throw CancelledException()
+            val read = input.read(buffer)
+            if (read == -1) break
+            digest.update(buffer, 0, read)
+            total += read
+            progress(total)
+        }
+        if (total != source.size) throw IOException("读取到的文件大小与声明不一致")
+    }
+    return digest.digest().toHex()
+}
+
+internal fun ByteArray.toHex(): String = joinToString("") { "%02x".format(it) }
+
+sealed interface UploadProgress {
+    data class Hashing(val bytes: Long, val total: Long) : UploadProgress
+    data class Sending(val offset: Long, val total: Long) : UploadProgress
+    data class Retrying(val attempt: Int, val delayMs: Long, val cause: Throwable) : UploadProgress
+}
 
 sealed interface DownloadProgress {
     data class Receiving(val bytes: Long, val total: Long?) : DownloadProgress
@@ -16,62 +74,42 @@ sealed interface DownloadProgress {
     data object Verifying : DownloadProgress
 }
 
-/**
- * Resumable download of a session file (`GET /v1/sessions/:id/files/:fileId`):
- * writes to `<target>.part`, resumes with `Range: bytes=<partLength>-` (206 + `Content-Range`), retries with
- * backoff on interruptions, then verifies `X-Desk-SHA256` before renaming to [target].
- */
-class ResumableDownloader(
-    private val api: ControllerApi,
-    private val retry: RetryPolicy = RetryPolicy(),
-    private val sleeper: Sleeper = Sleeper.Real,
-) {
-    fun download(
-        lease: String,
-        fileId: String,
-        target: File,
-        expectedSha256: String? = null,
-        onProgress: (DownloadProgress) -> Unit = {},
-        cancelled: () -> Boolean = { false },
-    ): File = RangedFetcher(retry, sleeper).fetch({ from -> api.openDownload(lease, fileId, from) }, target, expectedSha256, onProgress, cancelled)
+/** Helpers for `<target>.part` files and range headers. */
+object PartFiles {
+    fun partFile(target: File): File = File(target.path + ".part")
 
-    companion object {
-        fun partFile(target: File): File = File(target.path + ".part")
+    /** `bytes 100-199/1000` → (100, 199, 1000). */
+    fun parseContentRange(header: String?): Triple<Long, Long, Long>? {
+        val match = Regex("^bytes (\\d+)-(\\d+)/(\\d+)$").find(header?.trim() ?: return null) ?: return null
+        val (a, b, c) = match.destructured
+        return Triple(a.toLong(), b.toLong(), c.toLong())
+    }
 
-        /** `bytes 100-199/1000` → (100, 199, 1000). */
-        fun parseContentRange(header: String?): Triple<Long, Long, Long>? {
-            val match = Regex("^bytes (\\d+)-(\\d+)/(\\d+)$").find(header?.trim() ?: return null) ?: return null
-            val (a, b, c) = match.destructured
-            return Triple(a.toLong(), b.toLong(), c.toLong())
-        }
+    /** `bytes STAR/1000` (416 response) → 1000. */
+    fun parseTotal(header: String?): Long? {
+        val text = header?.trim() ?: return null
+        return Regex("/(\\d+)$").find(text)?.groupValues?.get(1)?.toLongOrNull()
+    }
 
-        /** `bytes STAR/1000` (416 response) → 1000. */
-        fun parseTotal(header: String?): Long? {
-            val text = header?.trim() ?: return null
-            return Regex("/(\\d+)$").find(text)?.groupValues?.get(1)?.toLongOrNull()
-        }
-
-        fun decodeFileName(header: String?): String? =
-            header?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrNull() }
-
-        fun sha256File(file: File): String {
-            val digest = MessageDigest.getInstance("SHA-256")
-            FileInputStream(file).use { input ->
-                val buffer = ByteArray(256 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read == -1) break
-                    digest.update(buffer, 0, read)
-                }
+    fun sha256File(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buffer = ByteArray(256 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                digest.update(buffer, 0, read)
             }
-            return digest.digest().toHex()
         }
+        return digest.digest().toHex()
     }
 }
 
 /**
- * The ranged-download loop shared by the relay ([ResumableDownloader]) and the mesh ([P2pFileClient]): [open]
- * is called with the number of bytes already in `<target>.part` and must return a 200 / 206 / 416 response.
+ * The ranged-download loop of [P2pFileClient]: [open] is called with the number of bytes already in
+ * `<target>.part` and must return a 200 / 206 / 416 response. Writes to `<target>.part`, resumes with
+ * `Range: bytes=<partLength>-` (206 + `Content-Range`), retries with backoff on interruptions, then verifies
+ * `X-Desk-SHA256` (or the expected hash) before renaming to the target.
  */
 internal class RangedFetcher(
     private val retry: RetryPolicy,
@@ -84,7 +122,7 @@ internal class RangedFetcher(
         onProgress: (DownloadProgress) -> Unit,
         cancelled: () -> Boolean,
     ): File {
-        val part = ResumableDownloader.partFile(target)
+        val part = PartFiles.partFile(target)
         part.parentFile?.mkdirs()
         var failures = 0
         var announcedSha: String? = expectedSha256?.lowercase()
@@ -104,7 +142,7 @@ internal class RangedFetcher(
                     }
                     when (response.code) {
                         416 -> {
-                            val size = ResumableDownloader.parseTotal(response.header("Content-Range"))
+                            val size = PartFiles.parseTotal(response.header("Content-Range"))
                             if (size != null && size == start) {
                                 total = size // the .part file is already complete
                             } else {
@@ -113,7 +151,7 @@ internal class RangedFetcher(
                             }
                         }
                         206 -> {
-                            val range = ResumableDownloader.parseContentRange(response.header("Content-Range"))
+                            val range = PartFiles.parseContentRange(response.header("Content-Range"))
                                 ?: throw IOException("服务器返回了无效的 Content-Range")
                             if (range.first != start) {
                                 throw IOException("服务器返回的续传位置与本地不一致")
@@ -137,7 +175,7 @@ internal class RangedFetcher(
                 onProgress(DownloadProgress.Verifying)
                 val expected = announcedSha
                 if (expected != null) {
-                    val actual = ResumableDownloader.sha256File(part)
+                    val actual = PartFiles.sha256File(part)
                     if (actual != expected) {
                         part.delete()
                         throw ChecksumMismatchException(expected, actual)

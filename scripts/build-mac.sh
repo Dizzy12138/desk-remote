@@ -51,11 +51,27 @@ if [[ "$enroll_on_launch" != 0 && "$enroll_on_launch" != 1 ]] ||
     exit 1
 fi
 
-swift build "$@"
-bin_path="$(swift build --show-bin-path "$@")"
+# Universal by default (Apple silicon and Intel). Build each architecture with
+# SwiftPM's native build system, then merge. DESK_MAC_ARCHS=arm64 gives a
+# faster single-architecture development build; package-mac.sh rejects it.
+read -r -a archs <<< "${DESK_MAC_ARCHS:-arm64 x86_64}"
+for arch in "${archs[@]}"; do
+    case "$arch" in arm64|x86_64) ;; *) echo "DESK_MAC_ARCHS 只能包含 arm64 和 x86_64。" >&2; exit 1 ;; esac
+done
+products="$(mktemp -d "${TMPDIR:-/tmp}/desk-mac-products.XXXXXX")"
+trap 'rm -rf "$products"' EXIT
+for product in DeskController desk-agent; do
+    slices=()
+    for arch in "${archs[@]}"; do
+        swift build --arch "$arch" --product "$product" "$@"
+        slices+=("$(swift build --arch "$arch" --show-bin-path "$@")/$product")
+    done
+    /usr/bin/lipo -create "${slices[@]}" -output "$products/$product"
+    /usr/bin/lipo "$products/$product" -verify_arch "${archs[@]}"
+done
 mkdir -p "$PWD/local" "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
-install -m 755 "$bin_path/DeskController" "$bundle/Contents/MacOS/DeskController"
-install -m 755 "$bin_path/desk-agent" "$bundle/Contents/Resources/desk-agent"
+install -m 755 "$products/DeskController" "$bundle/Contents/MacOS/DeskController"
+install -m 755 "$products/desk-agent" "$bundle/Contents/Resources/desk-agent"
 install -m 755 scripts/install-agent.sh "$bundle/Contents/Resources/install-agent.sh"
 install -m 644 assets/DeskRemote.icns assets/desk-remote-mark.png "$bundle/Contents/Resources/"
 if [[ -n "$profile" ]]; then

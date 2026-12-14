@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { bearer, controllerContext, userContext } from '../auth.mjs';
 import { audit } from '../audit.mjs';
-import { one, transaction } from '../db.mjs';
+import { isUniqueViolation, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { inactiveControls, inspectControllerSession, notifyLeasesRevoked } from '../services/sessions.mjs';
 import { qualityTiers } from '../services/stream.mjs';
@@ -125,36 +125,61 @@ export default async function experienceRoutes(app) {
   }
 
   app.post('/v1/me/mobile-controller', {
+    config: { invalidMessage: '请提供有效的安装标识（8–128 位字母、数字或 ._:-）' },
     schema: {
       tags: ['me'],
       summary: 'Provision or rotate the signed-in user personal Mobile/Web controller identity',
+      description: 'With `installationId` (a random id the app generates once per installation), each phone or browser '
+        + 'gets its own controller and only that installation\'s key is rotated, so signing in elsewhere does not sign this '
+        + 'installation out. Without it (legacy clients), the single shared mobile controller is rotated.',
+      body: {
+        type: ['object', 'null'],
+        additionalProperties: false,
+        properties: {
+          installationId: { type: 'string', pattern: '^[A-Za-z0-9._:-]{8,128}$' },
+          deviceName: { type: 'string', minLength: 1, maxLength: 60 },
+        },
+      },
     },
   }, async request => {
     const context = await userContext(app, request);
+    const installationId = request.body?.installationId ?? null;
+    const deviceName = request.body?.deviceName?.replace(/[\u0000-\u001f\u007f]/g, '').trim() || null;
     const key = token();
     const credentialHash = hash(key);
-    const label = '移动端 Web 控制端';
+    const legacyLabel = '移动端 Web 控制端';
+    const label = installationId && deviceName ? `移动端 · ${deviceName}`.slice(0, 100) : legacyLabel;
     const timestamp = now();
 
-    const id = await transaction(db, async client => {
-      const existing = await one(client, `
-        SELECT id, disabled FROM controllers WHERE user_id = $1 AND org_id = $2 AND name = $3 FOR UPDATE
-      `, [context.userId, context.orgId, label]);
+    const provision = () => transaction(db, async client => {
+      // An installation only ever rotates its own controller. Callers without an installation id keep the
+      // previous behaviour: one shared controller per person, rotated on every sign-in.
+      const existing = installationId
+        ? await one(client, `
+          SELECT id, disabled FROM controllers WHERE user_id = $1 AND org_id = $2 AND installation_id = $3 FOR UPDATE
+        `, [context.userId, context.orgId, installationId])
+        : await one(client, `
+          SELECT id, disabled FROM controllers
+          WHERE user_id = $1 AND org_id = $2 AND name = $3 AND installation_id IS NULL FOR UPDATE
+        `, [context.userId, context.orgId, legacyLabel]);
       if (existing) {
         // Rotating the key must not undo an administrator's decision to disable this controller.
         if (existing.disabled) throw issue(403, 'CONTROLLER_DISABLED', '该移动控制端已被管理员停用，请联系管理员');
-        await client.query('UPDATE controllers SET credential = $1 WHERE id = $2', [credentialHash, existing.id]);
+        await client.query(`
+          UPDATE controllers SET credential = $1, name = CASE WHEN $3::boolean THEN $4 ELSE name END WHERE id = $2
+        `, [credentialHash, existing.id, Boolean(installationId && deviceName), label]);
         await audit(client, timestamp, {
           orgId: context.orgId, actorType: 'user', actorId: context.userId, action: 'controller.mobile-rotate',
-          targetType: 'controller', targetId: existing.id, ip: request.ip, detail: { name: label },
+          targetType: 'controller', targetId: existing.id, ip: request.ip,
+          detail: { name: label, installation: Boolean(installationId) },
         });
         return existing.id;
       }
       const createdId = randomUUID();
       await client.query(`
-        INSERT INTO controllers (id, org_id, user_id, name, credential, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6)
-      `, [createdId, context.orgId, context.userId, label, credentialHash, timestamp]);
+        INSERT INTO controllers (id, org_id, user_id, name, credential, installation_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `, [createdId, context.orgId, context.userId, label, credentialHash, installationId, timestamp]);
       await audit(client, timestamp, {
         orgId: context.orgId,
         actorType: 'user',
@@ -163,12 +188,22 @@ export default async function experienceRoutes(app) {
         targetType: 'controller',
         targetId: createdId,
         ip: request.ip,
+        detail: { name: label, installation: Boolean(installationId) },
       });
       return createdId;
     });
+    let id;
+    try {
+      id = await provision();
+    } catch (error) {
+      // Two first sign-ins of the same installation raced on the unique index: the retry rotates the winner's key.
+      if (!installationId || !isUniqueViolation(error)) throw error;
+      id = await provision();
+    }
     const org = await one(db, 'SELECT network_shard FROM organizations WHERE id = $1', [context.orgId]);
     await app.desk.publishPolicy(org?.network_shard ?? 'default');
-    return { id, name: label, key };
+    const nameRow = await one(db, 'SELECT name FROM controllers WHERE id = $1', [id]);
+    return { id, name: nameRow?.name ?? label, key, installationId };
   });
 
   app.patch('/v1/sessions/:id/display', {

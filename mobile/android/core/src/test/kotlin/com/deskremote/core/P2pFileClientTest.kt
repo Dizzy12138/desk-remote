@@ -80,8 +80,8 @@ class P2pFileClientTest {
     @Test
     fun `interrupted upload asks HEAD for the offset and resumes, 1 s then 3 s apart`() {
         val bytes = randomBytes(5_000)
-        peer.putFaults[1] = FakeUploadServer.Fault.Interrupt(keep = 1_200)
-        peer.putFaults[2] = FakeUploadServer.Fault.Status(503)
+        peer.putFaults[1] = PeerFault.Interrupt(keep = 1_200)
+        peer.putFaults[2] = PeerFault.Status(503)
         val result = client().upload(P2P_FILE_ID, source(bytes), sha256(bytes))
 
         assertTrue(result.complete)
@@ -94,9 +94,9 @@ class P2pFileClientTest {
     @Test
     fun `gives up after two retries`() {
         val bytes = randomBytes(2_000)
-        peer.putFaults[1] = FakeUploadServer.Fault.Status(503)
-        peer.putFaults[2] = FakeUploadServer.Fault.Status(503)
-        peer.putFaults[3] = FakeUploadServer.Fault.Status(503)
+        peer.putFaults[1] = PeerFault.Status(503)
+        peer.putFaults[2] = PeerFault.Status(503)
+        peer.putFaults[3] = PeerFault.Status(503)
         val error = assertFailsWith<DeskApiException> { client().upload(P2P_FILE_ID, source(bytes), sha256(bytes)) }
         assertEquals(503, error.status)
         assertEquals(3, peer.putOffsets.size)
@@ -137,7 +137,7 @@ class P2pFileClientTest {
         val file = client().download(P2P_FILE_ID, target, sha256(bytes))
 
         assertContentEquals(bytes, file.readBytes())
-        assertFalse(ResumableDownloader.partFile(target).exists())
+        assertFalse(PartFiles.partFile(target).exists())
         assertEquals(listOf(null, "bytes=20000-"), peer.ranges.toList())
         assertEquals(listOf(1_000L), sleeper.delays.toList())
     }
@@ -149,7 +149,7 @@ class P2pFileClientTest {
         val target = File(dir, "x.bin")
         assertFailsWith<ChecksumMismatchException> { client().download(P2P_FILE_ID, target, "a".repeat(64)) }
         assertFalse(target.exists())
-        assertFalse(ResumableDownloader.partFile(target).exists())
+        assertFalse(PartFiles.partFile(target).exists())
     }
 
     @Test

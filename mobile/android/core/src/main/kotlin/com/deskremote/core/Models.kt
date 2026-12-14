@@ -60,9 +60,19 @@ data class LoginResult(
 @Serializable
 data class OrganizationChoice(val slug: String, val name: String = "")
 
-/** `POST /v1/me/mobile-controller`: the signed-in person's personal controller key (rotated on every call). */
+/**
+ * Body of `POST /v1/me/mobile-controller`. [installationId] is generated once per app installation, so each phone
+ * has its own controller and signing in on another phone (or the web) does not sign this one out.
+ */
 @Serializable
-data class MobileController(val id: String, val name: String = "", val key: String)
+data class MobileControllerRequest(val installationId: String? = null, val deviceName: String? = null)
+
+/**
+ * `POST /v1/me/mobile-controller`: this installation's personal controller key (rotated on every call for the same
+ * installation; other installations keep theirs).
+ */
+@Serializable
+data class MobileController(val id: String, val name: String = "", val key: String, val installationId: String? = null)
 
 // ---------------------------------------------------------------- devices and sessions
 
@@ -94,16 +104,25 @@ data class Device(
     val isReady: Boolean get() = status == "ready"
 }
 
-/** What the organization allows in a session. */
+/**
+ * What this session supports. Sessions are direct-only (`directOnly: true`, `relayAllowed: false`): the server
+ * never relays the clipboard or files, and this release advertises no privacy screen, input blocking or locking.
+ */
 @Serializable
 data class Capabilities(
+    val directOnly: Boolean = true,
+    val relayAllowed: Boolean = false,
     val clipboard: Boolean = false,
     val fileTransfer: Boolean = false,
     val maxFileTransferMb: Long = 50,
     val privacyScreen: Boolean = false,
+    val blockInput: Boolean = false,
     val remoteLock: Boolean = false,
-    val resumableUpload: Boolean = false,
-)
+    val lockOnEnd: Boolean = false,
+) {
+    /** Any host-side session control (privacy screen, input blocking, locking) is available. */
+    val anyControl: Boolean get() = privacyScreen || blockInput || remoteLock || lockOnEnd
+}
 
 /** Host-side session controls; the server always returns all three. */
 @Serializable
@@ -136,20 +155,22 @@ data class StreamProfile(
 @Serializable
 data class StreamSize(val width: Int = 1920, val height: Int = 1080)
 
+/** The server's profile ladder. Its `relay` ladder is always empty (direct-only) and is not read. */
 @Serializable
 data class StreamLadder(
     val direct: List<StreamProfile> = emptyList(),
-    val relay: List<StreamProfile> = emptyList(),
 )
 
-/** Server stream negotiation (`server/src/services/stream.mjs`). */
+/**
+ * Server stream negotiation (`server/src/services/stream.mjs`). The server still sends a zero-value `relay`
+ * placeholder for old decoders; it is ignored.
+ */
 @Serializable
 data class StreamNegotiation(
     val quality: String = "auto",
     val codec: String = "h264",
     val source: StreamSize = StreamSize(),
     val direct: StreamProfile,
-    val relay: StreamProfile,
     val ladder: StreamLadder = StreamLadder(),
 )
 
@@ -173,7 +194,7 @@ data class SessionState(
     val stream: StreamNegotiation? = null,
     val controls: Controls? = null,
     val streamPath: String? = null,
-    /** Peer-to-peer file endpoint on the host's mesh address; `null` = relay only. */
+    /** Peer-to-peer file endpoint on the host's mesh address; `null` = no file transfer in this session. */
     val p2p: P2pEndpoint? = null,
 ) {
     val isActive: Boolean get() = state == "active"
@@ -211,50 +232,6 @@ data class StreamReportResult(
     val stream: StreamNegotiation,
 )
 
-@Serializable
-data class ClipboardState(
-    val sequence: Long = 0,
-    val text: String? = null,
-    val direction: String? = null,
-    val updatedAt: Long? = null,
-    val unchanged: Boolean = false,
-)
-
-@Serializable
-data class ClipboardPushResult(val ok: Boolean = true, val sequence: Long = 0, val direction: String? = null)
-
-@Serializable
-data class SessionFile(
-    val id: String,
-    val name: String = "",
-    val size: Long = 0,
-    val sha256: String? = null,
-    val direction: String? = null,
-    val createdAt: Long? = null,
-)
-
-@Serializable
-data class SessionFiles(val files: List<SessionFile> = emptyList())
-
-// ---------------------------------------------------------------- uploads
-
-@Serializable
-data class CreateUploadRequest(val name: String, val size: Long, val sha256: String)
-
-/** Upload status: create, query and chunk responses share this shape. `complete` adds the published file fields. */
-@Serializable
-data class UploadStatus(
-    val id: String,
-    val name: String? = null,
-    val size: Long? = null,
-    val offset: Long = 0,
-    val chunkLimit: Long? = null,
-    val complete: Boolean = false,
-    val sha256: String? = null,
-    val direction: String? = null,
-    val createdAt: Long? = null,
-)
-
 // ---------------------------------------------------------------- peer-to-peer files
 
 /**
@@ -279,8 +256,8 @@ data class P2pFileRecord(val fileId: String, val name: String, val size: Long, v
 data class P2pUploadResult(val complete: Boolean = false, val sha256: String? = null)
 
 /**
- * `update` event of the controller event stream (`GET /v1/controller/events`): `clipboard-updated`,
- * `file-transferred` (relay), `file-offered` (host offers a file over the mesh) and `file-delivered`.
+ * `update` event of the controller event stream (`GET /v1/controller/events`): `file-offered` (the host offers a
+ * file over the mesh) and `file-delivered`. Other types (from older hosts) are ignored.
  */
 @Serializable
 data class SessionUpdate(
@@ -305,14 +282,12 @@ data class SessionUpdate(
 
     companion object {
         const val FILE_OFFERED = "file-offered"
-        const val FILE_TRANSFERRED = "file-transferred"
         const val FILE_DELIVERED = "file-delivered"
-        const val CLIPBOARD_UPDATED = "clipboard-updated"
         const val HOST_TO_CONTROLLER = "host-to-controller"
     }
 }
 
-/** A host file the controller should fetch: over the mesh (`file-offered`) or from the relay (`file-transferred`). */
+/** A host file the controller should fetch over the mesh (`file-offered`). */
 data class OfferedFile(val fileId: String, val name: String, val size: Long, val sha256: String?)
 
 // ---------------------------------------------------------------- network enrollment

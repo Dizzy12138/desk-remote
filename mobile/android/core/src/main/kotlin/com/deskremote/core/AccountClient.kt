@@ -38,8 +38,8 @@ class MemoryCookieJar : CookieJar {
  *
  * The server authenticates people only with the `desk_session` cookie (plus the `x-desk-csrf` header on
  * state-changing requests); there is no user bearer token. So this client keeps a cookie jar for the duration of
- * the sign-in, calls `POST /v1/me/mobile-controller` (which creates or rotates the user's single
- * "移动端 Web 控制端" controller), and from then on the app only uses the returned controller key as a bearer.
+ * the sign-in, calls `POST /v1/me/mobile-controller` with this installation's id (which creates or rotates this
+ * installation's own controller), and from then on the app only uses the returned controller key as a bearer.
  */
 class AccountClient(
     baseUrl: HttpUrl,
@@ -76,14 +76,22 @@ class AccountClient(
     }
 
     /**
-     * Provisions (or rotates) the personal controller key. Must follow [login]. Rotating invalidates the key held
-     * by any other phone of the same person. 403 `TOTP_ENROLLMENT_REQUIRED` when the organization requires
-     * two-factor authentication that the person has not enrolled yet (do that on the web console first).
+     * Provisions (or rotates) this installation's personal controller key. Must follow [login]. With
+     * [installationId] only this installation's previous key is replaced, so other phones and the web stay signed
+     * in; without it (older servers ignore the body) the person's single shared mobile key is rotated.
+     * 403 `TOTP_ENROLLMENT_REQUIRED` when the organization requires two-factor authentication that the person has
+     * not enrolled yet (do that on the web console first); 403 `CONTROLLER_DISABLED` when an administrator disabled
+     * this installation's controller.
      */
-    fun provisionMobileController(): MobileController {
+    fun provisionMobileController(installationId: String? = null, deviceName: String? = null): MobileController {
         val token = csrf ?: throw IllegalStateException("login() first")
+        require(installationId == null || INSTALLATION_ID.matches(installationId)) { "无效的安装标识" }
+        val body = http.jsonBody(
+            MobileControllerRequest.serializer(),
+            MobileControllerRequest(installationId, deviceName?.trim()?.take(60)?.takeIf { it.isNotEmpty() }),
+        )
         return http.execute(
-            http.request("POST", "v1/me/mobile-controller", headers = mapOf("x-desk-csrf" to token)),
+            http.request("POST", "v1/me/mobile-controller", body, headers = mapOf("x-desk-csrf" to token)),
             MobileController.serializer(),
         )
     }
@@ -103,5 +111,11 @@ class AccountClient(
 
     companion object {
         const val DEFAULT_USER_AGENT = "DeskRemote-Android/1.0"
+
+        /** Server pattern for installation ids (8–128 of `A-Z a-z 0-9 . _ : -`). */
+        val INSTALLATION_ID = Regex("^[A-Za-z0-9._:-]{8,128}$")
+
+        /** A fresh installation id: generate once per installation and keep it. */
+        fun newInstallationId(): String = "android-" + java.util.UUID.randomUUID().toString()
     }
 }

@@ -12,10 +12,15 @@ case "$target" in
   *) exit 2 ;;
 esac
 mkdir -p "$output"
-mod="$("$go" mod download -json "tailscale.com@$version" | node -pe 'JSON.parse(fs.readFileSync(0)).Dir')"
+# shasum ships with macOS; GNU coreutils sha256sum prints the same format.
+sha256_tool() {
+    if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi
+}
+mod="$("$go" mod download -json "tailscale.com@$version" | python3 -c 'import json, sys; print(json.load(sys.stdin)["Dir"])')"
 build="$(mktemp -d "${TMPDIR:-/tmp}/desk-net-source.XXXXXX")"
 trap 'chmod -R u+w "$build"; rm -rf "$build"' EXIT
-ditto "$mod" "$build/src"
+# Portable copy (Linux and macOS). The module cache is read-only; made writable below.
+cp -R "$mod" "$build/src"
 chmod -R u+w "$build/src"
 python3 - "$build/src" "$target" <<'PY'
 from pathlib import Path
@@ -191,19 +196,35 @@ if [[ -n "${DESK_NETWORK_CA:-}" ]]; then
     stamp="$stamp -X main.deskRemotePilotCA=$(base64 < "$DESK_NETWORK_CA" | tr -d '\r\n')"
 fi
 case "$target" in windows) suffix=.exe ;; macos) suffix= ;; esac
-(
-    cd "$build/src"
-    "$go" build -trimpath -ldflags "$stamp" -o "$output/tailscale$suffix" ./cmd/tailscale
-    "$go" build -trimpath -ldflags "$stamp" -o "$output/tailscaled$suffix" ./cmd/tailscaled
-)
+compile() {
+    local destination="$1"
+    (
+        cd "$build/src"
+        "$go" build -trimpath -ldflags "$stamp" -o "$destination/tailscale$suffix" ./cmd/tailscale
+        "$go" build -trimpath -ldflags "$stamp" -o "$destination/tailscaled$suffix" ./cmd/tailscaled
+    )
+}
+if [[ "$target" == macos ]]; then
+    # Universal binaries for Apple silicon and Intel. cgo needs the macOS SDK,
+    # so this target is built on a Mac; Go passes -arch to clang per GOARCH.
+    for arch in arm64 amd64; do
+        GOARCH="$arch" compile "$build/out-$arch"
+    done
+    for name in tailscale tailscaled; do
+        lipo -create "$build/out-arm64/$name" "$build/out-amd64/$name" -output "$output/$name"
+        lipo "$output/$name" -verify_arch arm64 x86_64
+    done
+else
+    compile "$output"
+fi
 install -m 644 "$mod/LICENSE" "$output/LICENSE"
 if [[ "$target" == windows ]]; then
     curl -fsSL --retry 2 https://www.wintun.net/builds/wintun-0.14.1.zip -o "$build/wintun.zip"
-    printf '%s  %s\n' 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 "$build/wintun.zip" | shasum -a 256 -c
+    printf '%s  %s\n' 07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51 "$build/wintun.zip" | sha256_tool -c
     unzip -p "$build/wintun.zip" wintun/bin/amd64/wintun.dll > "$output/wintun.dll"
     unzip -p "$build/wintun.zip" wintun/LICENSE.txt > "$output/WINTUN-LICENSE.txt"
 fi
 (
     cd "$output"
-    shasum -a 256 "tailscale$suffix" "tailscaled$suffix" > direct-only.sha256
+    sha256_tool "tailscale$suffix" "tailscaled$suffix" > direct-only.sha256
 )

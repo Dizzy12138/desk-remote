@@ -43,7 +43,7 @@ final class MobileModel {
     private(set) var pairingSubmitted = false
     private(set) var pairingCompleted = false
     private(set) var transfer: MobileTransfer?
-    /// A host file being received (offered for direct download or relayed).
+    /// A host file being received peer-to-peer (`file-offered`).
     private(set) var receiving: MobileTransfer?
 
     var errorMessage: String?
@@ -114,7 +114,7 @@ final class MobileModel {
             totpRequired = true
             errorMessage = message
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.describe(error)
         }
         return false
     }
@@ -140,7 +140,7 @@ final class MobileModel {
         } catch DeskError.unauthorized(let message) {
             errorMessage = "登录已失效，请重新登录：\(message)"
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.describe(error)
         }
     }
 
@@ -162,7 +162,7 @@ final class MobileModel {
                 mesh = MeshEnrollment(loginServer: identity.server, key: nil)
             }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.describe(error)
         }
     }
 
@@ -232,7 +232,7 @@ final class MobileModel {
             if let pendingLease { try? await api.release(pendingLease) }
         } catch {
             if let pendingLease { try? await api.release(pendingLease) }
-            errorMessage = error.localizedDescription
+            errorMessage = Self.describe(error)
         }
     }
 
@@ -254,15 +254,19 @@ final class MobileModel {
         }
     }
 
+    /// Paths the app can show or report. Sessions are direct-only: the server ends a session that reports a relay
+    /// path (409 `DIRECT_REQUIRED`), so a relay value is never offered or reported.
+    static let reportablePaths: [DeskStreamPathClass] = [.direct, .local]
+
     private func apply(_ lease: DeskLease) {
         session = lease
         if let current = lease.controls { controls = current }
-        if let path = lease.streamPath.flatMap(DeskStreamPathClass.init(rawValue:)) {
+        if let path = lease.streamPath.flatMap(DeskStreamPathClass.init(rawValue:)),
+           Self.reportablePaths.contains(path) {
             reportedPath = path
         }
         if recommendedProfile == nil, let stream = lease.stream {
-            recommendedProfile = quality.capped(reportedPath == .relay ? stream.relay : stream.direct,
-                                                direct: reportedPath != .relay)
+            recommendedProfile = quality.capped(stream.direct, direct: true)
         }
     }
 
@@ -286,11 +290,67 @@ final class MobileModel {
                     guard !Task.isCancelled else { return }
                     failures += 1
                     if failures < 3, MobileModel.isTransientRenewFailure(error) { continue }
-                    self?.sessionEnded("远控会话已结束：\(error.localizedDescription)")
+                    let reason = await MobileModel.preciseEndReason(api: api, lease: lease, error: error)
+                    self?.sessionEnded("远控会话已结束：\(MobileModel.describe(reason))")
                     return
                 }
             }
         }
+    }
+
+    /// Renewal only says the lease is gone; the session status says why (e.g. 409 `DIRECT_REQUIRED`).
+    nonisolated private static func preciseEndReason(api: DeskAPI, lease: String, error: any Error) async -> any Error {
+        do {
+            _ = try await api.sessionStatus(lease: lease)
+            return error
+        } catch {
+            return error
+        }
+    }
+
+    /// What to try when two devices cannot connect directly (mirrors the Android app).
+    nonisolated static let directGuidance = "Desk Remote 只在两台设备之间直接连接，服务器不中转画面、文件或剪贴板。请依次尝试："
+        + "① 确认双方设备都已开机、在线并已登录；② 切换网络（例如改用手机热点）后重新连接；"
+        + "③ 在公司或学校网络中，请联系 IT 放行 UDP 出站连接。"
+
+    /// Plain Chinese for an error. The direct-only refusals (409 `DIRECT_REQUIRED`, 410 `RELAY_DISABLED`) and
+    /// failed direct file transfers get guidance; a bare status line is replaced by readable text.
+    nonisolated static func describe(_ error: any Error) -> String {
+        guard let deskError = error as? DeskError, case .response(let message, let status) = deskError else {
+            return error.localizedDescription
+        }
+        if status == 410 {
+            return "此功能需要设备直连，服务器不再中转文件或剪贴板。请把双方更新到最新版本后重新连接。\n" + directGuidance
+        }
+        if message.contains("文件直连不可用") {
+            let action = message.contains("接收") ? "文件未接收" : "文件未发送"
+            return "无法直连对方，\(action)。\n" + directGuidance
+        }
+        if status == 409, message.contains("直连") || message.contains("中继") {
+            return message + "\n" + directGuidance
+        }
+        if let status, message.hasPrefix("服务请求失败（") {
+            return fallbackMessage(status: status)
+        }
+        return message
+    }
+
+    nonisolated private static func fallbackMessage(status: Int) -> String {
+        let plain: String
+        switch status {
+        case 400: plain = "请求内容无效，请检查输入后重试"
+        case 401: plain = "登录已失效，请重新登录"
+        case 402: plain = "账号的服务已到期，请联系管理员续费"
+        case 403: plain = "没有权限执行此操作"
+        case 404: plain = "要访问的内容不存在或已结束"
+        case 409: plain = "操作与当前状态冲突，请刷新后重试"
+        case 410: plain = "此功能已停用，请更新应用"
+        case 413: plain = "内容过大，无法发送"
+        case 429: plain = "请求过于频繁，请稍后再试"
+        case 500...599: plain = "服务暂时不可用，请稍后再试"
+        default: plain = "操作失败，请稍后重试"
+        }
+        return "\(plain)（HTTP \(status)）"
     }
 
     nonisolated private static func isTransientRenewFailure(_ error: any Error) -> Bool {
@@ -369,7 +429,8 @@ final class MobileModel {
         } catch {
             // The network is often not back yet right after a resume; the renewal loop keeps retrying those.
             guard !MobileModel.isTransientRenewFailure(error), session?.lease == lease else { return }
-            sessionEnded("远控会话已结束：\(error.localizedDescription)")
+            let reason = await MobileModel.preciseEndReason(api: api, lease: lease, error: error)
+            sessionEnded("远控会话已结束：\(MobileModel.describe(reason))")
         }
     }
 
@@ -388,7 +449,7 @@ final class MobileModel {
             pairingSubmitted = true
             infoMessage = "PIN 已提交，被控端会自动接受配对。Moonlight 显示配对成功后点「配对完成」。"
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.describe(error)
         }
     }
 
@@ -398,7 +459,7 @@ final class MobileModel {
             try await api.completePairing(lease: lease)
             pairingCompleted = true
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.describe(error)
         }
     }
 
@@ -413,7 +474,7 @@ final class MobileModel {
                                                            blockInput: blockInput, lockOnEnd: lockOnEnd)
             if session?.lease == lease { controls = updated }
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.describe(error)
         }
     }
 
@@ -423,59 +484,31 @@ final class MobileModel {
             try await api.lockHost(lease: lease)
             infoMessage = "已请求对方电脑立即锁屏。"
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.describe(error)
         }
     }
 
     // MARK: Path report
 
-    /// The Tailscale app shows whether the peer is direct or relayed; report it to get the recommended profile.
+    /// Reports that Moonlight reaches the host directly (or on the local network) to get the recommended
+    /// profile. Only `direct` and `local` exist here: a relayed session is ended by the server.
     func reportPath(_ path: DeskStreamPathClass) async {
-        guard let api, let lease = session?.lease else { return }
+        guard Self.reportablePaths.contains(path), let api, let lease = session?.lease else { return }
         do {
             let profile = try await api.reportStreamPath(lease: lease, path: path, tier: recommendedProfile?.tier,
                                                          quality: quality)
             reportedPath = path
-            recommendedProfile = quality.capped(profile, direct: path != .relay)
+            recommendedProfile = quality.capped(profile, direct: true)
         } catch {
-            errorMessage = error.localizedDescription
+            errorMessage = Self.describe(error)
         }
     }
 
-    // MARK: Clipboard and files
+    // MARK: Files (peer-to-peer only; the server never relays the clipboard or files)
 
-    func sendClipboard() async {
-        guard let api, let lease = session?.lease else { return }
-        guard let text = UIPasteboard.general.string, !text.isEmpty else {
-            errorMessage = "剪贴板中没有可发送的文本。"
-            return
-        }
-        do {
-            _ = try await api.pushClipboard(lease: lease, text: text)
-            infoMessage = "已将剪贴板发送到远端。"
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    func pullClipboard() async {
-        guard let api, let lease = session?.lease else { return }
-        do {
-            let state = try await api.pullClipboard(lease: lease)
-            if let text = state.text, !text.isEmpty {
-                UIPasteboard.general.string = text
-                infoMessage = "已复制远端剪贴板。"
-            } else {
-                infoMessage = "远端剪贴板暂无内容。"
-            }
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-    }
-
-    /// Sends a file chosen in the Files picker: straight to the host over the mesh when the session has a `p2p`
-    /// endpoint that answers, otherwise (or after the direct retries fail) through the server relay. Picker URLs
-    /// are security scoped: access is held for the whole upload.
+    /// Sends a file chosen in the Files picker straight to the host over the mesh. Without a `p2p` endpoint that
+    /// answers the file is not sent (there is no server relay). Picker URLs are security scoped: access is held
+    /// for the whole upload.
     func sendFile(_ url: URL) async {
         guard let api, let lease = session?.lease, transfer == nil else { return }
         let scoped = url.startAccessingSecurityScopedResource()
@@ -486,18 +519,16 @@ final class MobileModel {
         defer { if transfer?.id == id { transfer = nil } }
         do {
             let sent = try await DeskFileTransfer.sendToHost(
-                api: api, lease: lease, peer: currentPeer, fileURL: url,
-                resumableRelay: capabilities?.resumableUpload == true
+                api: api, lease: lease, peer: currentPeer, fileURL: url, resumableRelay: false
             ) { [weak self] done, total in
                 Task { @MainActor in
                     guard let self, self.transfer?.id == id else { return }
                     self.transfer = MobileTransfer(id: id, name: name, sent: done, total: total)
                 }
             }
-            let route = sent.route == .p2p ? "直连" : "服务器中转"
-            infoMessage = "已发送「\(sent.file.name)」（\(route)，SHA-256 已校验）。"
+            infoMessage = "已发送「\(sent.file.name)」（直连，SHA-256 已校验）。"
         } catch {
-            errorMessage = "发送「\(name)」失败：\(error.localizedDescription)"
+            errorMessage = "发送「\(name)」失败：\(Self.describe(error))"
         }
     }
 
@@ -516,8 +547,7 @@ final class MobileModel {
         }
     }
 
-    /// Follows the controller event stream: files the host offers are downloaded directly (falling back to
-    /// `/relay`), files relayed through the server are downloaded from it; each file is announced once.
+    /// Follows the controller event stream: files the host offers are downloaded directly, each announced once.
     private func followSessionEvents(api: DeskAPI, lease: String) {
         sessionEvents?.cancel()
         offerLedger = DeskOfferLedger()
@@ -548,14 +578,9 @@ final class MobileModel {
         case "file-offered":
             guard let offer = DeskPeerOffer(update), offerLedger.acceptOffer(fileId: offer.fileId) else { return }
             Task { await receiveOffer(offer, api: api, lease: lease) }
-        case "file-transferred":
-            guard update.direction == "host-to-controller", let fileId = update.fileId, let size = update.size,
-                  let sha256 = update.sha256 else { return }
-            if case .duplicate = offerLedger.classifyTransferred(fileId: fileId, size: size, sha256: sha256) { return }
-            let name = update.name ?? "received.bin"
-            Task { await receiveRelayed(fileId: fileId, name: name, api: api, lease: lease) }
         default:
-            // `file-delivered` confirms a direct upload already reported as sent.
+            // `file-delivered` confirms a direct upload already reported as sent. Relay events of older hosts
+            // (`file-transferred`) are ignored: the server no longer stores files.
             break
         }
     }
@@ -577,31 +602,12 @@ final class MobileModel {
             let outcome = try await DeskFileTransfer.receiveOffer(
                 api: api, lease: lease, peer: currentPeer, offer: offer,
                 destination: Self.downloadTarget(for: offer.name), progress: receivingProgress(id, name: offer.name))
-            switch outcome {
-            case .delivered:
-                if session?.lease == lease { infoMessage = "已接收「\(offer.name)」，保存在本 App 的 DeskRemote 文件夹。" }
-            case .relayRequested:
-                // The relayed copy arrives as `file-transferred` and is announced once, when it is saved.
-                offerLedger.noteRelayRequested(offer)
+            if case .delivered = outcome, session?.lease == lease {
+                infoMessage = "已接收「\(offer.name)」，保存在本 App 的 DeskRemote 文件夹。"
             }
         } catch is CancellationError {
         } catch {
-            if session?.lease == lease { errorMessage = "接收「\(offer.name)」失败：\(error.localizedDescription)" }
-        }
-    }
-
-    private func receiveRelayed(fileId: String, name: String, api: DeskAPI, lease: String) async {
-        let id = UUID()
-        receiving = MobileTransfer(id: id, name: name, sent: 0, total: 0)
-        defer { if receiving?.id == id { receiving = nil } }
-        do {
-            try await api.downloadSessionFileResumable(lease: lease, fileId: fileId,
-                                                       destination: Self.downloadTarget(for: name),
-                                                       progress: receivingProgress(id, name: name))
-            if session?.lease == lease { infoMessage = "已接收「\(name)」，保存在本 App 的 DeskRemote 文件夹。" }
-        } catch is CancellationError {
-        } catch {
-            if session?.lease == lease { errorMessage = "接收「\(name)」失败：\(error.localizedDescription)" }
+            if session?.lease == lease { errorMessage = "接收「\(offer.name)」失败：\(Self.describe(error))" }
         }
     }
 }

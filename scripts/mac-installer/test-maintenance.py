@@ -1,11 +1,14 @@
 """Run copies of the actual package hooks against an unprivileged fixture tree."""
 from pathlib import Path
 import plistlib
+import runpy
 import subprocess
 import tempfile
 
 scripts = Path(__file__).resolve().parents[1]
 source = scripts / 'network-package'
+render = runpy.run_path(str(Path(__file__).with_name('stage-scripts.py')))['render']
+release = plistlib.loads((scripts / 'controller-info.plist').read_bytes())
 with tempfile.TemporaryDirectory(prefix='dr-', dir='/private/tmp') as tmp:
     root = Path(tmp)
     library = root / 'Library'
@@ -53,6 +56,10 @@ shift 3
 exec "$@"
 """),
         '/usr/sbin/pkgutil': tool(root / 'receipt-fixture', 'echo "receipt $*" >> "$TRACE"\n'),
+        '/usr/sbin/dseditgroup': tool(root / 'group-fixture', r"""
+[[ "$*" == "-o checkmember -m fixture admin" ]] || exit 90
+[[ "${FIXTURE_ADMIN:-1}" == 1 ]]
+"""),
         '/usr/bin/install': '/usr/bin/true',
         '/bin/sleep': ':',
         '/bin/chmod': '/usr/bin/true',
@@ -69,7 +76,7 @@ exec /bin/rm "$@"
     }
 
     def sandbox(name, destination):
-        script = (source / name).read_text()
+        script = render((source / name).read_text(), release['CFBundleShortVersionString'], release['CFBundleVersion'])
         script = script.replace('/Library/', tmp + '/Library/').replace('in /Library ', 'in ' + tmp + '/Library ')
         script = script.replace('/Applications/', tmp + '/Applications/')
         # No live socket even on loopback. The fake CLI checks its endpoint.
@@ -94,7 +101,7 @@ exec /bin/rm "$@"
     cli = helpers / 'local.deskremote.tailscale'
     tool(cli, r"""
 [[ "$1" == "--socket=$ROOT/Library/Application Support/DeskRemoteNetwork/socket/tailscaled.sock" ]] || exit 93
-if [[ "$2" == set ]]; then [[ "$3" == --operator=fixture ]] || exit 92; exit 0; fi
+if [[ "$2" == set ]]; then [[ "$3" == --operator=fixture && "$SET_ERROR" != 1 ]] || exit 92; echo "operator $FIXTURE_UID" >> "$TRACE"; exit 0; fi
 [[ "$2 $3 $4" == "version --daemon --json" ]] || exit 91
 echo "{\"long\":\"x-deskremote-direct-only\",\"daemonLong\":\"${DAEMON_LONG:-x-deskremote-direct-only}\"}"
 """)
@@ -135,18 +142,45 @@ echo "{\"long\":\"x-deskremote-direct-only\",\"daemonLong\":\"${DAEMON_LONG:-x-d
     assert not run(main, 'repair', success=False)
     (state / 'network.log').unlink()
     login_job = service / 'local.deskremote.agent'
+    access = state / 'access.uids'
+    # An unattended installation at loginwindow defers approval to the first login.
     assert 'service bootstrap' in run(post, FIXTURE_UID='0') and not (state / 'operator.uid').exists()
-    assert 'kickstart' not in run(main, 'repair')
-    assert (state / 'operator.uid').read_text() == '501\n'
-    assert not run(main, 'uninstall', FIXTURE_UID='502', success=False)
-    assert 'service bootstrap' in run(main, 'repair', OPERATOR_ERROR='1', success=False)
+    assert not access.exists()
+    # Access problems never fail the installation itself.
+    assert 'operator 5' not in run(post, SET_ERROR='1', FIXTURE_ADMIN='0', OPERATOR_ERROR='1')
+    assert not (state / 'operator.ready').exists()
+    access.unlink()
+    trace_text = run(main, 'repair')
+    assert 'kickstart' not in trace_text and 'operator 501' in trace_text
+    assert (state / 'operator.uid').read_text() == '501\n' and access.read_text() == '501\n'
+    # Any administrator may repair for a second account. An administrator
+    # already has write access, so the first account keeps the operator slot.
+    assert 'operator 5' not in run(main, 'repair', FIXTURE_UID='502')
+    assert access.read_text() == '501\n502\n' and (state / 'operator.uid').read_text() == '501\n'
+    assert 'operator 503' in run(main, 'repair', FIXTURE_UID='503', FIXTURE_ADMIN='0')
+    assert access.read_text() == '501\n502\n503\n' and (state / 'operator.uid').read_text() == '503\n'
+    # Re-approval is idempotent.
+    run(main, 'repair', FIXTURE_UID='502')
+    assert access.read_text() == '501\n502\n503\n'
+    assert 'service bootstrap' in run(main, 'repair', SET_ERROR='1', FIXTURE_UID='504', FIXTURE_ADMIN='0',
+                                      success=False)
     assert 'service bootstrap' in run(main, 'repair', DAEMON_LONG='legacy', success=False)
+    # The boot job re-applies access and leaves existing approvals alone.
+    (state / 'operator.ready').write_text('501\n')
+    run(helpers / 'local.deskremote.operator')
+    assert access.read_text() == '501\n502\n503\n504\n'
+    # Upgrades from 1.0.1 seed the approved list from the single operator.
+    saved = access.read_text()
+    access.unlink()
+    run(main, 'repair', FIXTURE_UID='503', FIXTURE_ADMIN='0')
+    assert access.read_text() == '503\n'
+    access.write_text(saved)
     login_job.touch()
     assert 'service kickstart' in run(main, 'repair')
     assert 'receipt' not in run(main, 'uninstall', BUSY='1', success=False) and app.exists()
     assert 'receipt --forget com.deskremote.app' in run(main, 'uninstall')
     assert all(not p.exists() for p in (app, main, cli, login, user / 'desk-agent', login_job))
     assert not list(daemons.iterdir()) and not list(helpers.iterdir()) and not list(service.iterdir())
-    assert (state / 'operator.uid').read_text() == '501\n'
+    assert (state / 'operator.uid').read_text() == '503\n'
 
 print('Maintenance and removal fixtures passed')

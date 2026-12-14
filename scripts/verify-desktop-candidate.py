@@ -16,6 +16,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 VERIFY = runpy.run_path(str(HERE / 'verify-distribution.py'))
 NOTICES = runpy.run_path(str(HERE / 'package-notices.py'))
+STAGE = runpy.run_path(str(HERE / 'mac-installer' / 'stage-scripts.py'))['stage']
 digest = VERIFY['digest']
 network = ('tailscale.exe', 'tailscaled.exe', 'wintun.dll', 'LICENSE', 'WINTUN-LICENSE.txt')
 
@@ -67,11 +68,14 @@ def check_pkg(path, work, expected_version):
     doc = ET.parse(expanded / 'Distribution')
     VERIFY['verify_mac_destination'](expanded / 'DeskRemoteApp.pkg/PackageInfo')
     require('仅供内部测试' in doc.findtext('title', ''), '预期为内部测试版本')
-    require(doc.find('options').get('hostArchitectures') == 'arm64', '架构错误')
+    require(doc.find('options').get('hostArchitectures') == 'arm64,x86_64', '架构错误')
+    build = plistlib.loads((HERE / 'controller-info.plist').read_bytes())['CFBundleVersion']
+    hooks = work / 'hooks'
     for name, folder in [('DeskRemoteApp', 'host-package'), ('DeskNetwork', 'network-package')]:
         part = expanded / (name + '.pkg')
         require(ET.parse(part / 'PackageInfo').getroot().get('version') == expected_version, '子包版本错误')
-        require(VERIFY['tree'](part / 'Scripts') == VERIFY['tree'](HERE / folder), '安装脚本与工作区不一致')
+        STAGE(HERE / folder, hooks / folder, expected_version, build)
+        require(VERIFY['tree'](part / 'Scripts') == VERIFY['tree'](hooks / folder), '安装脚本与工作区不一致')
     for page in ('welcome.html', 'conclusion.html'):
         require(digest(expanded / 'Resources' / page) == digest(HERE / 'mac-installer' / page), '引导页面不一致')
     app = expanded / 'DeskRemoteApp.pkg/Payload/Desk Remote.app'
@@ -99,9 +103,9 @@ def check_pkg(path, work, expected_version):
     direct = ROOT / 'local/direct-mac'
     verify_network(direct, 'macos')
     for name in ('tailscale', 'tailscaled', 'maintenance', 'operator'):
-        expected = direct / name if name.startswith('tailscale') else HERE / 'network-package' / (name + '.sh')
+        expected = direct / name if name.startswith('tailscale') else hooks / 'network-package' / (name + '.sh')
         require(digest(tools / ('local.deskremote.' + name)) == digest(expected), name + ' 与本期构建不符')
-    print('PASS Mac arm64, Installer pages and scripts, app integrity, maintenance and direct-only binaries')
+    print('PASS Mac universal, Installer pages and scripts, app integrity, maintenance and direct-only binaries')
 
 
 def main():
@@ -111,7 +115,7 @@ def main():
     args = parser.parse_args()
     revision = version()
     paths = {'windows': args.directory / f'Desk Remote {revision} Windows x64 TEST.exe',
-             'macos': args.directory / f'Desk Remote {revision} Mac arm64 TEST.pkg'}
+             'macos': args.directory / f'Desk Remote {revision} Mac universal TEST.pkg'}
     os.umask(0o077)
     results = {}
     with tempfile.TemporaryDirectory() as tmp:

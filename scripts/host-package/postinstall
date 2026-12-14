@@ -3,12 +3,32 @@ set -euo pipefail
 
 # Installation without a signed-in user uses first-launch enrollment.
 [[ "${3:-/}" == / ]] || exit 1
+# package-mac.sh writes the version and build of the app in this package here.
+current_version=@DESK_VERSION@
+current_build=@DESK_BUILD@
+[[ "$current_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$current_build" =~ ^[1-9][0-9]*$ ]] || {
+    echo "安装包未写入版本信息，请使用 scripts/package-mac.sh 重新生成。" >&2
+    exit 1
+}
+# True when dotted version $1 is not newer than $2 (both x.y.z).
+version_not_newer() {
+    local IFS=. i
+    local -a a b
+    read -r -a a <<< "$1"
+    read -r -a b <<< "$2"
+    for i in 0 1 2; do
+        if (( 10#${a[i]} < 10#${b[i]} )); then return 0; fi
+        if (( 10#${a[i]} > 10#${b[i]} )); then return 1; fi
+    done
+    return 0
+}
 app="/Applications/Desk Remote.app"
 info="$app/Contents/Info.plist"
 [[ ! -L "$app" && -d "$app" && ! -L "$app/Contents" && -f "$info" && ! -L "$info" &&
     "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$info")" == com.deskremote.app &&
-    "$(/usr/bin/plutil -extract CFBundleVersion raw "$info")" == 1001 ]] || {
-    echo "未找到刚安装的 Desk Remote 1.0.1，已停止以避免启用旧代理。" >&2
+    "$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$info")" == "$current_version" &&
+    "$(/usr/bin/plutil -extract CFBundleVersion raw "$info")" == "$current_build" ]] || {
+    echo "未找到刚安装的 Desk Remote $current_version（构建 $current_build），已停止以避免启用旧代理。" >&2
     exit 1
 }
 # Validate the installed payload even for unattended installs without a console user.
@@ -24,8 +44,9 @@ for binary in "$app/Contents/MacOS/DeskController" "$resources/desk-agent" "$res
         exit 1
     }
 done
-# Also recover from 1.0.1 being installed in a numbered wrapper before its
-# postinstall failed. Never touch later builds, links or unrelated files.
+# Also recover from an earlier release (or this build) being installed in a
+# numbered wrapper before its postinstall failed. Never touch later builds,
+# links or unrelated files.
 backup=""
 for wrapper in /Applications/"Desk Remote.localized" /Applications/"Desk Remote-"[0-9]*.localized; do
     previous="$wrapper/Desk Remote.app"
@@ -36,10 +57,10 @@ for wrapper in /Applications/"Desk Remote.localized" /Applications/"Desk Remote-
     [[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$plist" 2>/dev/null)" == com.deskremote.app &&
         "$(/usr/bin/plutil -extract CFBundleExecutable raw "$plist" 2>/dev/null)" == DeskController ]] || continue
     old_version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist" 2>/dev/null || true)"
-    if [[ "$old_version" == 1.0.1 ]]; then
-        [[ "$(/usr/bin/plutil -extract CFBundleVersion raw "$plist" 2>/dev/null)" == 1001 ]] || continue
-    elif [[ ! "$old_version" =~ ^(0\.[0-9]+\.[0-9]+|1\.0\.0)$ ]]; then
-        continue
+    [[ "$old_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && version_not_newer "$old_version" "$current_version" || continue
+    if [[ "$old_version" == "$current_version" ]]; then
+        old_build="$(/usr/bin/plutil -extract CFBundleVersion raw "$plist" 2>/dev/null || true)"
+        [[ "$old_build" =~ ^[0-9]+$ ]] && (( 10#$old_build <= current_build )) || continue
     fi
     if [[ -z "$backup" ]]; then
         backup="$(/usr/bin/mktemp -d '/Library/Application Support/DeskRemote-Previous.XXXXXX')"

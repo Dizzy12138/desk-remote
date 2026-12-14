@@ -1200,6 +1200,7 @@ const planOptions = [
   ['business', '商业版'],
   ['enterprise', '企业旗舰版'],
   ['standard', '标准版'],
+  ['personal', '个人免费版'],
 ];
 
 async function refreshPlatform() {

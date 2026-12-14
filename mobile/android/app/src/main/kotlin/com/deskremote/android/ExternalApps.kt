@@ -42,9 +42,4 @@ object ExternalApps {
         }
         clipboard.setPrimaryClip(clip)
     }
-
-    fun paste(context: Context): String? {
-        val clipboard = context.getSystemService(ClipboardManager::class.java)
-        return clipboard.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
-    }
 }

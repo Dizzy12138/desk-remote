@@ -5,8 +5,6 @@ import kotlinx.serialization.builtins.ListSerializer
 import okhttp3.Call
 import okhttp3.HttpUrl
 import okhttp3.OkHttpClient
-import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
 
 /**
  * Controller-role API (`Authorization: Bearer <controller key>`). All calls are blocking; call them from a
@@ -115,53 +113,17 @@ class ControllerApi(
         )
     }
 
+    /**
+     * Reports the measured path (`direct` or `local` only, see [StreamPath]). The server ends a session that reports
+     * a relay path with 409 `DIRECT_REQUIRED`, so never call this with a guess.
+     */
     fun reportStream(lease: String, report: StreamReport): StreamReportResult = http.execute(
         http.request("POST", "v1/sessions/${seg(lease)}/stream", http.jsonBody(StreamReport.serializer(), report)),
         StreamReportResult.serializer(),
     )
 
-    // ------------------------------------------------------------ clipboard and files
-
-    fun clipboard(lease: String, after: Long? = null): ClipboardState =
-        http.execute(http.request("GET", "v1/sessions/${seg(lease)}/clipboard" + (after?.let { "?after=$it" } ?: "")),
-            ClipboardState.serializer())
-
-    fun sendClipboard(lease: String, text: String): ClipboardPushResult = http.execute(
-        http.request("POST", "v1/sessions/${seg(lease)}/clipboard", http.jsonBody(TextBody.serializer(), TextBody(text))),
-        ClipboardPushResult.serializer(),
-    )
-
-    fun files(lease: String): List<SessionFile> =
-        http.execute(http.request("GET", "v1/sessions/${seg(lease)}/files"), SessionFiles.serializer()).files
-
-    fun createUpload(lease: String, name: String, size: Long, sha256: String): UploadStatus = http.execute(
-        http.request("POST", "v1/sessions/${seg(lease)}/uploads",
-            http.jsonBody(CreateUploadRequest.serializer(), CreateUploadRequest(name, size, sha256))),
-        UploadStatus.serializer(),
-    )
-
-    fun uploadStatus(lease: String, uploadId: String): UploadStatus =
-        http.execute(http.request("GET", "v1/sessions/${seg(lease)}/uploads/${seg(uploadId)}"), UploadStatus.serializer())
-
-    /** Appends [length] bytes of [bytes] at [offset]. 409 `UPLOAD_OFFSET_MISMATCH` carries the server's offset. */
-    fun putChunk(lease: String, uploadId: String, offset: Long, bytes: ByteArray, length: Int = bytes.size): UploadStatus =
-        http.execute(
-            http.request("PUT", "v1/sessions/${seg(lease)}/uploads/${seg(uploadId)}",
-                bytes.toRequestBody(OctetMedia, 0, length), mapOf("X-Desk-Offset" to offset.toString())),
-            UploadStatus.serializer(),
-        )
-
-    fun abandonUpload(lease: String, uploadId: String) {
-        http.execute(http.request("DELETE", "v1/sessions/${seg(lease)}/uploads/${seg(uploadId)}"), OkResult.serializer())
-    }
-
-    /** Opens a (ranged) download. Accepts 200, 206 and 416; the caller closes the response. */
-    fun openDownload(lease: String, fileId: String, fromByte: Long): Response {
-        val headers = if (fromByte > 0) mapOf("Range" to "bytes=$fromByte-") else emptyMap()
-        return http.executeRaw(http.request("GET", "v1/sessions/${seg(lease)}/files/${seg(fileId)}", headers = headers)) {
-            it in 200..299 || it == 416
-        }
-    }
+    // Direct-only: the server clipboard, relay uploads and relay downloads are retired (410 `RELAY_DISABLED`).
+    // Files travel peer-to-peer over the mesh ([P2pFileClient], [FileTransfers]); the server only keeps the record.
 
     // ------------------------------------------------------------ peer-to-peer files (bookkeeping only)
 
@@ -172,11 +134,6 @@ class ControllerApi(
                 http.jsonBody(P2pFileRecord.serializer(), P2pFileRecord(fileId, name, size, sha256.lowercase(), P2pFileRecord.DELIVERED))),
             OkResult.serializer(),
         )
-    }
-
-    /** The offered file cannot be fetched over the mesh: asks the host to upload it through the relay instead. */
-    fun requestRelay(lease: String, fileId: String) {
-        http.execute(http.request("POST", "v1/sessions/${seg(lease)}/p2p-files/${seg(fileId)}/relay"), OkResult.serializer())
     }
 
     /**
@@ -191,7 +148,6 @@ class ControllerApi(
 
     @Serializable private data class PinBody(val pin: String)
     @Serializable private data class DisplayBody(val displayIndex: Int)
-    @Serializable private data class TextBody(val text: String)
 
     companion object {
         private val PIN = Regex("^\\d{4}$")

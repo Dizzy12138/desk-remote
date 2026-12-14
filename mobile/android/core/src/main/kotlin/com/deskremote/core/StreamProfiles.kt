@@ -1,38 +1,37 @@
 package com.deskremote.core
 
 /**
- * Picks the profile to use from the server's negotiation for the measured path and the phone's limits.
- * The server already caps by the host display, codec and relay bandwidth; the phone adds its own decode limits.
+ * Picks the profile to use from the server's negotiation and the phone's limits. Sessions are direct-only, so only
+ * the direct ladder exists. The server already caps by the host display and codec; the phone adds its own decode
+ * limits, and a high-latency link steps one rung down.
  */
 object StreamProfiles {
-    /** Ladder for [path]; `local` uses the direct ladder (no relay cap). Falls back to the head profile. */
-    fun ladder(stream: StreamNegotiation, path: StreamPath): List<StreamProfile> {
-        val list = if (path == StreamPath.RELAY) stream.ladder.relay else stream.ladder.direct
-        val head = if (path == StreamPath.RELAY) stream.relay else stream.direct
-        return list.ifEmpty { listOf(head) }
-    }
+    /** The direct ladder; falls back to the head profile when the server sent none. */
+    fun ladder(stream: StreamNegotiation): List<StreamProfile> = stream.ladder.direct.ifEmpty { listOf(stream.direct) }
 
     /**
      * Highest profile whose height fits [maxHeight] (e.g. the decoder's max or the screen's long side; null = no
-     * limit) and whose codec the phone decodes (H.264 is always assumed). If the negotiated codec is unsupported,
-     * the profile is rewritten to H.264 with the bitrate scaled up to keep quality (HEVC ≈ 60 %, AV1 ≈ 50 % of H.264).
+     * limit) and whose codec the phone decodes (H.264 is always assumed), one rung lower on a
+     * [LinkQuality.HIGH_LATENCY] link. If the negotiated codec is unsupported, the profile is rewritten to H.264 with
+     * the bitrate scaled up to keep quality (HEVC ≈ 60 %, AV1 ≈ 50 % of H.264).
      */
     fun select(
         stream: StreamNegotiation,
-        path: StreamPath,
+        quality: LinkQuality = LinkQuality.GOOD,
         maxHeight: Int? = null,
         supportedCodecs: Set<String> = setOf("h264", "hevc", "av1"),
         maxFps: Int? = null,
     ): StreamProfile {
-        val ladder = ladder(stream, path)
-        val fitting = ladder.firstOrNull { (maxHeight == null || it.height <= maxHeight) && (maxFps == null || it.fps <= maxFps) }
-            ?: ladder.last()
-        return adaptCodec(fitting, supportedCodecs, if (path == StreamPath.RELAY) stream.relay.bitrateKbps else null)
+        val ladder = ladder(stream)
+        var index = ladder.indexOfFirst { (maxHeight == null || it.height <= maxHeight) && (maxFps == null || it.fps <= maxFps) }
+        if (index < 0) index = ladder.lastIndex
+        if (quality == LinkQuality.HIGH_LATENCY) index = minOf(index + 1, ladder.lastIndex)
+        return adaptCodec(ladder[index], supportedCodecs)
     }
 
-    /** Next lower rung below [current] on the same ladder, or null at the bottom. */
-    fun stepDown(stream: StreamNegotiation, path: StreamPath, current: StreamProfile): StreamProfile? {
-        val ladder = ladder(stream, path)
+    /** Next lower rung below [current] on the ladder, or null at the bottom. */
+    fun stepDown(stream: StreamNegotiation, current: StreamProfile): StreamProfile? {
+        val ladder = ladder(stream)
         val index = ladder.indexOfFirst { it.tier == current.tier }
         return if (index >= 0 && index + 1 < ladder.size) ladder[index + 1] else null
     }

@@ -3,6 +3,9 @@
 # app in place until the installer's atomic bundle replacement.
 set -euo pipefail
 [[ "${3:-/}" == / ]] || { echo "请安装到当前 Mac 的启动磁盘。" >&2; exit 1; }
+# package-mac.sh writes the build of the app in this package here.
+current_build=@DESK_BUILD@
+[[ "$current_build" =~ ^[1-9][0-9]*$ ]] || { echo "安装包未写入构建号，请使用 scripts/package-mac.sh 重新生成。" >&2; exit 1; }
 app="/Applications/Desk Remote.app"
 if [[ -L "$app" ]]; then echo "安装目标不能是符号链接。" >&2; exit 1; fi
 [[ -e "$app" ]] || exit 0
@@ -13,7 +16,7 @@ identifier="$(/usr/bin/plutil -extract CFBundleIdentifier raw "$info")"
 case "$identifier" in
     com.deskremote.app)
         build="$(/usr/bin/plutil -extract CFBundleVersion raw "$info")"
-        [[ "$build" =~ ^[0-9]+$ && "$build" -le 1001 ]] || {
+        [[ "$build" =~ ^[0-9]+$ && "$build" -le "$current_build" ]] || {
             echo "已安装更新或无法识别的构建，已停止以防降级。" >&2
             exit 1
         }

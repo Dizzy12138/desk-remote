@@ -451,7 +451,7 @@ public struct DeskNetworkPath: Equatable, Sendable {
 
     public func requireDirect() throws {
         guard direct, relay == nil else {
-            throw DeskError.response("无法确认两台设备之间的直连路径（\(summary)）。本版本不使用中继，请检查两端的网络和 UDP 连通性后重试。")
+            throw DeskError.directPathRequired("无法确认两台设备之间的直连路径（\(summary)）。本版本不使用中继，请检查两端的网络和 UDP 连通性后重试。")
         }
     }
 
@@ -570,6 +570,9 @@ public enum DeskError: LocalizedError {
     case multipleOrganizations(String)
     case upgradeRequired(String)
     case response(String, status: Int? = nil)
+    /// No direct path between the two devices: the server answered 409 DIRECT_REQUIRED, or the local
+    /// direct-path probe failed. Clients offer a network check (see `DirectPathDiagnosis`).
+    case directPathRequired(String)
 
     public var errorDescription: String? {
         switch self {
@@ -579,9 +582,16 @@ public enum DeskError: LocalizedError {
              .totpRequired(let message),
              .multipleOrganizations(let message),
              .upgradeRequired(let message),
-             .response(let message, _):
+             .response(let message, _),
+             .directPathRequired(let message):
             message
         }
+    }
+
+    /// True for errors that mean "no direct path could be established".
+    public var isDirectPathFailure: Bool {
+        if case .directPathRequired = self { return true }
+        return false
     }
 }
 
@@ -1140,6 +1150,7 @@ public struct DeskAPI: Sendable {
                 let message = decoded?.message ?? "服务请求失败（\(http.statusCode)）。"
                 if decoded?.code == "TOTP_REQUIRED" { throw DeskError.totpRequired(message) }
                 if decoded?.code == "MULTIPLE_ORGANIZATIONS" { throw DeskError.multipleOrganizations(message) }
+                if http.statusCode == 409 && decoded?.code == "DIRECT_REQUIRED" { throw DeskError.directPathRequired(message) }
                 if http.statusCode == 401 { throw DeskError.unauthorized(message) }
                 if http.statusCode == 426 { throw DeskError.upgradeRequired(message) }
                 throw DeskError.response(message, status: http.statusCode)

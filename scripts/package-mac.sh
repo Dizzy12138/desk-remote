@@ -7,6 +7,7 @@
 #   DESK_INSTALLER_IDENTITY    "Developer ID Installer: Your Org (TEAMID)"    (required in release mode)
 #   DESK_NOTARY_PROFILE        xcrun notarytool keychain profile name         (required in release mode)
 #   DESK_VENDOR_DIR            Directory containing signed Sunshine.app and Moonlight.app
+#                              (default: local/vendor, filled by scripts/fetch-mac-vendor.sh)
 #   DESK_MAC_NETWORK_DIR       Directory containing tailscale, tailscaled, and LICENSE (default: local/direct-mac)
 #   DESK_PKG_OUTPUT            Output .pkg path (default: local/Desk Remote.pkg)
 set -euo pipefail
@@ -42,12 +43,24 @@ case "$DESK_BUILD_MODE" in
         team="${BASH_REMATCH[1]}"
         ;;
     test)
-        pkg_output="${DESK_PKG_OUTPUT:-$PWD/local/Desk Remote 1.0.1 Mac arm64 TEST.pkg}"
+        release_version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw scripts/controller-info.plist)"
+        pkg_output="${DESK_PKG_OUTPUT:-$PWD/local/Desk Remote $release_version Mac universal TEST.pkg}"
         notary_profile=""
         echo "仅供内部测试，不提交公证。" >&2
         ;;
     *) echo "DESK_BUILD_MODE 必须是 release 或 test" >&2; exit 1 ;;
 esac
+for component in Sunshine Moonlight; do
+    if [[ ! -x "$vendor/$component.app/Contents/MacOS/$component" ]]; then
+        printf '%s\n' "缺少 $vendor/$component.app。" \
+            "请先运行 scripts/fetch-mac-vendor.sh 下载并核对官方 Sunshine 和 Moonlight，或用 DESK_VENDOR_DIR 指向已有目录。" >&2
+        exit 1
+    fi
+done
+if [[ ! -x "$network/tailscale" || ! -x "$network/tailscaled" ]]; then
+    echo "缺少直连组网组件 $network。请先运行 scripts/build-mac-network.sh。" >&2
+    exit 1
+fi
 mkdir "$temp_dir/network-input"
 cp "$network/tailscale" "$network/tailscaled" "$network/direct-only.sha256" "$network/LICENSE" "$temp_dir/network-input/"
 network="$temp_dir/network-input"
@@ -61,6 +74,12 @@ mkdir -m 755 "$stage_root"
 /usr/bin/ditto "$DESK_APP_OUTPUT" "$stage_root/Desk Remote.app"
 
 version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$stage_root/Desk Remote.app/Contents/Info.plist")"
+build="$(/usr/bin/plutil -extract CFBundleVersion raw "$stage_root/Desk Remote.app/Contents/Info.plist")"
+# Write this release into the installer hooks (downgrade guard, post-install check).
+hooks="$temp_dir/hooks"
+for part in host-package network-package; do
+    python3 -I scripts/mac-installer/stage-scripts.py "scripts/$part" "$hooks/$part" "$version" "$build"
+done
 components="$temp_dir/desk-components.plist"
 /usr/bin/pkgbuild --analyze --root "$stage_root" "$components"
 /usr/bin/plutil -replace 0.BundleIsRelocatable -bool NO "$components"
@@ -72,7 +91,7 @@ components="$temp_dir/desk-components.plist"
 
 desk_pkg="$temp_dir/DeskRemoteApp.pkg"
 /usr/bin/pkgbuild --root "$stage_root" --component-plist "$components" --install-location /Applications \
-  --ownership recommended --identifier com.deskremote.app --version "$version" --scripts scripts/host-package "$desk_pkg"
+  --ownership recommended --identifier com.deskremote.app --version "$version" --scripts "$hooks/host-package" "$desk_pkg"
 
 mkdir -p "$(dirname "$pkg_output")"
 unsigned_pkg="$temp_dir/DeskRemote-unsigned.pkg"
@@ -98,17 +117,18 @@ fi
 /usr/bin/install -m 644 "$network/LICENSE" "$network_root/Application Support/DeskRemoteNetwork/LICENSE"
 /usr/bin/install -m 644 scripts/network-package/local.deskremote.network.plist \
   "$network_root/LaunchDaemons/local.deskremote.network.plist"
-/usr/bin/install -m 755 scripts/network-package/operator.sh "$network_root/PrivilegedHelperTools/local.deskremote.operator"
-/usr/bin/install -m 755 scripts/network-package/maintenance.sh "$network_root/PrivilegedHelperTools/local.deskremote.maintenance"
+/usr/bin/install -m 755 "$hooks/network-package/operator.sh" "$network_root/PrivilegedHelperTools/local.deskremote.operator"
+/usr/bin/install -m 755 "$hooks/network-package/maintenance.sh" "$network_root/PrivilegedHelperTools/local.deskremote.maintenance"
 /usr/bin/install -m 644 scripts/network-package/local.deskremote.operator.plist "$network_root/LaunchDaemons/local.deskremote.operator.plist"
 /usr/bin/plutil -lint "$network_root"/LaunchDaemons/*.plist
 for binary in "$stage_root/Desk Remote.app/Contents/MacOS/DeskController" \
               "$stage_root/Desk Remote.app/Contents/Resources/desk-agent" \
               "$network_root"/PrivilegedHelperTools/local.deskremote.tailscale{,d}; do
-    /usr/bin/lipo "$binary" -verify_arch arm64
+    # Universal: one installer for Apple silicon and Intel Macs.
+    /usr/bin/lipo "$binary" -verify_arch arm64 x86_64
 done
 /usr/bin/pkgbuild --root "$network_root" --install-location /Library --ownership recommended \
-  --identifier com.deskremote.network-agent --version "$version" --scripts scripts/network-package "$network_pkg"
+  --identifier com.deskremote.network-agent --version "$version" --scripts "$hooks/network-package" "$network_pkg"
 /usr/bin/productbuild --synthesize --package "$network_pkg" --package "$desk_pkg" "$temp_dir/Distribution"
 mkdir "$temp_dir/pages"
 /usr/bin/install -m 644 scripts/mac-installer/{welcome,conclusion}.html "$temp_dir/pages/"
@@ -137,7 +157,7 @@ fi
 for page in welcome conclusion; do
     cmp "$temp_dir/pages/$page.html" "$temp_dir/expanded/Resources/$page.html"
 done
-python3 scripts/verify-distribution.py mac-package "$temp_dir/expanded" "$stage_root" "$network_root"
+python3 scripts/verify-distribution.py mac-package "$temp_dir/expanded" "$stage_root" "$network_root" --hooks "$hooks"
 
 mv -f "$candidate" "$pkg_output"
 printf '%s\n' "$pkg_output"

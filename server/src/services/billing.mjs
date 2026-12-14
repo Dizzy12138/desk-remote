@@ -4,11 +4,14 @@ import { issue } from '../errors.mjs';
 export const DAY_MS = 86_400_000;
 export const DEFAULT_TRIAL_DAYS = 14;
 export const DEFAULT_GRACE_DAYS = 3;
+export const PERSONAL_PLAN = 'personal';
+export const PERSONAL_DEVICE_LIMIT = 5;
 
 /**
  * Built-in commercial plan catalog.
  * - `standard` preserves unlimited defaults for legacy / operator-created organizations unless overridden per org.
- * - `trial` is assigned automatically to self-service signups (14 days + 3-day grace period).
+ * - `trial` is assigned automatically to self-service organization signups (14 days + 3-day grace period).
+ * - `personal` is the free, non-expiring plan of workspaces created by direct (consumer) registration.
  */
 export const PLAN_CATALOG = new Map([
   ['trial', {
@@ -22,6 +25,18 @@ export const PLAN_CATALOG = new Map([
     concurrentSessionLimit: 3,
     ssoAllowed: false,
     auditExportAllowed: true,
+    customDomainAllowed: false,
+  }],
+  ['personal', {
+    id: 'personal',
+    name: '个人免费版',
+    // Not listed on the organization pricing page: it is assigned by direct registration only.
+    public: false,
+    deviceLimit: PERSONAL_DEVICE_LIMIT,
+    userLimit: 1,
+    concurrentSessionLimit: 2,
+    ssoAllowed: false,
+    auditExportAllowed: false,
     customDomainAllowed: false,
   }],
   ['starter', {

@@ -1,5 +1,5 @@
-# kotlinx.serialization: keep generated serializers of the @Serializable models (:core and the app's own,
-# e.g. SecureStore.PendingUpload). The library also ships rules; these cover the explicit .serializer() lookups.
+# kotlinx.serialization: keep generated serializers of the @Serializable models of :core (and any in the app).
+# The library also ships rules; these cover the explicit .serializer() lookups.
 -keepattributes *Annotation*, InnerClasses
 -keepclassmembers class com.deskremote.** {
     *** Companion;

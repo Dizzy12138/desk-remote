@@ -46,10 +46,17 @@ class ClientTest {
             val client = AccountClient(server.url("/"), testClient())
             val login = client.login(DirectLoginRequest(account = "a@example.com", password = "pw"))
             assertEquals("acme", login.organization.slug)
-            val controller = client.provisionMobileController()
+            val installation = AccountClient.newInstallationId()
+            assertTrue(AccountClient.INSTALLATION_ID.matches(installation))
+            val controller = client.provisionMobileController(installation, "  Pixel 8  ")
             assertEquals(KEY, controller.key)
             val loginBody = server.takeRequest().body.readUtf8()
             assertEquals("""{"account":"a@example.com","password":"pw"}""", loginBody)
+            val provision = server.takeRequest()
+            assertEquals("POST /v1/me/mobile-controller", "${provision.method} ${provision.path}")
+            assertTrue(provision.getHeader("Content-Type")!!.startsWith("application/json"))
+            assertEquals("""{"installationId":"$installation","deviceName":"Pixel 8"}""", provision.body.readUtf8())
+            assertFailsWith<IllegalArgumentException> { client.provisionMobileController("bad id!") }
         } finally {
             server.shutdown()
         }
@@ -157,8 +164,8 @@ class ClientTest {
     fun `ids that would change the route are refused before any request`() {
         val api = ControllerApi(okhttp3.HttpUrl.Builder().scheme("https").host("desk.example.com").build(), KEY, testClient())
         assertFailsWith<IllegalArgumentException> { api.session("../admin") }
-        assertFailsWith<IllegalArgumentException> { api.uploadStatus(LEASE, "x?y=1") }
-        assertFailsWith<IllegalArgumentException> { api.openDownload(LEASE, "a/b", 0) }
+        assertFailsWith<IllegalArgumentException> { api.switchDisplay("x?y=1", 0) }
+        assertFailsWith<IllegalArgumentException> { api.submitPairingPin("a/b", "1234") }
         assertFailsWith<IllegalArgumentException> { api.directSession("123456789", "abc") }
     }
 

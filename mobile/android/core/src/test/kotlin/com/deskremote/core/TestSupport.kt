@@ -18,7 +18,6 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 const val LEASE = "11111111-2222-4333-8444-555555555555"
-const val UPLOAD_ID = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 const val FILE_ID = "99999999-8888-4777-8666-555555555555"
 const val KEY = "k_0123456789abcdefghijklmnopqrstuvwxyz"
 
@@ -41,109 +40,14 @@ class RecordingSleeper : Sleeper {
     }
 }
 
-/**
- * Simulates the server side of the resumable upload routes in server/src/routes/experience.mjs:
- * offsets, 409 UPLOAD_OFFSET_MISMATCH, partial writes kept after interruptions and final SHA-256 check.
- */
-class FakeUploadServer(private val chunkLimit: Long = 67_108_864) : Dispatcher() {
-    val received = ByteArrayOutputStream()
-    var declaredSize = 0L
-    var declaredSha = ""
-    var created = 0
-    val putOffsets = CopyOnWriteArrayList<Long>()
-    var statusQueries = 0
-    var rejectCreate = false
-
-    /** Per PUT call number (1-based): what to do instead of a normal append. */
-    val faults = mutableMapOf<Int, Fault>()
-    private var putCount = 0
-
-    /** Bytes the "real" file holds, for faults that simulate late-arriving earlier requests. */
-    var truth: ByteArray = ByteArray(0)
-
-    sealed interface Fault {
-        /** Keep [keep] bytes of the chunk, then drop the connection without a response. */
-        data class Interrupt(val keep: Int) : Fault
-        data class Status(val code: Int) : Fault
-        /** A delayed earlier request lands first, advancing the offset by [advance] bytes; respond 409. */
-        data class LateWriter(val advance: Int) : Fault
-        /** An earlier request still holds the writer claim: 409 with the unchanged offset. */
-        data object WriterBusy : Fault
-        /** Process the chunk normally (possibly completing the upload) but drop the connection before answering. */
-        data object LoseResponse : Fault
-    }
-
-    /** Set once the last chunk published the file: the upload row is gone and the file is listed instead. */
-    var published = false
-
-    override fun dispatch(request: RecordedRequest): MockResponse {
-        val path = request.path ?: ""
-        if (request.getHeader("Authorization") != "Bearer $KEY") return json(401, """{"code":"CONTROLLER_UNAUTHORIZED","message":"控制端密钥无效或已暂停"}""")
-        val base = "/v1/sessions/$LEASE/uploads"
-        return when {
-            request.method == "POST" && path == base -> {
-                val body = Json.parseToJsonElement(request.body.readUtf8()).jsonObject
-                declaredSize = body["size"]!!.jsonPrimitive.long
-                declaredSha = body["sha256"]!!.jsonPrimitive.content
-                if (rejectCreate) return json(413, """{"code":"FILE_TOO_LARGE","message":"文件大小超过组织策略上限（50 MB）"}""")
-                created += 1
-                json(200, """{"id":"$UPLOAD_ID","name":"x","size":$declaredSize,"offset":0,"chunkLimit":$chunkLimit}""")
-            }
-            request.method == "GET" && path == "/v1/sessions/$LEASE/files" -> {
-                val files = if (published) {
-                    """{"id":"$UPLOAD_ID","name":"x","size":$declaredSize,"sha256":"$declaredSha","direction":"controller-to-host","createdAt":1}"""
-                } else ""
-                json(200, """{"files":[$files]}""")
-            }
-            published && path.startsWith("$base/$UPLOAD_ID") ->
-                json(if (request.method == "PUT") 409 else 404, """{"code":"UPLOAD_NOT_FOUND","message":"上传任务不存在或已随会话结束清理"}""")
-            request.method == "GET" && path == "$base/$UPLOAD_ID" -> {
-                statusQueries += 1
-                json(200, """{"id":"$UPLOAD_ID","name":"x","size":$declaredSize,"offset":${received.size()},"chunkLimit":$chunkLimit}""")
-            }
-            request.method == "PUT" && path == "$base/$UPLOAD_ID" -> put(request)
-            else -> json(404, """{"code":"NOT_FOUND","message":"接口不存在"}""")
-        }
-    }
-
-    private fun put(request: RecordedRequest): MockResponse {
-        putCount += 1
-        val offset = request.getHeader("X-Desk-Offset")!!.toLong()
-        putOffsets += offset
-        val chunk = request.body.readByteArray()
-        when (val fault = faults[putCount]) {
-            is Fault.Status -> return json(fault.code, """{"code":"UNAVAILABLE","message":"服务暂时不可用"}""")
-            is Fault.WriterBusy ->
-                return json(409, """{"code":"UPLOAD_OFFSET_MISMATCH","message":"续传偏移量不一致，请按 offset 继续","offset":${received.size()}}""")
-            is Fault.LateWriter -> {
-                val start = received.size()
-                received.write(truth, start, fault.advance)
-                return json(409, """{"code":"UPLOAD_OFFSET_MISMATCH","message":"续传偏移量不一致，请按 offset 继续","offset":${received.size()}}""")
-            }
-            else -> Unit
-        }
-        if (offset.toInt() != received.size()) {
-            return json(409, """{"code":"UPLOAD_OFFSET_MISMATCH","message":"续传偏移量不一致，请按 offset 继续","offset":${received.size()}}""")
-        }
-        if (chunk.size > chunkLimit) return json(413, """{"code":"FST_ERR_CTP_BODY_TOO_LARGE","message":"too large"}""")
-        val fault = faults[putCount]
-        if (fault is Fault.Interrupt) {
-            received.write(chunk, 0, fault.keep)
-            return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
-        }
-        received.write(chunk)
-        val size = received.size().toLong()
-        val lose = fault is Fault.LoseResponse
-        if (size >= declaredSize && sha256(received.toByteArray()) == declaredSha) published = true
-        if (lose) return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
-        if (size < declaredSize) return json(200, """{"id":"$UPLOAD_ID","offset":$size,"size":$declaredSize,"complete":false}""")
-        val actual = sha256(received.toByteArray())
-        if (actual != declaredSha) return json(400, """{"code":"FILE_CHECKSUM_MISMATCH","message":"文件 SHA-256 校验不一致，请重新上传"}""")
-        return json(200, """{"id":"$UPLOAD_ID","name":"x","size":$size,"sha256":"$actual","direction":"controller-to-host","createdAt":1,"offset":$size,"complete":true}""")
-    }
+/** What a fake peer does instead of a normal PUT append. */
+sealed interface PeerFault {
+    /** Keep [keep] bytes of the chunk, then drop the connection without a response. */
+    data class Interrupt(val keep: Int) : PeerFault
+    data class Status(val code: Int) : PeerFault
 }
 
-/** Serves one file with Range support, like `GET /v1/sessions/:id/files/:fileId`. */
+/** Serves one file with Range support, like the host's `GET /v1/p2p/files/:fileId`. */
 class FakeDownloadServer(
     var content: ByteArray,
     var announcedSha: String = sha256(content),
@@ -201,7 +105,7 @@ class FakePeer(var offered: ByteArray = ByteArray(0)) : Dispatcher() {
     var putName: String? = null
 
     /** Per PUT call number (1-based). */
-    val putFaults = mutableMapOf<Int, FakeUploadServer.Fault>()
+    val putFaults = mutableMapOf<Int, PeerFault>()
     private var putCount = 0
     private val download by lazy { FakeDownloadServer(offered, path = "/v1/p2p/files/$P2P_FILE_ID") }
 
@@ -236,11 +140,11 @@ class FakePeer(var offered: ByteArray = ByteArray(0)) : Dispatcher() {
         putOffsets += offset
         val body = request.body.readByteArray()
         val fault = putFaults[putCount]
-        if (fault is FakeUploadServer.Fault.Status) return json(fault.code, """{"code":"HTTP_${fault.code}","message":"x"}""")
+        if (fault is PeerFault.Status) return json(fault.code, """{"code":"HTTP_${fault.code}","message":"x"}""")
         if (offset.toInt() != received.size()) {
             return json(409, """{"code":"UPLOAD_OFFSET_MISMATCH","message":"x","offset":${received.size()}}""")
         }
-        if (fault is FakeUploadServer.Fault.Interrupt) {
+        if (fault is PeerFault.Interrupt) {
             received.write(body, 0, fault.keep)
             return MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
         }

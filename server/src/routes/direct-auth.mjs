@@ -5,7 +5,7 @@ import { dummyPasswordHash, hashPassword, passwordProblem, verifyPassword, verif
 import { all, isUniqueViolation, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { normalizePhone } from '../providers/sms.mjs';
-import { DEFAULT_GRACE_DAYS, DEFAULT_TRIAL_DAYS } from '../services/billing.mjs';
+import { PERSONAL_PLAN } from '../services/billing.mjs';
 import { durations, hash, token, validName } from '../util.mjs';
 import { claimTotpStep, startWebSession } from './account.mjs';
 
@@ -70,19 +70,37 @@ function resolveOrigin(app, request) {
   return `${request.protocol}://${host}`;
 }
 
-async function provisionClientAccess(client, app, request, { orgId, userId, controllerName, bindHost, timestamp }) {
+/** Optional client-generated id of an app installation (see `/v1/me/mobile-controller`). */
+const installationIdProperty = { type: 'string', pattern: '^[A-Za-z0-9._:-]{8,128}$' };
+
+async function provisionClientAccess(client, app, request, {
+  orgId, userId, controllerName, installationId = null, bindHost, timestamp,
+}) {
   let controller = null;
   let hostEnrollment = null;
   const origin = resolveOrigin(app, request);
 
   if (controllerName) {
     const cleanCtrlName = controllerName.trim().slice(0, 100) || '我的控制端';
-    const controllerId = randomUUID();
     const rawKey = token();
-    await client.query(`
-      INSERT INTO controllers (id, org_id, user_id, name, credential, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6)
-    `, [controllerId, orgId, userId, cleanCtrlName, hash(rawKey), timestamp]);
+    // With an installation id, signing in again on the same installation rotates that installation's own
+    // controller instead of adding another one; other installations keep their keys.
+    const existing = installationId
+      ? await one(client, `
+        SELECT id, disabled FROM controllers WHERE user_id = $1 AND org_id = $2 AND installation_id = $3 FOR UPDATE
+      `, [userId, orgId, installationId])
+      : null;
+    if (existing?.disabled) throw issue(403, 'CONTROLLER_DISABLED', '该设备的控制端已被管理员停用，请联系管理员');
+    const controllerId = existing?.id ?? randomUUID();
+    if (existing) {
+      await client.query('UPDATE controllers SET credential = $1, name = $2 WHERE id = $3',
+        [hash(rawKey), cleanCtrlName, controllerId]);
+    } else {
+      await client.query(`
+        INSERT INTO controllers (id, org_id, user_id, name, credential, installation_id, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `, [controllerId, orgId, userId, cleanCtrlName, hash(rawKey), installationId, timestamp]);
+    }
     controller = { id: controllerId, name: cleanCtrlName, key: rawKey, server: origin };
   }
 
@@ -315,6 +333,7 @@ export default async function directAuthRoutes(app) {
           smsCode: codeProperty,
           emailCode: codeProperty,
           controllerName: { type: 'string', minLength: 1, maxLength: 100 },
+          installationId: installationIdProperty,
           bindHost: { type: 'boolean' },
         },
       },
@@ -386,15 +405,15 @@ export default async function directAuthRoutes(app) {
         const orgId = randomUUID();
         const userId = randomUUID();
         const workspaceName = `${displayName} 的空间`.slice(0, 100);
-        const expiresAt = timestamp + DEFAULT_TRIAL_DAYS * DAY_MS;
-        const graceUntil = expiresAt + DEFAULT_GRACE_DAYS * DAY_MS;
         const billingEmail = parsed.kind === 'email' ? parsed.email : null;
 
+        // Consumer workspaces use the free personal plan, which never expires. Organization signups
+        // (`/v1/public/signup`) keep the enterprise trial.
         await client.query(`
           INSERT INTO organizations (
             id, name, slug, plan, billing_status, expires_at, grace_until, billing_email, created_at
-          ) VALUES ($1, $2, $3, 'trial', 'trialing', $4, $5, $6, $7)
-        `, [orgId, workspaceName, slug, expiresAt, graceUntil, billingEmail, timestamp]);
+          ) VALUES ($1, $2, $3, $4, 'active', NULL, NULL, $5, $6)
+        `, [orgId, workspaceName, slug, PERSONAL_PLAN, billingEmail, timestamp]);
 
         await client.query(`
           INSERT INTO users (id, org_id, email, phone, name, role, password_hash, created_at)
@@ -411,6 +430,7 @@ export default async function directAuthRoutes(app) {
           orgId,
           userId,
           controllerName: request.body.controllerName ?? null,
+          installationId: request.body.installationId ?? null,
           bindHost: Boolean(request.body.bindHost),
           timestamp,
         });
@@ -435,7 +455,7 @@ export default async function directAuthRoutes(app) {
             name: displayName,
             role: 'owner',
           },
-          organization: { id: orgId, name: workspaceName, slug },
+          organization: { id: orgId, name: workspaceName, slug, plan: PERSONAL_PLAN },
           ...clientAccess,
         };
       });
@@ -467,12 +487,13 @@ export default async function directAuthRoutes(app) {
           totp: codeProperty,
           organization: slugProperty,
           controllerName: { type: 'string', minLength: 1, maxLength: 100 },
+          installationId: installationIdProperty,
           bindHost: { type: 'boolean' },
         },
       },
     },
   }, async (request, reply) => {
-    const { password, smsCode, totp, organization, controllerName, bindHost } = request.body;
+    const { password, smsCode, totp, organization, controllerName, installationId, bindHost } = request.body;
     if (!password && !smsCode) {
       throw issue(400, 'INVALID_REQUEST', '请输入登录密码或短信验证码');
     }
@@ -611,6 +632,7 @@ export default async function directAuthRoutes(app) {
           orgId: matchedUser.org_id,
           userId: matchedUser.id,
           controllerName: controllerName ?? null,
+          installationId: installationId ?? null,
           bindHost: Boolean(bindHost),
           timestamp,
         })

@@ -177,6 +177,24 @@ public enum ManagedNetwork {
         return unknown
     }
 
+    /// Runs `tailscale netcheck` through the bundled CLI against our daemon's socket (it reads the
+    /// daemon's DERP/STUN map from there) and interprets the result. Never throws: a failure to run the
+    /// check is itself reported as a diagnosis.
+    public static func diagnoseDirectPath(timeout: Int = 30) async -> DirectPathDiagnosis {
+        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
+            return .unavailable("未找到 Desk Remote 组网组件，无法进行网络检测。请覆盖安装最新的通用安装包。")
+        }
+        do {
+            let result = try await MacTools.run(executable, [socketArgument, "netcheck", "--format=json"],
+                                                timeout: timeout)
+            return DirectPathDiagnosis.interpret(netcheckOutput: result.data, exitStatus: result.status)
+        } catch is CancellationError {
+            return .unavailable("网络检测已取消。")
+        } catch {
+            return .unavailable("网络检测未能在 \(timeout) 秒内完成，当前网络可能拦截了探测流量。")
+        }
+    }
+
     static func awaitingPeer(establishing: Bool, attempt: Int, status: Int32, output: String) -> Bool {
         establishing && attempt < 6 && status != 0 &&
             output.trimmingCharacters(in: .whitespacesAndNewlines) == "no matching peer"

@@ -13,7 +13,9 @@ if options is None or {ref.get('id') for ref in components} != expected or len(c
     raise SystemExit('无法确认安装组件，已停止构建。')
 if mode not in ('test', 'release'):
     raise SystemExit('安装模式无效。')
-options.set('hostArchitectures', 'arm64')
+# Universal: Apple silicon and Intel. Hosting on Intel depends on the bundled
+# Sunshine build (the app checks its architecture at runtime).
+options.set('hostArchitectures', 'arm64,x86_64')
 ET.SubElement(root, 'title').text = 'Desk Remote' if mode == 'release' else 'Desk Remote（仅供内部测试）'
 ET.SubElement(root, 'domains', enable_anywhere='false', enable_currentUserHome='false', enable_localSystem='true')
 versions = ET.SubElement(ET.SubElement(root, 'volume-check'), 'allowed-os-versions')

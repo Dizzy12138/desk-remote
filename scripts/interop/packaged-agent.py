@@ -14,7 +14,7 @@ parser.add_argument('--sha256', required=True)
 args = parser.parse_args()
 os.umask(0o077)
 pkg = args.package.absolute()
-if pkg.is_symlink() or not pkg.name.endswith(' Mac arm64 TEST.pkg') or not pkg.is_file():
+if pkg.is_symlink() or not pkg.name.endswith(' Mac universal TEST.pkg') or not pkg.is_file():
     raise SystemExit('Expected local Mac TEST package')
 with pkg.open('rb') as fp:
     digest = hashlib.sha256()

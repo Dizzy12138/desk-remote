@@ -241,3 +241,34 @@ test('auth options advertise email verification and the advertised registration 
   const success = await request('POST', '/v1/auth/direct/register', null, { ...body, emailCode });
   assert.equal(success.status, 200);
 });
+
+test('native sign-in with an installation id rotates only that installation controller', async context => {
+  const { request } = await startServer(context);
+  const registered = await request('POST', '/v1/auth/direct/register', null, {
+    account: 'install.user@example.com', password: 'InstallStrong#2026',
+    controllerName: 'iPhone · 移动端', installationId: 'ios-11111111-aaaa',
+  });
+  assert.equal(registered.status, 200);
+  const first = registered.data.controller;
+
+  const login = body => request('POST', '/v1/auth/direct/login', null, {
+    account: 'install.user@example.com', password: 'InstallStrong#2026', ...body,
+  });
+  const again = await login({ controllerName: 'iPhone · 移动端', installationId: 'ios-11111111-aaaa' });
+  assert.equal(again.status, 200);
+  assert.equal(again.data.controller.id, first.id);
+  assert.equal((await request('GET', '/v1/devices', first.key)).status, 401);
+  assert.equal((await request('GET', '/v1/devices', again.data.controller.key)).status, 200);
+
+  const other = await login({ controllerName: 'iPad · 移动端', installationId: 'ipad-22222222-bbbb' });
+  assert.notEqual(other.data.controller.id, first.id);
+  // Without an installation id every sign-in adds a controller, as before.
+  const legacy = await login({ controllerName: 'Mac' });
+  assert.notEqual(legacy.data.controller.id, first.id);
+  for (const key of [again.data.controller.key, other.data.controller.key, legacy.data.controller.key]) {
+    assert.equal((await request('GET', '/v1/devices', key)).status, 200);
+  }
+
+  const invalid = await login({ controllerName: 'x', installationId: 'no spaces allowed' });
+  assert.equal(invalid.status, 400);
+});

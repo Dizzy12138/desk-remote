@@ -22,11 +22,24 @@ WIN_ASSETS = {
     "WINTUN-LICENSE.txt": "183adac21e7d96c508c8fd34d394b7b6708bc81564ad1bad61ab66143a008cd2",
     "LICENSE": "a7ca6186a7963a0a60740f6047760eecd7a0234e8c38bd7e1e0bbcb324bda45b",
 }
+# Digest of Contents/MacOS/<name>. Moonlight 6.2.0 is a universal (x86_64 + arm64)
+# binary. The pinned Sunshine is the arm64-only official build, so an Intel Mac can
+# control other devices but cannot host (the app detects this at runtime).
 MAC_APPS = {
     "Moonlight": ("com.moonlight-stream.Moonlight", "6.2.0",
                   "4e4feb8e42db03127a8a2d85b11f431868b4be196303328dde8be4c5e79cf64d"),
     "Sunshine": ("dev.lizardbyte.app.Sunshine", "2026.914.233613",
                  "29a1ae3cd6f4ad2dacd7bd5bb040af0e76b6ca955e8e97e05eb28c1b18589e63"),
+}
+# Official disk images the apps above are copied from (scripts/fetch-mac-vendor.sh).
+# Sunshine also publishes Sunshine-macOS-x86_64.dmg
+# (764b11674babac0cd838c2883359207a481c462f355ccbfd1ec91f6d44672101, executable
+# 3cbb774685bcc5ed6e8edfa24d6bbc2527bfd8fff6c8f67355e7a7cd69de340c); it is not bundled.
+MAC_DOWNLOADS = {
+    "Moonlight": ("https://github.com/moonlight-stream/moonlight-qt/releases/download/v6.2.0/Moonlight-6.2.0.dmg",
+                  "43617e5210d53968fcfb4a46526d1625a9056c6fe97e731673c31193dae776fc"),
+    "Sunshine": ("https://github.com/LizardByte/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg",
+                 "795f03a389c5726f9a7b15f501dc1ddf204b442cae565859ac83aae027a9e07c"),
 }
 
 
@@ -142,13 +155,16 @@ def verify_mac_destination(package_info):
         raise SystemExit("安装路径、旧版标识迁移或原子替换策略异常，可能生成重复的 Desk Remote.app")
 
 
-def verify_mac_package(expanded, app, network):
+def verify_mac_package(expanded, app, network, hooks=None):
+    """hooks: the directory holding the staged host-package and network-package scripts
+    (with the release version written in by mac-installer/stage-scripts.py)."""
     verify_mac_destination(expanded / "DeskRemoteApp.pkg/PackageInfo")
+    hooks = SCRIPTS if hooks is None else hooks
     parts = {"DeskRemoteApp.pkg": (app, "host-package"), "DeskNetwork.pkg": (network, "network-package")}
     if {p.name for p in expanded.glob("*.pkg")} != set(parts):
         raise SystemExit("Mac 安装包子包清单不匹配")
     for name, (payload, scripts) in parts.items():
-        for directory, expected in (("Payload", payload), ("Scripts", SCRIPTS / scripts)):
+        for directory, expected in (("Payload", payload), ("Scripts", hooks / scripts)):
             if tree(expanded / name / directory) != tree(expected):
                 raise SystemExit(f"{name} 的 {directory} 与当前构建不一致")
 
@@ -176,9 +192,14 @@ if __name__ == "__main__":
     mac = commands.add_parser("mac-package")
     for param in ("expanded", "app", "network"):
         mac.add_argument(param, type=Path)
+    mac.add_argument("--hooks", type=Path)
+    downloads = commands.add_parser("mac-downloads", help="print name, URL and SHA-256 of each pinned disk image")
     args = vars(parser.parse_args())
     if "mode" in args:
         args["release"] = args.pop("mode") == "release"
+    def print_downloads():
+        for name, (url, sha) in MAC_DOWNLOADS.items():
+            print(name, url, sha, MAC_APPS[name][2])
     action = {"windows-assets": verify_win_assets, "windows-exe": verify_windows, "mac-notary": verify_notary,
-              "mac-apps": verify_mac_apps, "mac-package": verify_mac_package}
+              "mac-apps": verify_mac_apps, "mac-package": verify_mac_package, "mac-downloads": print_downloads}
     action[args.pop("check")](**args)

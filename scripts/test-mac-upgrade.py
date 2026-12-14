@@ -1,12 +1,14 @@
 """Exercise the Installer migration on fixtures, without launchctl or real user data."""
 from pathlib import Path
 import plistlib
+import runpy
 import subprocess
 import sys
 import tempfile
 
 scripts = Path(__file__).resolve().parent
 current = plistlib.loads((scripts / 'controller-info.plist').read_bytes())
+render = runpy.run_path(str(scripts / 'mac-installer' / 'stage-scripts.py'))['render']
 
 
 def app(path, version, identifier='com.deskremote.app', build=None):
@@ -69,6 +71,11 @@ exec "$@"
 
     for phase in ['preinstall', 'postinstall']:
         raw = (scripts / 'host-package' / phase).read_text()
+        # Hooks refuse to run until package-mac.sh writes the release in.
+        unstaged = root / ('unstaged-' + phase)
+        unstaged.write_text(raw)
+        assert subprocess.run(['/bin/bash', str(unstaged)], env=env, capture_output=True).returncode != 0
+        raw = render(raw, current['CFBundleShortVersionString'], current['CFBundleVersion'])
         raw = raw.replace('/Applications/', str(apps) + '/').replace('/Library/Application Support/', str(support) + '/')
         raw = raw.replace('$HOME' + str(support), '$HOME/Library/Application Support')
         raw = raw.replace('/Library/Managed Preferences/', str(root / 'Managed Preferences') + '/')
@@ -95,10 +102,10 @@ exec "$@"
     future = apps / 'Desk Remote-7.localized' / target.name
     app(future, '2.0.0')
     failed = apps / 'Desk Remote-8.localized' / target.name
-    app(failed, '1.0.1', build='1001')
+    app(failed, current['CFBundleShortVersionString'], build=current['CFBundleVersion'])
     (failed.parent / '.localized').mkdir()
     newer = apps / 'Desk Remote-9.localized' / target.name
-    app(newer, '1.0.1', build='1002')
+    app(newer, current['CFBundleShortVersionString'], build=str(int(current['CFBundleVersion']) + 1))
     legacy_info = (target / 'Contents/Info.plist').read_bytes()
     install('preinstall')
     assert (target / 'Contents/Info.plist').read_bytes() == legacy_info

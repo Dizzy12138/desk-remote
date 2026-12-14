@@ -66,7 +66,7 @@ class P2pFileClient(
         mapOf("Authorization" to "Bearer ${endpoint.token}", "Host" to hostHeader)
     }
 
-    /** `GET /v1/p2p/ping` within [PING_TIMEOUT_MS]; any failure (timeout, refused, 401/403) means "use the relay". */
+    /** `GET /v1/p2p/ping` within [PING_TIMEOUT_MS]; any failure (timeout, refused, 401/403) means "no direct path". */
     fun ping(): Boolean = try {
         http.execute(http.request("GET", "v1/p2p/ping"), OkResult.serializer(), PING_TIMEOUT_MS).ok
     } catch (e: Exception) {
@@ -83,7 +83,7 @@ class P2pFileClient(
      * Streams [source] to the host as [fileId] (`PUT /v1/p2p/files/:fileId`). After an interruption or a transient
      * error it asks the host for its offset (`HEAD`) and resumes, at most [RetryPolicy.maxAttempts] - 1 times
      * (1 s, then 3 s apart). 409 `UPLOAD_OFFSET_MISMATCH` continues from the host's offset. Anything else (401, 403,
-     * 413, 422 checksum) is thrown at once: the caller falls back to the relay.
+     * 413, 422 checksum) is thrown at once.
      */
     fun upload(
         fileId: String,

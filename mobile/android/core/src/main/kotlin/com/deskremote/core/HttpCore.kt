@@ -14,13 +14,17 @@ import java.util.concurrent.TimeUnit
 internal val JsonMedia = "application/json; charset=utf-8".toMediaType()
 internal val OctetMedia = "application/octet-stream".toMediaType()
 
-/** Default client: generous read/write timeouts for 8 MiB chunks over slow mobile links. */
-fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
-    .connectTimeout(15, TimeUnit.SECONDS)
-    .readTimeout(60, TimeUnit.SECONDS)
-    .writeTimeout(120, TimeUnit.SECONDS)
-    .retryOnConnectionFailure(true)
-    .build()
+/**
+ * Default client: generous read/write timeouts for slow mobile links, and the desktop clients' certificate pin for
+ * the default server ([BootstrapPin]); all other servers use normal system validation.
+ */
+fun defaultHttpClient(): OkHttpClient = BootstrapPin.apply(
+    OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(120, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true),
+).build()
 
 /** Thin JSON-over-HTTP helper shared by the account and controller clients. */
 internal class HttpCore(
@@ -82,11 +86,8 @@ internal class HttpCore(
                 429 -> "RATE_LIMITED"
                 else -> "HTTP_$status"
             }
-            val message = parsed?.message?.takeIf { it.isNotBlank() } ?: when (status) {
-                429 -> "请求过于频繁，请稍后再试"
-                in 500..599 -> "服务暂时不可用（HTTP $status）"
-                else -> "请求失败（HTTP $status）"
-            }
+            // A blank message gets a readable fallback by status from DeskApiException.describe.
+            val message = parsed?.message.orEmpty()
             return DeskApiException(status, code, message, obj)
         }
     }

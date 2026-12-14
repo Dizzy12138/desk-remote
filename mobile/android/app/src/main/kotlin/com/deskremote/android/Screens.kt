@@ -59,6 +59,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.deskremote.core.ControlsUpdate
 import com.deskremote.core.Device
+import com.deskremote.core.LinkQuality
 import com.deskremote.core.StreamProfiles
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -310,7 +311,7 @@ private fun MeshCard(model: DeskViewModel) {
                 CopyRow(stringResource(R.string.mesh_key), mesh.ticket.key, sensitive = true)
             }
         }
-        val installed = ExternalApps.isInstalled(context, ExternalApps.TAILSCALE)
+        val installed = model.tailscaleInstalled
         Button(onClick = { ExternalApps.launchOrInstall(context, ExternalApps.TAILSCALE) }) {
             Text(stringResource(if (installed) R.string.mesh_open_tailscale else R.string.mesh_install_tailscale))
         }
@@ -331,7 +332,7 @@ private fun SessionScreen(model: DeskViewModel) {
         StepCard(stringResource(R.string.session_moonlight_title)) {
             Text(stringResource(R.string.session_moonlight_body))
             session.address?.let { CopyRow(stringResource(R.string.session_host_address), it) }
-            val installed = ExternalApps.isInstalled(context, ExternalApps.MOONLIGHT)
+            val installed = model.moonlightInstalled
             Button(onClick = { model.holdThenLaunch { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) } }) {
                 Text(stringResource(if (installed) R.string.session_open_moonlight else R.string.session_install_moonlight))
             }
@@ -351,8 +352,13 @@ private fun SessionScreen(model: DeskViewModel) {
                 }
             }
             if (model.pinSubmitted) {
-                if (model.pairingDone) Text(stringResource(R.string.session_pin_done))
-                else OutlinedButton(onClick = model::confirmPaired) { Text(stringResource(R.string.session_pin_done)) }
+                // The host does not report a finished pairing to the server, so the user confirms it here.
+                if (model.pairingDone) {
+                    Text(stringResource(R.string.session_pin_done))
+                } else {
+                    Text(stringResource(R.string.session_pin_confirm_hint), style = MaterialTheme.typography.bodySmall)
+                    OutlinedButton(onClick = model::confirmPaired) { Text(stringResource(R.string.session_pin_done)) }
+                }
             }
         }
 
@@ -364,7 +370,8 @@ private fun SessionScreen(model: DeskViewModel) {
             }
             model.path?.let { path ->
                 val latency = model.latencyMs?.let { " · %.0f ms".format(it) }.orEmpty()
-                Text("${stringResource(R.string.session_path)}：${path.label}$latency", style = MaterialTheme.typography.bodySmall)
+                val quality = model.linkQuality?.takeIf { it == LinkQuality.HIGH_LATENCY }?.let { " · ${it.label}" }.orEmpty()
+                Text("${stringResource(R.string.session_path)}：${path.label}$latency$quality", style = MaterialTheme.typography.bodySmall)
             }
             if (model.profileChanged) Text(stringResource(R.string.session_path_changed), color = MaterialTheme.colorScheme.error)
             Button(onClick = { model.holdThenLaunch { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) } }) {
@@ -372,38 +379,22 @@ private fun SessionScreen(model: DeskViewModel) {
             }
         }
 
-        StepCard(stringResource(R.string.controls_title)) {
-            ControlSwitch(R.string.control_privacy, R.string.control_privacy_desc, model.controls.privacyScreen, caps.privacyScreen, model.busy) {
-                model.setControl(ControlsUpdate(privacyScreen = it))
-            }
-            ControlSwitch(R.string.control_block_input, R.string.control_block_input_desc, model.controls.blockInput, caps.privacyScreen, model.busy) {
-                model.setControl(ControlsUpdate(blockInput = it))
-            }
-            ControlSwitch(R.string.control_lock_on_end, R.string.control_lock_on_end_desc, model.controls.lockOnEnd, caps.remoteLock, model.busy) {
-                model.setControl(ControlsUpdate(lockOnEnd = it))
-            }
-            OutlinedButton(onClick = model::lockNow, enabled = caps.remoteLock && !model.busy) {
-                Text(stringResource(R.string.control_lock_now))
-            }
-            if (!caps.remoteLock) Text(stringResource(R.string.control_disabled_by_policy), style = MaterialTheme.typography.bodySmall)
-        }
-
-        StepCard(stringResource(R.string.clipboard_title)) {
-            if (!caps.clipboard) {
-                Text(stringResource(R.string.clipboard_disabled))
-            } else {
-                OutlinedTextField(
-                    value = model.clipboardInput, onValueChange = { model.clipboardInput = it },
-                    label = { Text(stringResource(R.string.clipboard_hint)) }, modifier = Modifier.fillMaxWidth(), maxLines = 5,
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = { ExternalApps.paste(context)?.let { model.clipboardInput = it } }) {
-                        Text(stringResource(R.string.clipboard_paste))
-                    }
-                    Button(onClick = model::sendClipboard, enabled = model.clipboardInput.isNotEmpty() && !model.busy) {
-                        Text(stringResource(R.string.clipboard_send))
-                    }
+        // This release advertises no host-side controls; show the card only when the server does.
+        if (caps.anyControl) {
+            StepCard(stringResource(R.string.controls_title)) {
+                ControlSwitch(R.string.control_privacy, R.string.control_privacy_desc, model.controls.privacyScreen, caps.privacyScreen, model.busy) {
+                    model.setControl(ControlsUpdate(privacyScreen = it))
                 }
+                ControlSwitch(R.string.control_block_input, R.string.control_block_input_desc, model.controls.blockInput, caps.blockInput, model.busy) {
+                    model.setControl(ControlsUpdate(blockInput = it))
+                }
+                ControlSwitch(R.string.control_lock_on_end, R.string.control_lock_on_end_desc, model.controls.lockOnEnd, caps.lockOnEnd, model.busy) {
+                    model.setControl(ControlsUpdate(lockOnEnd = it))
+                }
+                OutlinedButton(onClick = model::lockNow, enabled = caps.remoteLock && !model.busy) {
+                    Text(stringResource(R.string.control_lock_now))
+                }
+                if (!caps.remoteLock) Text(stringResource(R.string.control_not_available), style = MaterialTheme.typography.bodySmall)
             }
         }
 
@@ -422,6 +413,14 @@ private fun SessionScreen(model: DeskViewModel) {
             }
         }
 
+        if (!caps.clipboard || !caps.anyControl) {
+            Text(
+                stringResource(R.string.session_features_unavailable),
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(vertical = 6.dp),
+            )
+        }
+
         Button(
             onClick = model::endSession,
             modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
@@ -438,15 +437,11 @@ private fun UploadProgressView(model: DeskViewModel) {
             LinearProgressIndicator(progress = { u.fraction }, modifier = Modifier.fillMaxWidth())
         }
         is UploadUi.Sending -> {
-            val route = stringResource(if (u.direct) R.string.files_route_direct else R.string.files_route_relay)
-            Text("${stringResource(R.string.files_sending)} ${u.name} · ${u.sent / 1_048_576}/${u.total / 1_048_576} MB · $route")
+            Text("${stringResource(R.string.files_sending)} ${u.name} · ${u.sent / 1_048_576}/${u.total / 1_048_576} MB · ${stringResource(R.string.files_route_direct)}")
             LinearProgressIndicator(progress = { u.fraction }, modifier = Modifier.fillMaxWidth())
         }
         is UploadUi.Retrying -> Text("${stringResource(R.string.files_retrying)}（${u.attempt}）")
-        is UploadUi.Done -> {
-            val route = stringResource(if (u.direct) R.string.files_route_direct else R.string.files_route_relay)
-            Text("${stringResource(R.string.files_done)}：${u.name}（$route）")
-        }
+        is UploadUi.Done -> Text("${stringResource(R.string.files_done)}：${u.name}")
         is UploadUi.Failed -> Text("${u.name}：${u.message}", color = MaterialTheme.colorScheme.error)
     }
 }
@@ -456,8 +451,7 @@ private fun DownloadProgressView(model: DeskViewModel) {
     when (val d = model.download) {
         null -> Unit
         is DownloadUi.Receiving -> {
-            val route = stringResource(if (d.direct) R.string.files_route_direct else R.string.files_route_relay)
-            Text("${stringResource(R.string.files_receiving)} ${d.name} · ${d.received / 1_048_576} MB · $route")
+            Text("${stringResource(R.string.files_receiving)} ${d.name} · ${d.received / 1_048_576} MB · ${stringResource(R.string.files_route_direct)}")
             val fraction = d.fraction
             if (fraction != null) {
                 LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
@@ -465,7 +459,6 @@ private fun DownloadProgressView(model: DeskViewModel) {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }
         }
-        is DownloadUi.WaitingForRelay -> Text("${d.name}：${stringResource(R.string.files_waiting_relay)}")
         is DownloadUi.Done -> Text(stringResource(R.string.files_received, d.name, d.path))
         is DownloadUi.Failed -> Text("${d.name}：${d.message}", color = MaterialTheme.colorScheme.error)
     }
@@ -473,13 +466,13 @@ private fun DownloadProgressView(model: DeskViewModel) {
 
 @Composable
 private fun ControlSwitch(title: Int, description: Int, checked: Boolean, allowed: Boolean, busy: Boolean, onChange: (Boolean) -> Unit) {
-    // Turning a control off is always allowed; turning it on needs the organization's permission.
+    // Turning a control off is always allowed; turning it on needs the capability.
     val enabled = !busy && (allowed || checked)
     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.weight(1f)) {
             Text(stringResource(title))
             Text(
-                stringResource(if (allowed) description else R.string.control_disabled_by_policy),
+                stringResource(if (allowed) description else R.string.control_not_available),
                 style = MaterialTheme.typography.bodySmall,
             )
         }

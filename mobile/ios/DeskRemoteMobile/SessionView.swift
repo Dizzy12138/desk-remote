@@ -48,7 +48,7 @@ struct SessionView: View {
                 Button("结束会话", role: .destructive) { Task { await model.endSession() } }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("结束后 Moonlight 的画面会断开，对方电脑会撤销隐私屏和输入屏蔽。")
+                Text("结束后 Moonlight 的画面会断开。")
             }
             .fileImporter(isPresented: $importingFile, allowedContentTypes: [.item], allowsMultipleSelection: false) { result in
                 switch result {
@@ -118,12 +118,13 @@ struct SessionView: View {
     @ViewBuilder
     private var streamSection: some View {
         Section {
-            Picker("Tailscale 显示的连接方式", selection: Binding<DeskStreamPathClass?>(
+            // Direct-only: there is no relay choice. Reporting a relay path would end the session.
+            Picker("连接方式（用于推荐画质）", selection: Binding<DeskStreamPathClass?>(
                 get: { model.reportedPath },
                 set: { value in if let value { Task { await model.reportPath(value) } } }
             )) {
                 Text("未选择").tag(DeskStreamPathClass?.none)
-                ForEach(DeskStreamPathClass.allCases) { path in
+                ForEach(MobileModel.reportablePaths) { path in
                     Text(path.label).tag(DeskStreamPathClass?.some(path))
                 }
             }
@@ -181,47 +182,38 @@ struct SessionView: View {
     @ViewBuilder
     private var transferSection: some View {
         let capabilities = model.capabilities
-        if capabilities?.clipboard != false || capabilities?.fileTransfer != false {
-            Section {
-                if capabilities?.clipboard != false {
-                    Button {
-                        Task { await model.sendClipboard() }
-                    } label: {
-                        Label("发送手机剪贴板到远端", systemImage: "doc.on.clipboard")
-                    }
-                    Button {
-                        Task { await model.pullClipboard() }
-                    } label: {
-                        Label("复制远端剪贴板", systemImage: "arrow.down.doc")
+        Section {
+            if capabilities?.fileTransfer == true {
+                if let receiving = model.receiving {
+                    ProgressView(value: receiving.fraction) {
+                        Text("正在接收 \(receiving.name)").lineLimit(1)
+                    } currentValueLabel: {
+                        Text("\(Int(receiving.fraction * 100))%")
                     }
                 }
-                if capabilities?.fileTransfer != false {
-                    if let receiving = model.receiving {
-                        ProgressView(value: receiving.fraction) {
-                            Text("正在接收 \(receiving.name)").lineLimit(1)
-                        } currentValueLabel: {
-                            Text("\(Int(receiving.fraction * 100))%")
-                        }
+                if let transfer = model.transfer {
+                    ProgressView(value: transfer.fraction) {
+                        Text("正在发送 \(transfer.name)").lineLimit(1)
+                    } currentValueLabel: {
+                        Text("\(Int(transfer.fraction * 100))%")
                     }
-                    if let transfer = model.transfer {
-                        ProgressView(value: transfer.fraction) {
-                            Text("正在发送 \(transfer.name)").lineLimit(1)
-                        } currentValueLabel: {
-                            Text("\(Int(transfer.fraction * 100))%")
-                        }
-                    } else {
-                        Button {
-                            importingFile = true
-                        } label: {
-                            Label("从「文件」选择并发送", systemImage: "folder")
-                        }
+                } else {
+                    Button {
+                        importingFile = true
+                    } label: {
+                        Label("从「文件」选择并发送", systemImage: "folder")
                     }
                 }
-            } header: {
-                Text("剪贴板与文件")
-            } footer: {
-                Text("优先经私网直连传输，失败时自动改走服务器中转并续传，完成后校验 SHA-256；对方保存在「下载/DeskRemote」，对方发来的文件保存在本 App 的 DeskRemote 文件夹。")
+            } else {
+                Text("本次会话不能传输文件：组织未开放文件传输，或被控端版本过旧、尚未接入直连网络。")
+                    .font(.footnote).foregroundStyle(.secondary)
             }
+            Text("剪贴板同步、隐私屏、屏蔽键鼠和远程锁屏：当前版本未开放。")
+                .font(.footnote).foregroundStyle(.secondary)
+        } header: {
+            Text("文件")
+        } footer: {
+            Text("文件只在两台设备直连时传输，服务器不中转；完成后校验 SHA-256。对方保存在「下载/DeskRemote」，对方发来的文件保存在本 App 的 DeskRemote 文件夹。无法直连时请确认双方在线，或切换网络（例如手机热点）后重试。")
         }
     }
 }

@@ -4,13 +4,11 @@ import android.content.Context
 import android.content.SharedPreferences
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKey
-import com.deskremote.core.DeskJson
-import com.deskremote.core.UploadCheckpoint
-import kotlinx.serialization.Serializable
+import com.deskremote.core.AccountClient
 import java.security.KeyStore
 
 /**
- * Server URL, controller key and the in-progress upload checkpoint, encrypted with an Android Keystore key.
+ * Server URL, controller key and installation id, encrypted with an Android Keystore key.
  *
  * The Keystore is unreliable on some devices (corrupted key after an OS update or restore, vendor bugs): opening or
  * decrypting can throw. Then the encrypted file and its master key are deleted and recreated once (the user signs
@@ -34,19 +32,22 @@ class SecureStore(context: Context) {
         get() = values.get(ACCOUNT)
         set(value) = values.put(ACCOUNT, value)
 
-    /** Upload checkpoint plus the content URI it belongs to, so a restarted app can resume the same upload. */
-    var pendingUpload: PendingUpload?
-        get() = values.get(UPLOAD)?.let { runCatching { DeskJson.decodeFromString(PendingUpload.serializer(), it) }.getOrNull() }
-        set(value) = values.put(UPLOAD, value?.let { DeskJson.encodeToString(PendingUpload.serializer(), it) })
+    /**
+     * Random id of this installation, sent to `/v1/me/mobile-controller` so this phone keeps its own controller:
+     * signing in on another phone or the web no longer signs this one out. Created on first use and kept across
+     * sign-outs (a reinstall, or a lost Keystore, starts a new one). Never part of a backup.
+     */
+    val installationId: String
+        @Synchronized get() = values.get(INSTALLATION)?.takeIf { AccountClient.INSTALLATION_ID.matches(it) }
+            ?: AccountClient.newInstallationId().also { values.put(INSTALLATION, it) }
+
+    init {
+        // Relay upload checkpoints of older versions: the relay is gone, nothing can resume them.
+        values.put(LEGACY_UPLOAD, null)
+    }
 
     fun signOut() {
         values.put(KEY, null)
-        values.put(UPLOAD, null)
-    }
-
-    @Serializable
-    data class PendingUpload(val uri: String, val lease: String, val uploadId: String, val name: String, val size: Long, val sha256: String) {
-        fun checkpoint() = UploadCheckpoint(lease, uploadId, name, size, sha256)
     }
 
     private interface Values {
@@ -80,7 +81,8 @@ class SecureStore(context: Context) {
         const val SERVER = "server_url"
         const val KEY = "controller_key"
         const val ACCOUNT = "last_account"
-        const val UPLOAD = "pending_upload"
+        const val LEGACY_UPLOAD = "pending_upload"
+        const val INSTALLATION = "installation_id"
         /** MasterKey.DEFAULT_MASTER_KEY_ALIAS (the alias MasterKey.Builder uses without an explicit one). */
         const val MASTER_KEY_ALIAS = "_androidx_security_master_key_"
 

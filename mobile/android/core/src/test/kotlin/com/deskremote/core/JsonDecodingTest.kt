@@ -12,18 +12,18 @@ class JsonDecodingTest {
     private val stream = """
         {"quality":"auto","codec":"hevc","source":{"width":3840,"height":2160},
          "direct":{"tier":"2160p60","width":3840,"height":2160,"fps":60,"codec":"hevc","bitrateKbps":50000},
-         "relay":{"tier":"1080p60","width":1920,"height":1080,"fps":60,"codec":"hevc","bitrateKbps":12000},
+         "relay":{"tier":"","width":0,"height":0,"fps":0,"codec":"hevc","bitrateKbps":0},
          "ladder":{"direct":[
             {"tier":"2160p60","width":3840,"height":2160,"fps":60,"codec":"hevc","bitrateKbps":50000},
             {"tier":"1440p60","width":2560,"height":1440,"fps":60,"codec":"hevc","bitrateKbps":25000},
             {"tier":"1080p60","width":1920,"height":1080,"fps":60,"codec":"hevc","bitrateKbps":12000},
             {"tier":"1080p30","width":1920,"height":1080,"fps":30,"codec":"hevc","bitrateKbps":6000}],
-          "relay":[
-            {"tier":"1080p60","width":1920,"height":1080,"fps":60,"codec":"hevc","bitrateKbps":12000},
-            {"tier":"1080p30","width":1920,"height":1080,"fps":30,"codec":"hevc","bitrateKbps":6000}]}}
+          "relay":[]}}
     """.trimIndent()
 
-    private val caps = """{"clipboard":true,"fileTransfer":true,"maxFileTransferMb":2048,"privacyScreen":true,"remoteLock":false,"resumableUpload":true}"""
+    /** `directCapabilities` of server/src/services/sessions.mjs plus the file-transfer policy. */
+    private val caps = """{"directOnly":true,"relayAllowed":false,"clipboard":false,"resumableUpload":false,
+        "privacyScreen":false,"blockInput":false,"remoteLock":false,"lockOnEnd":false,"fileTransfer":true,"maxFileTransferMb":2048}"""
 
     @Test
     fun `pending session`() {
@@ -38,6 +38,11 @@ class JsonDecodingTest {
         assertNull(s.controls)
         assertEquals(2048, s.capabilities.maxFileTransferMb)
         assertFalse(s.capabilities.remoteLock)
+        assertTrue(s.capabilities.directOnly)
+        assertFalse(s.capabilities.relayAllowed)
+        assertFalse(s.capabilities.clipboard)
+        assertFalse(s.capabilities.anyControl)
+        assertTrue(s.capabilities.fileTransfer)
         assertEquals("DELL U2723QE", s.displays.single().name)
         assertEquals(4, s.stream!!.ladder.direct.size)
     }
@@ -47,14 +52,17 @@ class JsonDecodingTest {
         val s = DeskJson.decodeFromString(SessionState.serializer(), """
             {"lease":"$LEASE","state":"active","address":"100.64.0.7","pin":"0421","deviceID":"d1","displayIndex":1,
              "displays":[],"capabilities":$caps,"stream":$stream,
-             "controls":{"privacyScreen":true,"blockInput":false,"lockOnEnd":true},"streamPath":"relay","futureField":42}
+             "controls":{"privacyScreen":true,"blockInput":false,"lockOnEnd":true},"streamPath":"direct","futureField":42}
         """)
         assertTrue(s.isActive)
         assertEquals("100.64.0.7", s.address)
         assertEquals("0421", s.pin)
         assertEquals(Controls(privacyScreen = true, blockInput = false, lockOnEnd = true), s.controls)
-        assertEquals(StreamPath.RELAY, StreamPath.fromWire(s.streamPath))
-        assertEquals(12000, s.stream!!.relay.bitrateKbps)
+        assertEquals(StreamPath.DIRECT, StreamPath.fromWire(s.streamPath))
+        assertEquals(StreamPath.LOCAL, StreamPath.fromWire("local"))
+        // A legacy relay lease never maps to a path the app could report back.
+        assertNull(StreamPath.fromWire("relay"))
+        assertEquals(50000, s.stream!!.direct.bitrateKbps)
     }
 
     @Test
@@ -82,21 +90,14 @@ class JsonDecodingTest {
     }
 
     @Test
-    fun `controls result, stream report and upload status`() {
+    fun `controls result and stream report`() {
         val controls = DeskJson.decodeFromString(ControlsResult.serializer(),
             """{"ok":true,"controls":{"privacyScreen":true,"blockInput":true,"lockOnEnd":false}}""")
         assertTrue(controls.controls.blockInput)
 
-        val report = DeskJson.decodeFromString(StreamReportResult.serializer(), """{"ok":true,"path":"relay",
+        val report = DeskJson.decodeFromString(StreamReportResult.serializer(), """{"ok":true,"path":"direct",
             "profile":{"tier":"1080p60","width":1920,"height":1080,"fps":60,"codec":"hevc","bitrateKbps":12000},"stream":$stream}""")
         assertEquals("1080p60", report.profile.tier)
-
-        val done = DeskJson.decodeFromString(UploadStatus.serializer(), """{"id":"$UPLOAD_ID","name":"a.bin","size":10,
-            "sha256":"ab","direction":"controller-to-host","createdAt":5,"offset":10,"complete":true}""")
-        assertTrue(done.complete)
-        val created = DeskJson.decodeFromString(UploadStatus.serializer(), """{"id":"$UPLOAD_ID","name":"a.bin","size":10,"offset":0,"chunkLimit":67108864}""")
-        assertEquals(67_108_864, created.chunkLimit)
-        assertFalse(created.complete)
     }
 
     @Test
@@ -118,6 +119,38 @@ class JsonDecodingTest {
         val gateway = HttpCore.errorFrom(502, "<html>Bad gateway</html>")
         assertEquals("HTTP_502", gateway.code)
         assertTrue(gateway.isTransient)
+        assertEquals("服务暂时不可用，请稍后再试（错误码：HTTP_502）", gateway.message)
+    }
+
+    @Test
+    fun `direct-only errors carry plain guidance`() {
+        val direct = HttpCore.errorFrom(409, """{"code":"DIRECT_REQUIRED","message":"未能建立设备直连，当前会话已结束。请检查双方网络后重连。"}""")
+        assertEquals(DeskApiException.DIRECT_REQUIRED, direct.code)
+        assertTrue(direct.message!!.startsWith("未能建立设备直连，当前会话已结束。"))
+        for (hint in listOf("在线", "手机热点", "UDP")) assertTrue(direct.message!!.contains(hint), hint)
+        assertEquals("未能建立设备直连，当前会话已结束。请检查双方网络后重连。", direct.serverMessage)
+
+        val bare = DeskApiException(409, DeskApiException.DIRECT_REQUIRED, "")
+        assertTrue(bare.message!!.startsWith("未能建立设备直连"))
+
+        val relay = HttpCore.errorFrom(410, """{"code":"RELAY_DISABLED","message":"仅支持设备直连，服务器不再中转文件或剪贴板。"}""")
+        assertTrue(relay.message!!.contains("设备直连"))
+        assertTrue(relay.message!!.contains("手机热点"))
+        assertFalse(relay.message!!.contains("RELAY_DISABLED"))
+    }
+
+    @Test
+    fun `raw status lines are never the whole message`() {
+        for ((status, raw) in listOf(404 to "", 403 to "HTTP 403 (FORBIDDEN)", 500 to "请求失败（HTTP 500）", 418 to "  ")) {
+            val error = DeskApiException(status, "SOME_CODE", raw)
+            val text = error.message!!
+            assertFalse(text.startsWith("HTTP "), text)
+            assertFalse(text.startsWith("请求失败（HTTP"), text)
+            assertTrue(text.contains("SOME_CODE"), text) // the code stays available for support, after plain text
+        }
+        assertEquals("登录已失效，请重新登录（错误码：UNAUTHORIZED）", HttpCore.errorFrom(401, "").message)
+        // A real server message is kept as it is.
+        assertEquals("设备码或连接密码错误", DeskApiException(401, "BAD_CODE", "设备码或连接密码错误").message)
     }
 
     @Test

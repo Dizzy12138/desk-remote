@@ -2,6 +2,7 @@ package com.deskremote.android
 
 import android.app.Application
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
@@ -18,17 +19,16 @@ import com.deskremote.core.ControlsUpdate
 import com.deskremote.core.DeskApiException
 import com.deskremote.core.Device
 import com.deskremote.core.DirectLoginRequest
-import com.deskremote.core.LatencyPathEstimator
+import com.deskremote.core.DirectTransferException
+import com.deskremote.core.LinkQuality
 import com.deskremote.core.NetworkTicket
 import com.deskremote.core.OrganizationChoice
 import com.deskremote.core.ControllerEvents
 import com.deskremote.core.DownloadProgress
 import com.deskremote.core.FileTransfers
 import com.deskremote.core.OfferedFile
-import com.deskremote.core.ReceiveOutcome
-import com.deskremote.core.ResumableDownloader
+import com.deskremote.core.PartFiles
 import com.deskremote.core.SessionUpdate
-import com.deskremote.core.TransferRoute
 import com.deskremote.core.ServerUrl
 import com.deskremote.core.SessionEnd
 import com.deskremote.core.SessionEndedException
@@ -62,19 +62,18 @@ import java.net.Socket
 
 enum class Screen { Login, Devices, Code, Mesh, Waiting, Session }
 
+/** A file this phone sends to the host, always peer-to-peer over the mesh. */
 sealed interface UploadUi {
     data class Hashing(val name: String, val fraction: Float) : UploadUi
-    data class Sending(val name: String, val fraction: Float, val sent: Long, val total: Long, val direct: Boolean = false) : UploadUi
+    data class Sending(val name: String, val fraction: Float, val sent: Long, val total: Long) : UploadUi
     data class Retrying(val name: String, val attempt: Int) : UploadUi
-    data class Done(val name: String, val direct: Boolean = false) : UploadUi
+    data class Done(val name: String) : UploadUi
     data class Failed(val name: String, val message: String) : UploadUi
 }
 
-/** Files the host sends to this phone (peer-to-peer `file-offered`, or relay `file-transferred`). */
+/** Files the host sends to this phone (peer-to-peer `file-offered`). */
 sealed interface DownloadUi {
-    data class Receiving(val name: String, val fraction: Float?, val received: Long, val direct: Boolean) : DownloadUi
-    /** The mesh path failed: the host is re-sending the file through the server. */
-    data class WaitingForRelay(val name: String) : DownloadUi
+    data class Receiving(val name: String, val fraction: Float?, val received: Long) : DownloadUi
     data class Done(val name: String, val path: String) : DownloadUi
     data class Failed(val name: String, val message: String) : DownloadUi
 }
@@ -98,7 +97,8 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     var message by mutableStateOf<String?>(null)
 
     // ---- login
-    var serverInput by mutableStateOf(store.serverUrl.orEmpty())
+    /** The last server used, else the build's default server (the desktop clients' default). */
+    var serverInput by mutableStateOf(store.serverUrl ?: BuildConfig.DEFAULT_SERVER)
     var accountInput by mutableStateOf(store.lastAccount.orEmpty())
     var passwordInput by mutableStateOf("")
     var smsMode by mutableStateOf(false)
@@ -130,7 +130,6 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var pairingDone by mutableStateOf(false)
         private set
-    var clipboardInput by mutableStateOf("")
     var upload by mutableStateOf<UploadUi?>(null)
         private set
     var download by mutableStateOf<DownloadUi?>(null)
@@ -139,9 +138,17 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         private set
     var latencyMs by mutableStateOf<Double?>(null)
         private set
+    var linkQuality by mutableStateOf<LinkQuality?>(null)
+        private set
     var recommended by mutableStateOf<StreamProfile?>(null)
         private set
     var profileChanged by mutableStateOf(false)
+        private set
+
+    // ---- companion apps (re-checked on every resume, so the buttons never say "install" for an installed app)
+    var tailscaleInstalled by mutableStateOf(false)
+        private set
+    var moonlightInstalled by mutableStateOf(false)
         private set
 
     /** Consent wait, renewal and path probing of the current session; cancelling it stops all three. */
@@ -150,7 +157,14 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     private var serverCheckJob: Job? = null
 
     init {
+        refreshInstalledApps()
         if (api != null) refreshDevices()
+    }
+
+    fun refreshInstalledApps() {
+        val app = getApplication<Application>()
+        tailscaleInstalled = ExternalApps.isInstalled(app, ExternalApps.TAILSCALE)
+        moonlightInstalled = ExternalApps.isInstalled(app, ExternalApps.MOONLIGHT)
     }
 
     private fun restoreApi(): ControllerApi? {
@@ -290,7 +304,8 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                     message = str(R.string.login_totp_enroll_required)
                     return@launchBusy
                 }
-                io { client.provisionMobileController() }
+                // One controller per installation: other phones and the web stay signed in.
+                io { client.provisionMobileController(store.installationId, Build.MODEL) }
             } finally {
                 // The controller key is all the app keeps: always end the cookie session, also when provisioning
                 // failed (e.g. 403 CONTROLLER_DISABLED), so no signed-in browser session lingers on the server.
@@ -396,6 +411,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         profileChanged = false
         path = null
         latencyMs = null
+        linkQuality = null
         recommended = null
         screen = if (initial.isPending) Screen.Waiting else Screen.Session
         // Started now, while the app is in the foreground: Android 12+ refuses to start it later from the background.
@@ -431,7 +447,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         session = full
         controls = full.controls ?: controls
         path = StreamPath.fromWire(full.streamPath)
-        recommended = full.stream?.let { StreamProfiles.select(it, path ?: StreamPath.DIRECT, maxHeight = screenLongSide()) }
+        recommended = full.stream?.let { StreamProfiles.select(it, maxHeight = screenLongSide()) }
         screen = Screen.Session
         val end = coroutineScope {
             val probe = full.address?.let { address -> launch { probePath(api, lease, address) } }
@@ -450,33 +466,41 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Every 15 s: TCP connect latency to the host's Sunshine port over the mesh → estimated path (heuristic,
-     * see LatencyPathEstimator) → debounced → reported; the server answers with the recommended profile.
+     * Every 15 s: TCP connect latency to the host's Sunshine port over the mesh.
+     * - The first successful connect confirms the direct path and reports `direct` once. Nothing is reported from a
+     *   latency guess and nothing on a failed probe: reporting `relay` would make the server end the session
+     *   (409 `DIRECT_REQUIRED`), and slow 4G or cross-city links are still direct.
+     * - Latency only adjusts the recommended Moonlight profile (one rung lower while it stays high).
      */
     private suspend fun probePath(api: ControllerApi, lease: String, address: String) {
-        val estimator = LatencyPathEstimator()
         val advisor = StreamAdvisor(initialPath = path)
+        var firstQuality = true
         while (true) {
             val measured = io { connectLatency(address, SUNSHINE_PORT) }
             if (measured != null) {
                 latencyMs = measured
-                val sample = estimator.estimate(measured, advisor.currentPath)
-                val changed = advisor.onProbe(sample)
-                if (changed != null) {
-                    path = changed
-                    val result = try {
-                        io { api.reportStream(lease, StreamReport(changed.wire, recommended?.tier, measured.coerceAtMost(60_000.0))) }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (e: Exception) {
-                        null
-                    }
-                    if (result != null) {
-                        val next = StreamProfiles.select(result.stream, changed, maxHeight = screenLongSide())
+                advisor.onLatency(measured)?.let { quality ->
+                    linkQuality = quality
+                    session?.takeIf { it.lease == lease }?.stream?.let { stream ->
+                        val next = StreamProfiles.select(stream, quality, maxHeight = screenLongSide())
                         if (advisor.needsRestart(recommended, next)) {
-                            profileChanged = recommended != null
+                            profileChanged = !firstQuality && recommended != null
                             recommended = next
                         }
+                    }
+                    firstQuality = false
+                }
+                advisor.onReachable()?.let { reached ->
+                    path = reached
+                    try {
+                        io { api.reportStream(lease, StreamReport(reached.wire, recommended?.tier, measured.coerceAtMost(60_000.0))) }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: DeskApiException) {
+                        // The server ended the session: show its reason and guidance instead of a later renewal error.
+                        if (e.code == DeskApiException.DIRECT_REQUIRED) throw SessionEndedException(SessionEnd.Failed(e))
+                    } catch (e: Exception) {
+                        // Bookkeeping only: the session goes on.
                     }
                 }
             }
@@ -630,25 +654,12 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // ---- clipboard
-
-    fun sendClipboard() {
-        val lease = session?.lease ?: return
-        val text = clipboardInput
-        if (text.isEmpty()) return
-        launchBusy {
-            val api = requireApi()
-            io { api.sendClipboard(lease, text) }
-            clipboardInput = ""
-            message = str(R.string.clipboard_sent)
-        }
-    }
-
     // ---- files
 
+    /** Sends a picked file to the host peer-to-peer. There is no server relay: without a direct path it fails clearly. */
     fun sendFile(uri: Uri) {
-        val lease = session?.lease ?: return
         val capabilities = session?.capabilities ?: return
+        val lease = session?.lease ?: return
         val api = api ?: return
         if (uploadJob?.isActive == true) return
         val app = getApplication<Application>()
@@ -661,42 +672,29 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                     upload = UploadUi.Failed(name, app.getString(R.string.files_too_large, capabilities.maxFileTransferMb.toInt()))
                     return@launch
                 }
-                val resume = store.pendingUpload?.takeIf { it.uri == uri.toString() && it.lease == lease }?.checkpoint()
                 val job = coroutineContext[Job]!!
-                var direct = false
                 val result = io {
                     FileTransfers(api, http).send(
-                        lease, session?.takeIf { it.lease == lease }?.p2p, source, resume,
-                        onCheckpoint = { cp ->
-                            store.pendingUpload = SecureStore.PendingUpload(uri.toString(), cp.lease, cp.uploadId, cp.name, cp.size, cp.sha256)
-                        },
-                        onRoute = { route -> direct = route == TransferRoute.DIRECT },
+                        session?.takeIf { it.lease == lease }?.p2p, source,
                         onProgress = { p ->
                             upload = when (p) {
                                 is UploadProgress.Hashing -> UploadUi.Hashing(name, p.bytes.toFloat() / p.total)
-                                is UploadProgress.Sending -> UploadUi.Sending(name, p.offset.toFloat() / p.total, p.offset, p.total, direct)
+                                is UploadProgress.Sending -> UploadUi.Sending(name, p.offset.toFloat() / p.total, p.offset, p.total)
                                 is UploadProgress.Retrying -> UploadUi.Retrying(name, p.attempt)
                             }
                         },
                         cancelled = { !job.isActive },
                     )
                 }
-                store.pendingUpload = null
-                // One notice per file: the host's later `file-delivered` update for a direct send is not shown again.
-                upload = UploadUi.Done(result.name, result.route == TransferRoute.DIRECT)
+                // One notice per file: the host's later `file-delivered` update is not shown again.
+                upload = UploadUi.Done(result.name)
             } catch (e: CancellationException) {
                 upload = null
                 throw e
             } catch (e: CancelledException) {
                 upload = null
-            } catch (e: DeskApiException) {
-                // The server dropped the upload (gone, or the finished file failed its checksum): never resume it.
-                if (e.code == DeskApiException.UPLOAD_NOT_FOUND || e.code == "FILE_CHECKSUM_MISMATCH") store.pendingUpload = null
-                upload = UploadUi.Failed(name, e.message ?: "")
-            } catch (e: IOException) {
-                upload = UploadUi.Failed(name, app.getString(R.string.error_network))
             } catch (e: Exception) {
-                upload = UploadUi.Failed(name, e.message ?: app.getString(R.string.error_unexpected))
+                upload = UploadUi.Failed(name, failureText(e))
             }
         }
     }
@@ -704,24 +702,18 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     // ---- incoming files
 
     /**
-     * Follows the controller event stream while the session lasts and fetches the files the host sends, one at a
-     * time: `file-offered` peer-to-peer first (relay requested on failure), `file-transferred` from the relay.
+     * Follows the controller event stream while the session lasts and fetches the files the host offers
+     * (`file-offered`), one at a time, peer-to-peer. Updates are de-duplicated by file id; the host's `file-delivered`
+     * for our own sends is skipped (the send already said "sent").
      */
     private suspend fun receiveFiles(api: ControllerApi, lease: String) = coroutineScope {
         val updates = Channel<SessionUpdate>(Channel.UNLIMITED)
         launch { followEvents(api, lease, updates) }
-        // Each file is announced once: updates are de-duplicated by file id, the host's `file-delivered` for our own
-        // direct sends is skipped (the send already said "sent"), and the relay copy of an offer we could not fetch
-        // directly (new file id, `file-transferred`) replaces its "waiting for relay" line in the single status slot.
         val seen = HashSet<String>()
         for (update in updates) {
-            if (!update.isFromHost) continue // our own uploads (`file-delivered` from the host): already shown as sent
+            if (!update.isFromHost || update.type != SessionUpdate.FILE_OFFERED) continue
             val file = update.file ?: continue
-            when (update.type) {
-                SessionUpdate.FILE_OFFERED -> if (seen.add(file.fileId)) receiveOffered(api, lease, file)
-                SessionUpdate.FILE_TRANSFERRED -> if (seen.add(file.fileId)) receiveRelayed(api, lease, file)
-                else -> Unit
-            }
+            if (seen.add(file.fileId)) receiveOffered(api, lease, file)
         }
     }
 
@@ -748,19 +740,16 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun receiveOffered(api: ControllerApi, lease: String, file: OfferedFile) {
         val target = receiveTarget(file.name)
         val job = currentCoroutineContext()[Job]!!
-        download = DownloadUi.Receiving(file.name, null, 0, direct = true)
+        download = DownloadUi.Receiving(file.name, null, 0)
         try {
-            val outcome = io {
+            val received = io {
                 FileTransfers(api, http).receive(
                     lease, session?.takeIf { it.lease == lease }?.p2p, file, target,
-                    onProgress = { p -> downloadProgress(file, p, direct = true) },
+                    onProgress = { p -> downloadProgress(file, p) },
                     cancelled = { !job.isActive },
                 )
             }
-            download = when (outcome) {
-                is ReceiveOutcome.Delivered -> DownloadUi.Done(file.name, outcome.file.path)
-                is ReceiveOutcome.RelayRequested -> DownloadUi.WaitingForRelay(file.name)
-            }
+            download = DownloadUi.Done(file.name, received.file.path)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -768,34 +757,16 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun receiveRelayed(api: ControllerApi, lease: String, file: OfferedFile) {
-        val target = receiveTarget(file.name)
-        val job = currentCoroutineContext()[Job]!!
-        download = DownloadUi.Receiving(file.name, 0f, 0, direct = false)
-        try {
-            val saved = io {
-                ResumableDownloader(api).download(
-                    lease, file.fileId, target, file.sha256,
-                    onProgress = { p -> downloadProgress(file, p, direct = false) },
-                    cancelled = { !job.isActive },
-                )
-            }
-            download = DownloadUi.Done(file.name, saved.path)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            download = DownloadUi.Failed(file.name, failureText(e))
-        }
-    }
-
-    private fun downloadProgress(file: OfferedFile, p: DownloadProgress, direct: Boolean) {
+    private fun downloadProgress(file: OfferedFile, p: DownloadProgress) {
         if (p is DownloadProgress.Receiving) {
             val total = p.total ?: file.size.takeIf { it > 0 }
-            download = DownloadUi.Receiving(file.name, total?.let { p.bytes.toFloat() / it }, p.bytes, direct)
+            download = DownloadUi.Receiving(file.name, total?.let { p.bytes.toFloat() / it }, p.bytes)
         }
     }
 
+    /** Plain text for a failed transfer; a missing direct path explains what to try (never a raw error code). */
     private fun failureText(e: Exception): String = when (e) {
+        is DirectTransferException -> e.message ?: str(R.string.files_direct_failed)
         is DeskApiException -> e.message ?: str(R.string.error_unexpected)
         is IOException -> str(R.string.error_network)
         else -> str(R.string.error_unexpected)
@@ -812,7 +783,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         val ext = safe.substring(base.length)
         var candidate = File(dir, safe)
         var n = 1
-        while (candidate.exists() || ResumableDownloader.partFile(candidate).exists()) {
+        while (candidate.exists() || PartFiles.partFile(candidate).exists()) {
             candidate = File(dir, "$base ($n)$ext")
             n += 1
         }

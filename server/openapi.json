@@ -693,6 +693,10 @@
                     "minLength": 1,
                     "maxLength": 100
                   },
+                  "installationId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+                  },
                   "bindHost": {
                     "type": "boolean"
                   }
@@ -752,6 +756,10 @@
                     "type": "string",
                     "minLength": 1,
                     "maxLength": 100
+                  },
+                  "installationId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._:-]{8,128}$"
                   },
                   "bindHost": {
                     "type": "boolean"
@@ -2860,6 +2868,30 @@
         "tags": [
           "me"
         ],
+        "description": "With `installationId` (a random id the app generates once per installation), each phone or browser gets its own controller and only that installation's key is rotated, so signing in elsewhere does not sign this installation out. Without it (legacy clients), the single shared mobile controller is rotated.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "installationId": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9._:-]{8,128}$"
+                  },
+                  "deviceName": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 60
+                  }
+                },
+                "nullable": true
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "Default Response"

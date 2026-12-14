@@ -127,7 +127,12 @@ final class ControllerModel {
     private(set) var receiving: FileTransferStatus?
     /// One-line confirmation for the window (file received); the view shows it and clears it.
     var sessionNotice: String?
-    var sessionError: String?
+    var sessionError: String? {
+        didSet { if sessionError == nil { directPathFailed = false } }
+    }
+    /// The last failure was "no direct path" (server 409 DIRECT_REQUIRED or a failed local probe):
+    /// the window offers a network check next to the error.
+    private(set) var directPathFailed = false
 
     private(set) var videoState = MoonlightVideoState.waiting
     private(set) var videoLoss = false
@@ -455,8 +460,9 @@ final class ControllerModel {
                 } catch let error as DeskError {
                     guard !Task.isCancelled, let self, self.activeLease == lease || self.startingLease == lease else { return }
                     switch error {
-                    case .unauthorized, .response(_, 401), .response(_, 403), .response(_, 404), .response(_, 409):
-                        self.sessionError = "远控会话已结束：\(error.localizedDescription)"
+                    case .unauthorized, .response(_, 401), .response(_, 403), .response(_, 404), .response(_, 409),
+                         .directPathRequired:
+                        self.report(error, prefix: "远控会话已结束：")
                         self.disconnect()
                         return
                     default:
@@ -614,7 +620,7 @@ final class ControllerModel {
             }
         } catch let error as DeskError {
             if case .upgradeRequired = error { await checkUpdate() }
-            if !(error.localizedDescription.isEmpty) { sessionError = error.localizedDescription }
+            if !(error.localizedDescription.isEmpty) { report(error) }
             await refresh()
         } catch is CancellationError {
             await refresh()
@@ -622,6 +628,12 @@ final class ControllerModel {
             sessionError = error.localizedDescription
             await refresh()
         }
+    }
+
+    /// Shows `error` and remembers whether it was a direct-path failure.
+    private func report(_ error: any Error, prefix: String = "") {
+        sessionError = prefix + error.localizedDescription
+        directPathFailed = (error as? DeskError)?.isDirectPathFailure == true
     }
 
     private func checkConnecting() throws {
@@ -944,7 +956,7 @@ final class ControllerModel {
                         self.stopPlayer(process)
                     } catch {
                         guard !Task.isCancelled, !self.endRequested, self.player === process else { return }
-                        self.sessionError = error.localizedDescription
+                        self.report(error)
                         self.disconnect()
                     }
                     return
@@ -976,7 +988,7 @@ final class ControllerModel {
                     try path.requireDirect()
                     self.activePath = path
                 } catch {
-                    self.sessionError = "远控会话已停止：\(error.localizedDescription)"
+                    self.report(error, prefix: "远控会话已停止：")
                     self.disconnect()
                     return
                 }
@@ -1023,7 +1035,7 @@ final class ControllerModel {
                     guard !Task.isCancelled else { return }
                     failures += 1
                     if failures < 3, ControllerModel.isTransientRenewFailure(error) { continue }
-                    self?.sessionError = "远控会话已结束：\(error.localizedDescription)"
+                    self?.report(error, prefix: "远控会话已结束：")
                     self?.disconnect()
                     return
                 }

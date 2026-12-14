@@ -22,6 +22,12 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // Tailscale or Moonlight may have been installed or removed while the app was in the background.
+        model.refreshInstalledApps()
+    }
+
     override fun onStop() {
         super.onStop()
         model.holdSessionInBackground()
