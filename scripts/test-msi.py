@@ -26,7 +26,7 @@ assert ui_sequence == {'LaunchDeskRemote'} and not sequence & ui_sequence
 assert actions.keys() == sequence | ui_sequence and actions
 launch = actions['LaunchDeskRemote']
 assert launch.get('ExeCommand') == '' and launch.get('Return') == 'asyncNoWait' and launch.get('Execute') == 'immediate'
-bindings = (root / 'Sources/DeskWindows/WindowsMaintenance.cs').read_text()
+bindings = (root / 'Sources/DeskWindows/WindowsMaintenance.cs').read_text(encoding='utf-8')
 for identifier in sequence:
     action = actions[identifier]
     command = action.get('ExeCommand')
@@ -42,7 +42,7 @@ closers = doc.findall('.//{http://wixtoolset.org/schemas/v4/wxs/util}CloseApplic
 assert [c.get('Target') for c in closers] == ['Desk Remote.exe']
 assert all(c.get('TerminateProcess') is None and c.get('RebootPrompt') == 'no' and c.get('EndSessionMessage') == 'yes'
            for c in closers)
-assert 'WixToolset.Util.wixext' in project.read_text()
+assert 'WixToolset.Util.wixext' in project.read_text(encoding='utf-8')
 assert package.find('{*}Property[@Id="UNATTENDED"]').get('Value') == '0'
 assert package.find('{*}Property[@Id="TICKET"]').get('Hidden') == 'yes'
 print('PASS Windows MSI references and native commands')

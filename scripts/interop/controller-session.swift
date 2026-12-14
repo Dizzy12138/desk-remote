@@ -57,7 +57,7 @@ struct ControllerSessionProbe {
             probe: { address, establishing in
                 probes.append(establishing)
                 let labRunning = !scenario.hasPrefix("live-") || FileManager.default.fileExists(atPath: folder.appending(path: "guard").path)
-                let direct = labRunning && address == "100.64.0.42" && !(scenario == "second-probe" && probes.count > 1)
+                let direct = labRunning && scenario != "blocked-udp" && address == "100.64.0.42" && !(scenario == "second-probe" && probes.count > 1)
                     && !(scenario == "adapt-route" && probes.count > 2)
                 return DeskNetworkPath(direct: direct, relay: direct ? nil : "test", latencyMs: 8)
             }
@@ -203,8 +203,17 @@ struct ControllerSessionProbe {
         case "cancel", "cancel-consent":
             guard model.activeLease == nil, model.waitingConsentLease == nil,
                   model.sessionError == nil else { throw Failure("cancelled attempt left an active session or error") }
+        case "blocked-udp":
+            guard probes == [true], model.activeLease == nil, model.directPathFailed else {
+                throw Failure("failed first probe must trigger automatic diagnostics and release")
+            }
+            let output = Data(#"{"UDP":false,"IPv4CanSend":true,"IPv6CanSend":false}"#.utf8)
+            let result = DirectPathDiagnosis.interpret(netcheckOutput: output, exitStatus: 0)
+            guard result.findings == [.udpBlocked], result.summary.contains("UDP") else {
+                throw Failure("blocked UDP must be explained")
+            }
         case "second-probe":
-            guard probes == [true, false], model.activeLease == nil, model.sessionError?.contains("直连") == true else {
+            guard probes == [true, false], model.directPathFailed, model.activeLease == nil, model.sessionError?.contains("直连") == true else {
                 throw Failure("relayed second probe must fail before playback")
             }
         case "old-policy":

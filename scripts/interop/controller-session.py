@@ -426,6 +426,7 @@ exec """ + shlex.quote(sys.argv[4]) + ' "$cmd" 127.0.0.1:48989 "$@"\n')
             "revoked": ["acquire", "pair", "ended", "release"],
             "slow": ["acquire", "pair", "renew", "verified", "paired", "report", "play", "release"],
             "cancel": ["acquire", "pair", "release"],
+            "blocked-udp": ["acquire", "release"],
             "second-probe": ["acquire", "pair", "verified", "paired", "report", "release"],
             "old-policy": ["acquire", "release"],
             "capture": ["acquire", "pair", "verified", "paired", "report", "play", "release"],
@@ -522,7 +523,7 @@ if __name__ == "__main__":
     for scenario in ("resume", "cancel-recovery", "cold-encoder", "adapt-retry", "adapt-limit", "adapt-manual", "adapt-probe", "adapt-cancel",
                      "adapt-revoke", "adapt-route", "adapt-capture", "adapt-loss", "adapt-recovery", "auto-4k", "sync-4k", "delayed-exit", "confirmed-after-error", "unconfirmed",
                      "no-desktop", "pre-paired", "missing-pin", "saved-no-pin", "pair-exit-zero", "settling",
-                     "cancel", "second-probe", "old-policy", "capture", "ended", "revoked",
+                     "cancel", "blocked-udp", "second-probe", "old-policy", "capture", "ended", "revoked",
                      "cancel-consent", "approved", "missed-consent", "release-retry", "slow"):
         with tempfile.TemporaryDirectory(prefix="scenario-") as directory:
             try:

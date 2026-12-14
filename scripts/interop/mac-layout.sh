@@ -30,5 +30,5 @@ PY
 swiftc -swift-version 6 -parse-as-library -target "$(uname -m)-apple-macosx14.0" \
   -module-cache-path "$work/modules" -I "$root/.build/debug/Modules" \
   "$root"/.build/debug/DeskCore.build/*.swift.o View.swift Settings.swift Model.swift Monitor.swift \
-  "$root"/Sources/DeskController/{HostAgentClient,HostIdentityRecoveryView,HostSetupView,SupportView,DeskPrimaryButton}.swift "$root"/scripts/interop/mac-layout.swift -o layout
+  "$root"/Sources/DeskController/{HostAgentClient,HostIdentityRecoveryView,HostSetupView,NetworkCheckView,SupportView,DeskPrimaryButton}.swift "$root"/scripts/interop/mac-layout.swift -o layout
 env -i PATH=/usr/bin:/bin HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work" ./layout "$out"
