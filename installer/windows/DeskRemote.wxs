@@ -109,7 +109,7 @@
             Name="Desk Remote"
             WorkingDirectory="INSTALLFOLDER"
             Icon="DeskRemoteIcon"
-            Advertise="no" />
+            Advertise="yes" />
         </File>
         <RemoveFolder Id="CleanStartMenuFolder" Directory="ApplicationProgramsFolder" On="uninstall" />
 
