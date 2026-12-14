@@ -18,6 +18,15 @@ package = doc.find('{*}Package')
 assert package.get('Scope') == 'perMachine'
 version = ET.parse(project).findtext('PropertyGroup/ProductVersion')
 assert version == ET.parse(root / 'Sources/DeskWindows/DeskWindows.csproj').findtext('PropertyGroup/Version')
+# WiX derives a component GUID from its key path. Each network file must
+# be individually repairable, including the driver and both executables.
+network_group = package.find('{*}ComponentGroup[@Id="NetworkDaemon"]')
+network_keys = set()
+for component in network_group.findall('{*}Component'):
+    files = component.findall('{*}File')
+    assert len(files) == 1 and files[0].get('KeyPath') == 'yes'
+    network_keys.add(files[0].get('Id'))
+assert network_keys == {'TailscaledExe', 'TailscaleExe', 'WintunDll', 'TailscaleLicense', 'WintunLicense'}
 actions = {node.get('Id'): node for node in doc.findall('.//{*}CustomAction')}
 sequence = {node.get('Action') for node in doc.findall('.//{*}InstallExecuteSequence/{*}Custom')}
 ui_sequence = {node.get('Action') for node in doc.findall('.//{*}InstallUISequence/{*}Custom')}

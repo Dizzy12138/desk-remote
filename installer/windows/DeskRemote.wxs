@@ -152,10 +152,18 @@
     <ComponentGroup Id="NetworkDaemon" Directory="NETWORKFOLDER">
       <Component Id="NetworkBinaries" Bitness="always64">
         <File Id="TailscaledExe" Source="$(var.NetworkDir)\tailscaled.exe" KeyPath="yes" />
-        <File Id="TailscaleExe" Source="$(var.NetworkDir)\tailscale.exe" />
-        <File Id="WintunDll" Source="$(var.NetworkDir)\wintun.dll" />
-        <File Id="TailscaleLicense" Source="$(var.NetworkDir)\LICENSE" />
-        <File Id="WintunLicense" Source="$(var.NetworkDir)\WINTUN-LICENSE.txt" />
+      </Component>
+      <Component Id="NetworkTailscaleExe" Bitness="always64">
+        <File Id="TailscaleExe" Source="$(var.NetworkDir)\tailscale.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="NetworkWintunDll" Bitness="always64">
+        <File Id="WintunDll" Source="$(var.NetworkDir)\wintun.dll" KeyPath="yes" />
+      </Component>
+      <Component Id="NetworkTailscaleLicense" Bitness="always64">
+        <File Id="TailscaleLicense" Source="$(var.NetworkDir)\LICENSE" KeyPath="yes" />
+      </Component>
+      <Component Id="NetworkWintunLicense" Bitness="always64">
+        <File Id="WintunLicense" Source="$(var.NetworkDir)\WINTUN-LICENSE.txt" KeyPath="yes" />
         <!-- Service ownership is checked by the native maintenance entry point. -->
       </Component>
     </ComponentGroup>
