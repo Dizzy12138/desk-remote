@@ -10,6 +10,9 @@
 #   DESK_TIMESTAMP_URL    RFC 3161 timestamp server (default: http://timestamp.digicert.com)
 #   DESK_SIGNTOOL_ARGS    Full custom arguments to `signtool sign` (overrides DESK_CERT_SHA1)
 #   DESK_BUILD_MSI        Set to 1 on Windows with WiX v5 (`dotnet build installer/windows/DeskRemote.wixproj`) to emit MSI
+#
+# Inputs: run scripts/fetch-windows-vendor.sh (Sunshine.zip, Moonlight.zip -> local/windows-vendor) and
+# scripts/build-desktop-network.sh windows (-> local/direct-win) first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -78,9 +81,18 @@ umask 077
 assets="$stage/assets"
 mkdir "$assets"
 
+for name in Sunshine.zip Moonlight.zip; do
+    if [[ ! -s "$vendor/$name" ]]; then
+        echo "缺少 $vendor/$name。请先运行 scripts/fetch-windows-vendor.sh 下载并核对官方 Sunshine / Moonlight 组件。" >&2
+        exit 1
+    fi
+done
 cp "$vendor/Sunshine.zip" "$vendor/Moonlight.zip" "$assets/"
 for name in tailscale.exe tailscaled.exe wintun.dll LICENSE WINTUN-LICENSE.txt; do
-    test -s "$network/$name"
+    if [[ ! -s "$network/$name" ]]; then
+        echo "缺少 $network/$name。请先运行 scripts/build-desktop-network.sh windows 生成仅直连组网组件。" >&2
+        exit 1
+    fi
     cp "$network/$name" "$assets/"
 done
 # Check the staged bytes, not an earlier snapshot of the shared vendor directory.

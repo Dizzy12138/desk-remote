@@ -1,4 +1,4 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package
     Name="Desk Remote"
     Manufacturer="Desk Remote"
@@ -14,6 +14,14 @@
       Schedule="afterInstallInitialize" />
 
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <!-- Ask a running tray client to exit (as at Windows sign-out) before files are replaced or removed, so
+         upgrade, repair and uninstall need no files-in-use prompt or reboot. It never terminates by file name:
+         the SYSTEM host service shares this file name (SCM would restart it) and another product may ship its
+         own sunshine.exe. StopOwnedServices / CleanupNetworkAndFirewall stop the services and then end only
+         processes running from this installation folder (client, player and capture). -->
+    <util:CloseApplication Id="CloseDeskRemoteClient" Target="Desk Remote.exe" EndSessionMessage="yes"
+                           CloseMessage="no" RebootPrompt="no" Timeout="15" />
 
     <Icon Id="DeskRemoteIcon" SourceFile="$(var.RepoRoot)\assets\DeskRemote.ico" />
     <Property Id="ARPPRODUCTICON" Value="DeskRemoteIcon" />
@@ -167,8 +175,13 @@
                   Impersonate="no" Return="check" ExeCommand="--desk-msi-host" />
     <CustomAction Id="RollbackNewServices" FileRef="DeskRemoteExe" Execute="rollback"
                   Impersonate="no" Return="ignore" ExeCommand="--desk-msi-cleanup" />
+    <!-- Never block uninstall. Failures are written to %ProgramData%\DeskRemote\msi-error.log. -->
     <CustomAction Id="CleanupNetworkAndFirewall" FileRef="DeskRemoteExe" Execute="deferred"
-                  Impersonate="no" Return="check" ExeCommand="--desk-msi-cleanup" />
+                  Impersonate="no" Return="ignore" ExeCommand="--desk-msi-cleanup" />
+    <!-- Interactive installs only: InstallUISequence is skipped for /qn and /qb, and its actions after
+         ExecuteAction run in the unelevated msiexec client of the person who started the install. -->
+    <CustomAction Id="LaunchDeskRemote" FileRef="DeskRemoteExe" Execute="immediate"
+                  Return="asyncNoWait" ExeCommand="" />
     <CustomAction Id="CleanupCurrentUserOptIn" FileRef="DeskRemoteExe" Execute="deferred"
                   Impersonate="yes" Return="ignore" ExeCommand="--desk-msi-user-cleanup" />
 
@@ -186,6 +199,10 @@
       <Custom Action="CleanupCurrentUserOptIn" Before="CleanupNetworkAndFirewall"
               Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
+
+    <InstallUISequence>
+      <Custom Action="LaunchDeskRemote" After="ExecuteAction" Condition="NOT Installed AND NOT (REMOVE=&quot;ALL&quot;)" />
+    </InstallUISequence>
 
     <Feature Id="Complete" Title="Desk Remote" Level="1">
       <ComponentGroupRef Id="CoreApplication" />

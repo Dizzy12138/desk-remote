@@ -29,6 +29,10 @@ jobs:
           dotnet-version: '10.0.x'
       - name: Build Windows client (cross-targeted)
         run: dotnet build Sources/DeskWindows/DeskWindows.csproj --configuration Release --nologo -warnaserror
+      - name: Windows client unit tests (platform-neutral logic)
+        run: dotnet test Sources/DeskWindows/Tests --configuration Release --nologo
+      - name: Check MSI authoring against the native maintenance commands
+        run: python3 scripts/test-msi.py
       - name: Validate WiX MSI manifest XML and packaging scripts
         run: |
           python3 -c "import xml.etree.ElementTree as ET; ET.parse('installer/windows/DeskRemote.wxs'); ET.parse('installer/windows/DeskRemote.wixproj')"
@@ -39,3 +43,176 @@ jobs:
           for js in scripts/*.mjs server/web/*.js; do node --check "$js"; done
           python3 -c "import plistlib, sys; [plistlib.load(open(p, 'rb')) for p in sys.argv[1:]]" \
             scripts/controller-info.plist scripts/network-package/local.deskremote.network.plist
+
+  # Patched, direct-only tailscale/tailscaled for Windows. Cross-built on Linux and handed to the MSI job.
+  windows-network:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: network-cache
+        with:
+          path: local/direct-win
+          key: direct-win-${{ hashFiles('scripts/build-desktop-network.sh') }}
+      - uses: actions/setup-go@v5
+        if: steps.network-cache.outputs.cache-hit != 'true'
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Build direct-only network components (windows/amd64)
+        if: steps.network-cache.outputs.cache-hit != 'true'
+        run: bash scripts/build-desktop-network.sh windows
+      - name: Check network components
+        run: python3 scripts/verify-direct-network.py local/direct-win windows
+      - uses: actions/upload-artifact@v4
+        with:
+          name: direct-win
+          path: local/direct-win
+          if-no-files-found: error
+          retention-days: 3
+
+  # Unsigned test build only (DESK_BUILD_MODE=test). Installs, repairs, upgrades and removes the MSI on a real
+  # Windows runner. No secrets are used.
+  windows-msi:
+    runs-on: windows-latest
+    needs: windows-network
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      DESK_BUILD_MODE: test
+      DESK_BUILD_MSI: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Provide python3 for the packaging scripts
+        run: |
+          # Always shadow python3: on Windows it may resolve to the Microsoft Store alias stub.
+          mkdir -p "$RUNNER_TEMP/shim"
+          # shellcheck disable=SC2016  # the shim itself expands "$@"
+          printf '#!/bin/sh\nexec python "$@"\n' > "$RUNNER_TEMP/shim/python3"
+          chmod +x "$RUNNER_TEMP/shim/python3"
+          echo "$RUNNER_TEMP/shim" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: direct-win
+          path: local/direct-win
+      - uses: actions/cache@v4
+        with:
+          path: local/windows-vendor
+          key: windows-vendor-${{ hashFiles('scripts/fetch-windows-vendor.sh', 'scripts/verify-distribution.py') }}
+      - name: Fetch and verify Sunshine / Moonlight
+        run: bash scripts/fetch-windows-vendor.sh
+      - name: Unit tests
+        run: dotnet test Sources/DeskWindows/Tests --configuration Release
+      - name: Build client (warnings are errors)
+        run: dotnet build Sources/DeskWindows/DeskWindows.csproj --configuration Release -warnaserror
+      - name: Check MSI authoring
+        run: python3 scripts/test-msi.py
+      - name: Build EXE and MSI (1.0.1 and an upgrade build 1.0.2)
+        run: |
+          mkdir -p local/ci
+          DESK_VERSION=1.0.1 DESK_WINDOWS_OUTPUT="$PWD/local/ci/DeskRemote-1.0.1.exe" \
+            DESK_WINDOWS_MSI_OUTPUT="$PWD/local/ci/DeskRemote-1.0.1.msi" bash scripts/build-windows.sh
+          DESK_VERSION=1.0.2 DESK_WINDOWS_OUTPUT="$PWD/local/ci/DeskRemote-1.0.2.exe" \
+            DESK_WINDOWS_MSI_OUTPUT="$PWD/local/ci/DeskRemote-1.0.2.msi" bash scripts/build-windows.sh
+          ls -l local/ci
+      - name: Install, repair, upgrade and uninstall the MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ci = Join-Path $PWD 'local\ci'
+          $logs = Join-Path $ci 'logs'
+          New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          $root = Join-Path $env:ProgramFiles 'Desk Remote'
+          $rules = 'Desk Remote Streaming TCP', 'Desk Remote Streaming UDP', 'Desk Remote File Transfer TCP'
+
+          function Invoke-Msi([string]$Name, [string[]]$Arguments) {
+            $log = Join-Path $logs "$Name.log"
+            $all = $Arguments + @('/qn', '/norestart', '/l*v', "`"$log`"")
+            Write-Host "msiexec $($all -join ' ')"
+            $process = Start-Process -FilePath "$env:SystemRoot\System32\msiexec.exe" -ArgumentList $all -Wait -PassThru
+            Write-Host "$Name exit code: $($process.ExitCode)"
+            if ($process.ExitCode -ne 0) { throw "$Name failed with exit code $($process.ExitCode); see $log" }
+          }
+
+          function Assert-Installed([string]$Version) {
+            $installed = (Get-ItemProperty -Path 'HKLM:\SOFTWARE\DeskRemote' -Name InstalledVersion).InstalledVersion
+            if ($installed -ne $Version) { throw "InstalledVersion is '$installed', expected '$Version'" }
+            foreach ($file in 'Desk Remote.exe', 'Network\tailscaled.exe', 'Sunshine\sunshine.exe', 'Moonlight\Moonlight.exe') {
+              if (-not (Test-Path -LiteralPath (Join-Path $root $file))) { throw "Missing $file" }
+            }
+            $service = Get-Service -Name DeskRemoteNetwork -ErrorAction SilentlyContinue
+            if (-not $service) { throw 'DeskRemoteNetwork service is not registered' }
+            if ($service.StartType -ne 'Automatic') { throw "DeskRemoteNetwork start type is $($service.StartType)" }
+            # Installation tolerates a slow first start (the client repairs it later); CI still expects it to run.
+            $deadline = (Get-Date).AddSeconds(90)
+            while ((Get-Service -Name DeskRemoteNetwork).Status -ne 'Running') {
+              if ((Get-Date) -gt $deadline) { throw "DeskRemoteNetwork is $((Get-Service -Name DeskRemoteNetwork).Status)" }
+              Start-Sleep -Seconds 2
+            }
+            if (Get-Service -Name DeskRemoteHost -ErrorAction SilentlyContinue) {
+              throw 'DeskRemoteHost must not be created without UNATTENDED=1 or a ticket'
+            }
+            foreach ($rule in $rules) {
+              $found = @(Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)
+              if ($found.Count -ne 1) { throw "Expected exactly one firewall rule '$rule', found $($found.Count)" }
+              $filter = $found[0] | Get-NetFirewallAddressFilter
+              if (@($filter.RemoteAddress) -notcontains '100.64.0.0/255.192.0.0' -and @($filter.RemoteAddress) -notcontains '100.64.0.0/10') {
+                throw "Firewall rule '$rule' is not limited to the mesh range: $($filter.RemoteAddress)"
+              }
+            }
+            Write-Host "OK installed $Version"
+          }
+
+          Invoke-Msi 'install-1.0.1' @('/i', "`"$ci\DeskRemote-1.0.1.msi`"")
+          Assert-Installed '1.0.1'
+
+          Invoke-Msi 'repair-1.0.1' @('/fa', "`"$ci\DeskRemote-1.0.1.msi`"")
+          Assert-Installed '1.0.1'
+
+          Invoke-Msi 'upgrade-1.0.2' @('/i', "`"$ci\DeskRemote-1.0.2.msi`"")
+          Assert-Installed '1.0.2'
+
+          Invoke-Msi 'uninstall-1.0.2' @('/x', "`"$ci\DeskRemote-1.0.2.msi`"")
+          foreach ($name in 'DeskRemoteNetwork', 'DeskRemoteHost') {
+            if (Get-Service -Name $name -ErrorAction SilentlyContinue) { throw "$name is still registered after uninstall" }
+          }
+          foreach ($rule in $rules + 'Desk Remote File Transfer') {
+            if (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue) { throw "Firewall rule '$rule' remains after uninstall" }
+          }
+          if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\Classes\deskremote') { throw 'deskremote:// handler remains after uninstall' }
+          if (Test-Path -LiteralPath $root) {
+            Get-ChildItem -LiteralPath $root -Recurse -Force | Select-Object -ExpandProperty FullName | Write-Host
+            throw "Installation folder remains after uninstall: $root"
+          }
+          Write-Host 'OK uninstalled'
+      - name: Collect maintenance logs
+        if: always()
+        shell: pwsh
+        run: |
+          $logs = Join-Path $PWD 'local\ci\logs'
+          New-Item -ItemType Directory -Force -Path $logs | Out-Null
+          foreach ($file in "$env:ProgramData\DeskRemote\msi-error.log", "$env:ProgramData\DeskRemote\msi-error.log.1",
+                            "$env:ProgramFiles\Desk Remote\Network\startup.log") {
+            if (Test-Path -LiteralPath $file) {
+              Copy-Item -LiteralPath $file -Destination $logs
+              Write-Host "==== $file"
+              Get-Content -LiteralPath $file -Tail 200
+            }
+          }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-msi-logs
+          path: local/ci/logs
+          if-no-files-found: warn
+          retention-days: 14

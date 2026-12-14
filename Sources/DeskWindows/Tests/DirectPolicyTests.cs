@@ -247,7 +247,7 @@ public sealed class DirectPolicyTests
     {
         var path = NetworkPath.Parse(Host, code, output);
         Assert.False(path.Direct);
-        Assert.Throws<InvalidOperationException>(path.RequireDirect);
+        Assert.Throws<DirectPathException>(path.RequireDirect);
     }
 
     [Theory]

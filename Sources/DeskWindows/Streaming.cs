@@ -360,9 +360,17 @@ internal sealed class Streaming
             await File.WriteAllTextAsync(FileInHost("local-password"), DeskClient.RandomKey());
         if (!File.Exists(FileInHost("credentials.json")))
         {
-            var credentials = await DeskClient.Run(SunshineExe, [config, "--creds", "desk-local", await File.ReadAllTextAsync(FileInHost("local-password"))]);
+            string secret = await File.ReadAllTextAsync(FileInHost("local-password"));
+            var credentials = await DeskClient.Run(SunshineExe, [config, "--creds", "desk-local", secret]);
             if (credentials.ExitCode != 0 || !File.Exists(FileInHost("credentials.json")))
-                throw new InvalidOperationException("无法初始化 Windows 串流组件。");
+            {
+                string detail = MaintenanceLog.ToolFailure("sunshine.exe --creds", credentials.ExitCode,
+                    credentials.Output, credentials.Error, secret);
+                if (credentials.ExitCode == 0) detail += "; credentials.json was not created";
+                SessionGuard.Log($"Sunshine credential setup failed: {detail}");
+                throw new InvalidOperationException(
+                    $"无法初始化 Windows 串流组件（代码 {credentials.ExitCode}）。请稍后重试；仍失败请重新运行安装包修复，或联系管理员查看日志。");
+            }
         }
         var log = new FileInfo(FileInHost("sunshine.log"));
         startupLogOffset = log.Exists ? log.Length : 0;
@@ -782,6 +790,30 @@ internal sealed class Streaming
             or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
             return NetworkPath.Unknown;
+        }
+    }
+
+    /// <summary>
+    /// Runs <c>tailscale netcheck</c> through the bundled CLI (its default pipe is our DeskRemoteNetwork daemon, which
+    /// supplies the coordinator's STUN map). Never throws: a failed check is itself a finding.
+    /// </summary>
+    internal static async Task<NetworkDiagnosis> CheckNetwork(CancellationToken token = default)
+    {
+        try { await VerifyNetworkComponents(token); }
+        catch (NetworkServiceException) { return NetworkDiagnosis.ServiceUnavailable; }
+        try
+        {
+            var result = await DeskClient.Run(Installation.NetworkCLI, ["netcheck", "--format=json"], 30, token);
+            var diagnosis = NetworkDiagnosis.FromNetcheck(result.ExitCode, result.Output);
+            if (!diagnosis.Completed)
+                SessionGuard.Log("netcheck: " + MaintenanceLog.ToolFailure("tailscale netcheck", result.ExitCode, "", result.Error, null));
+            return diagnosis;
+        }
+        catch (TimeoutException) { return NetworkDiagnosis.Failed("网络检测超时，当前网络可能拦截了 UDP 或 STUN。"); }
+        catch (Exception error) when (error is IOException or InvalidOperationException or UnauthorizedAccessException
+            or System.ComponentModel.Win32Exception)
+        {
+            return NetworkDiagnosis.Failed($"无法运行网络检测：{error.Message}");
         }
     }
 

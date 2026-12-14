@@ -18,6 +18,7 @@
     <Compile Include="../StreamAdaptation.cs" Link="StreamAdaptation.cs" />
     <Compile Include="../PairingRetry.cs" Link="PairingRetry.cs" />
     <Compile Include="../DirectPolicy.cs" Link="DirectPolicy.cs" />
+    <Compile Include="../Diagnostics.cs" Link="Diagnostics.cs" />
     <Compile Include="../PeerTransfer.cs" Link="PeerTransfer.cs" />
   </ItemGroup>
   <ItemGroup>

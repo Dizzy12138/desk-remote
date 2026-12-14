@@ -47,9 +47,9 @@ internal sealed record NetworkPath(bool Direct, string? Relay, int? LatencyMs)
     internal void RequireDirect()
     {
         if (!Direct)
-            throw new InvalidOperationException(Relay is null
+            throw new DirectPathException(Relay is null
                 ? "暂时无法确认两台设备已直连。请检查两端网络和 UDP 连通性后重试。"
-                : "当前只能通过中继连接。Desk Remote 仅支持直连，请更换网络后重试。");
+                : "当前只能通过中继连接。Desk Remote 仅支持直连，请更换网络后重试。", Relay);
     }
 }
 
@@ -59,6 +59,19 @@ internal static class ClientPolicy
     // an explicit "unregistered" snapshot permits the tray app to take it over.
     internal static bool CanHostInTray(uint serviceStatus, bool? serviceRegistered) =>
         serviceStatus is 0 or 1 || serviceStatus == 4 && serviceRegistered == false;
+
+    /// <summary>
+    /// Whether to turn on start-at-login for this user now: once, the first time the installed single-file EXE runs
+    /// with this PC bound as a host, so a colleague who reboots does not silently disappear. Never for the managed
+    /// MSI (its administrator decides), never over an existing choice (<paramref name="decided"/>), and never over a
+    /// foreign Run entry (<paramref name="current"/> null).
+    /// </summary>
+    internal static bool EnableLoginStartupByDefault(bool installedExe, bool managedMsi, bool hostBound, bool? current,
+        bool decided) => installedExe && !managedMsi && hostBound && !decided && current == false;
+
+    /// <summary>The default is spent once it was applied, or once the user's setting is already on.</summary>
+    internal static bool LoginStartupDecided(bool decided, bool? current, bool applied) =>
+        decided || applied || current == true;
 
     internal static bool? LoginStartupSetting(object? stored, string command) =>
         stored is null ? false : stored is string text &&

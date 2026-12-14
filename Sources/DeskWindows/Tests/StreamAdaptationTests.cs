@@ -166,6 +166,7 @@ public sealed class StreamAdaptationTests
             (next, _) => { launched = true; return next; }, stop.Token);
         if (reason == "recovered") Assert.Null(await Switch());
         else if (reason == "cancel") await Assert.ThrowsAnyAsync<OperationCanceledException>(Switch);
+        else if (reason is "relay" or "unknown") await Assert.ThrowsAsync<DirectPathException>(Switch);
         else await Assert.ThrowsAsync<InvalidOperationException>(Switch);
         Assert.Equal(afterStop, stopped);
         Assert.False(launched);

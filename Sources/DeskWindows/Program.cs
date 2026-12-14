@@ -167,6 +167,10 @@ internal sealed class DeskWindow : Form
     private readonly Button enableUnattendedButton;
     private readonly Button setup;
     private readonly Button copyDiagnostics;
+    private readonly Button networkCheck;
+    private readonly CheckBox launchOnLogin;
+    private bool loginStartupSettled;
+    private bool diagnosingDirectFailure;
     private readonly Button copyCode;
     private readonly Button copyPassword;
     private readonly Button bindThisComputer;
@@ -271,6 +275,7 @@ internal sealed class DeskWindow : Form
         controllerAccountButton = MakeButton("登录 / 注册账号", () => ManageControllerAccount());
         setup = MakeButton("完成 Desk Remote 设置", Initialize);
         copyDiagnostics = MakeButton("复制组网诊断", CopyDiagnostics);
+        networkCheck = MakeButton("网络检测", RunNetworkCheck);
         generate = MakeButton("查看 / 修改", ShowPassword);
         assistance = MakeButton("临时协助", ShowAssistance);
         enableUnattendedButton = MakeButton("启用无人值守服务", EnableUnattendedServiceMode);
@@ -381,7 +386,7 @@ internal sealed class DeskWindow : Form
         brand.Margin = new Padding(0, 0, 0, 10);
         content.Controls.Add(brand);
         var loginSetting = LoginStartup.Read();
-        var launchOnLogin = new CheckBox
+        launchOnLogin = new CheckBox
         {
             Text = "用户登录后启动", AutoSize = true, Anchor = AnchorStyles.Left,
             Checked = loginSetting == true, Enabled = loginSetting.HasValue, Visible = WindowsMaintenance.RunningInstalled
@@ -392,6 +397,7 @@ internal sealed class DeskWindow : Form
             try
             {
                 LoginStartup.Write(launchOnLogin.Checked);
+                MarkLoginStartupDecided();
                 status.Text = launchOnLogin.Checked
                     ? "当前用户登录 Windows 后会打开 Desk Remote。接收连接仍遵循原设置。"
                     : "已关闭当前用户登录后启动。已启用的无人值守服务不受影响。";
@@ -402,7 +408,7 @@ internal sealed class DeskWindow : Form
                 status.Text = "无法更改当前用户的启动设置，请检查系统策略或启动项。";
             }
         };
-        content.Controls.Add(Row(controllerAccountButton, setup, retryRefresh, copyDiagnostics, enrollLinkButton, enroll, launchOnLogin));
+        content.Controls.Add(Row(controllerAccountButton, setup, retryRefresh, copyDiagnostics, networkCheck, enrollLinkButton, enroll, launchOnLogin));
 
         var banners = new TableLayoutPanel
         {
@@ -593,6 +599,10 @@ internal sealed class DeskWindow : Form
                 }
             }
             closing = true;
+            // WM_QUERYENDSESSION (sign-out, or the installer asking the client to exit before replacing files) only
+            // asks; nothing closes the form afterwards unless the session really ends. Finish closing here.
+            if (args.CloseReason == CloseReason.WindowsShutDown)
+                BeginInvoke(() => { if (!IsDisposed) Close(); });
             ipcCts.Cancel();
             timer.Stop();
             streaming.StopHost();
@@ -1043,10 +1053,15 @@ internal sealed class DeskWindow : Form
             if (exception.StatusCode == 426) _ = RefreshVersionInfo();
             if (ClientPolicy.ControllerRejected(exception.Code)) controllerRejected = true;
             if (!closing) status.Text = ClientPolicy.ConnectionHint(exception.Code) ?? exception.Message;
+            if (DirectFailure.Explains(exception)) await ExplainDirectFailure(status.Text);
         }
         catch (HttpRequestException) { if (!closing) status.Text = "无法连接管理服务。请检查网络与服务器地址后重试。"; }
         catch (OperationCanceledException) { if (!closing) status.Text = "请求已取消或超时，请检查网络后重试。"; }
-        catch (Exception exception) { if (!closing) status.Text = exception.Message; }
+        catch (Exception exception)
+        {
+            if (!closing) status.Text = exception.Message;
+            if (DirectFailure.Explains(exception)) await ExplainDirectFailure(exception.Message);
+        }
         finally
         {
             busy = false;
@@ -1097,6 +1112,8 @@ internal sealed class DeskWindow : Form
         retryRefresh.Enabled = !busy && stopStream is null;
         copyDiagnostics.Visible = repairNeeded;
         copyDiagnostics.Enabled = !busy;
+        networkCheck.Visible = ready;
+        networkCheck.Enabled = !busy && !closing;
         enrollLinkButton.Visible = enroll.Visible = !client.Registered && !serviceHosting;
         enrollLinkButton.Enabled = enroll.Enabled = idle && ready && !client.Registered && !serviceHosting;
         controllerAccountButton.Text = controllerRejected ? "重新登录" : client.HasController
@@ -2194,6 +2211,86 @@ internal sealed class DeskWindow : Form
         RefreshControls();
     }
 
+    private static string LoginStartupMarker => Path.Combine(DeskClient.Data, "login-startup-decided");
+
+    private static void MarkLoginStartupDecided()
+    {
+        try
+        {
+            Directory.CreateDirectory(DeskClient.Data);
+            File.WriteAllText(LoginStartupMarker, DateTimeOffset.UtcNow.ToString("O"));
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            SessionGuard.Log($"Recording the start-at-login choice failed: {error.Message}");
+        }
+    }
+
+    /// <summary>
+    /// The installed single-file EXE has no service unless unattended access was enabled. Once this PC is bound as a
+    /// host, turn on start-at-login one time so the device is still reachable after a reboot. Later choices win.
+    /// </summary>
+    private void ApplyDefaultLoginStartup()
+    {
+        loginStartupSettled = true;
+        bool decided = File.Exists(LoginStartupMarker);
+        bool? current = LoginStartup.Read();
+        bool applied = false;
+        if (ClientPolicy.EnableLoginStartupByDefault(WindowsMaintenance.RunningInstalled, WindowsMaintenance.IsManagedMsi,
+                client.Registered, current, decided))
+        {
+            try
+            {
+                LoginStartup.Write(true);
+                applied = true;
+                launchOnLogin.Checked = true;
+                if (!busy && stopStream is null)
+                    status.Text = "已开启「用户登录后启动」，重启电脑后本机仍可被连接。可随时取消勾选。";
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or
+                System.Security.SecurityException or InvalidOperationException)
+            {
+                SessionGuard.Log($"Enabling start at login failed: {error.Message}");
+                return;
+            }
+        }
+        if (!decided && ClientPolicy.LoginStartupDecided(decided, current, applied)) MarkLoginStartupDecided();
+    }
+
+    private async Task RunNetworkCheck()
+    {
+        status.Text = "正在检测本机网络（约 10 秒）…";
+        var diagnosis = await Streaming.CheckNetwork();
+        if (closing) return;
+        status.Text = diagnosis.LocalLooksGood ? "网络检测完成：本机网络适合直连。" : "网络检测完成，发现可能影响直连的问题。";
+        MessageBox.Show(this, diagnosis.Report(), "网络检测", MessageBoxButtons.OK,
+            diagnosis.LocalLooksGood ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+    }
+
+    /// <summary>
+    /// Desk Remote never relays. When no direct path could be set up, check this side's network and say what to
+    /// change, instead of a bare error.
+    /// </summary>
+    private async Task ExplainDirectFailure(string headline)
+    {
+        if (closing || diagnosingDirectFailure) return;
+        diagnosingDirectFailure = true;
+        try
+        {
+            status.Text = $"{headline} 正在检测本机网络…";
+            var diagnosis = await Streaming.CheckNetwork();
+            if (closing) return;
+            status.Text = headline;
+            MessageBox.Show(this, diagnosis.Report(headline), "无法直连", MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
+        catch (Exception error)
+        {
+            SessionGuard.Log($"Direct-path diagnosis failed: {error.Message}");
+        }
+        finally { diagnosingDirectFailure = false; }
+    }
+
     private async Task CopyDiagnostics()
     {
         string serviceState;
@@ -2509,6 +2606,7 @@ internal sealed class DeskWindow : Form
                 RevokeLocalHost(stop: false);
                 nextHostTick = default;
             }
+            if (!loginStartupSettled && client.Registered) ApplyDefaultLoginStartup();
             var previousRole = serviceRole;
             RefreshServiceRole();
             if (previousRole != serviceRole || !client.Registered && serviceRole == ServiceRole.HostsThisDevice) RefreshControls();
@@ -2972,6 +3070,7 @@ internal sealed class DeskWindow : Form
             {
                 SessionGuard.Log($"Stopping the player failed: {stopError.Message}");
             }
+            if (DirectFailure.Explains(error)) await ExplainDirectFailure($"会话已断开：{error.Message}");
         }
     }
 
@@ -2995,6 +3094,7 @@ internal sealed class DeskWindow : Form
                     if (!closing) status.Text = error.Code == "DIRECT_REQUIRED"
                         ? "未能保持直连，会话已结束。请检查两端网络后重试。" : "远程会话已结束。";
                     stopStream?.Cancel();
+                    if (error.Code == "DIRECT_REQUIRED") await ExplainDirectFailure(status.Text);
                 }
                 return;
             }

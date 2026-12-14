@@ -76,6 +76,15 @@ internal static class WindowsMaintenance
                 LaunchInstalled(link);
                 return true;
             }
+            if (ManagedInstallVersion() is not null)
+            {
+                // The enterprise MSI owns this PC's installation. Never ask for UAC only to refuse:
+                // open the installed client instead, with any enrollment link.
+                if (!File.Exists(InstalledExe))
+                    throw new InvalidOperationException("设备已有企业 MSI 安装，但程序文件缺失。请通过原 MSI 渠道修复。");
+                LaunchInstalled(link);
+                return true;
+            }
             RequireClientExit();
             if (!Confirm($"安装或更新 Desk Remote {Installation.Revision} 到 {Root}？\n\n一次安装播放器、桌面采集组件和直连服务，无需另装或登录 Tailscale。仅对组网地址开放串流端口。已有登记会保留，无人值守需要单独启用。\n\n升级前请先从托盘退出旧客户端。"))
                 return true;
@@ -85,10 +94,58 @@ internal static class WindowsMaintenance
         }
         catch (Exception error)
         {
-            Environment.ExitCode = 1;
+            Environment.ExitCode = MaintenanceLog.ExitCode(error);
+            string action = args.FirstOrDefault(a => a.StartsWith("--desk-", StringComparison.Ordinal)) ?? "startup";
+            // Windows Installer runs these as SYSTEM without a desktop and only records the
+            // exit code ("error 1722"), so keep the details where an administrator can read them.
+            Log("ERROR", action, MaintenanceLog.Describe(error));
+            try { Console.Error.WriteLine($"Desk Remote {action}: {MaintenanceLog.Describe(error)}"); }
+            catch (IOException) { }
             if (Environment.UserInteractive)
                 MessageBox.Show(error.Message, Title, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return true;
+        }
+    }
+
+    internal static readonly string ErrorLog = Path.Combine(DeskClient.MachineData, "msi-error.log");
+
+    /// <summary>
+    /// Appends to %ProgramData%\DeskRemote\msi-error.log. Only privileged maintenance writes there, after the
+    /// folder has been locked to SYSTEM and Administrators. Logging never changes the outcome.
+    /// </summary>
+    internal static void Log(string level, string action, string message)
+    {
+        try
+        {
+            if (!MachineSecurity.IsPrivileged) return;
+            MachineSecurity.EnsurePrivateDirectory(DeskClient.MachineData);
+            InstallationFiles.NoLink(ErrorLog);
+            var existing = new FileInfo(ErrorLog);
+            if (existing.Exists && existing.Length > 1024 * 1024)
+            {
+                string previous = ErrorLog + ".1";
+                InstallationFiles.NoLink(previous);
+                File.Move(ErrorLog, previous, overwrite: true);
+            }
+            File.AppendAllText(ErrorLog, MaintenanceLog.Entry(DateTimeOffset.Now, level, action, message));
+        }
+        catch
+        {
+            // Best effort: a locked or redirected log must not turn a warning into a failure.
+        }
+    }
+
+    /// <summary>The enterprise MSI's registry marker (written by its EnterpriseEnrollmentRegistry component).</summary>
+    internal static string? ManagedInstallVersion()
+    {
+        try
+        {
+            using var managed = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\DeskRemote");
+            return managed?.GetValue("InstalledVersion") as string is { Length: > 0 } version ? version : null;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return null;
         }
     }
 
@@ -207,7 +264,6 @@ internal static class WindowsMaintenance
                 WindowsServices.EnableHost(exported);
                 break;
             case ["--desk-repair"] when IsManagedMsi:
-            case ["--desk-msi-configure"] when IsManagedMsi:
                 VerifyEngine();
                 using (var changes = new MaintenanceChanges())
                 {
@@ -216,22 +272,26 @@ internal static class WindowsMaintenance
                     changes.Commit();
                 }
                 break;
+            case ["--desk-msi-configure"] when IsManagedMsi:
+                VerifyEngine();
+                using (var changes = new MaintenanceChanges())
+                {
+                    WindowsServices.Suspend(WindowsServices.Network, changes);
+                    WindowsServices.ConfigureNetwork(changes, warning => Log("WARN", args[0], warning));
+                    changes.Commit();
+                }
+                break;
             case ["--desk-msi-stop"] when IsManagedMsi:
                 WindowsServices.Stop(WindowsServices.Host);
                 WindowsServices.Stop(WindowsServices.Network);
+                CloseInstalledProcesses(args[0]);
                 break;
             case ["--desk-msi-host"] when IsManagedMsi:
                 VerifyEngine();
                 WindowsServices.EnableHost(null);
                 break;
             case ["--desk-msi-cleanup"] when IsManagedMsi:
-                using (var changes = new MaintenanceChanges())
-                {
-                    WindowsServices.Suspend(WindowsServices.Host, changes);
-                    WindowsServices.Suspend(WindowsServices.Network, changes);
-                    RemoveServices(changes);
-                    changes.Commit();
-                }
+                CleanupManaged(args[0]);
                 break;
             default:
                 throw new InvalidOperationException("未识别的维护请求。");
@@ -311,8 +371,7 @@ internal static class WindowsMaintenance
 
     private static void Deploy()
     {
-        using var managed = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\DeskRemote");
-        if (managed?.GetValue("InstalledVersion") is string)
+        if (ManagedInstallVersion() is not null)
             throw new InvalidOperationException("设备已有企业 MSI 安装。请通过原 MSI 渠道更新或修复。");
         CheckRegistration();
         CreateProtected(Root);
@@ -497,6 +556,93 @@ internal static class WindowsMaintenance
         uninstall.SetValue("UninstallString", $"\"{InstalledExe}\" --desk-uninstall");
         uninstall.SetValue("ModifyPath", $"\"{InstalledExe}\" --desk-modify");
         uninstall.SetValue("NoRepair", 1, RegistryValueKind.DWord);
+    }
+
+    /// <summary>
+    /// Uninstall (and rollback of a first install). Windows Installer ignores the result, so every step runs even
+    /// when an earlier one failed, and each failure is logged. Identity under ProgramData is kept by design.
+    /// </summary>
+    private static void CleanupManaged(string action)
+    {
+        var failures = new List<Exception>();
+        void Step(string name, Action step)
+        {
+            try { step(); }
+            catch (Exception error)
+            {
+                failures.Add(error);
+                Log("WARN", action, $"{name}: {MaintenanceLog.Describe(error)}");
+            }
+        }
+        Step("stop host", () => WindowsServices.Stop(WindowsServices.Host));
+        Step("stop network", () => WindowsServices.Stop(WindowsServices.Network));
+        Step("close clients", () => CloseInstalledProcesses(action));
+        Step("firewall", () =>
+        {
+            using var changes = new MaintenanceChanges();
+            WindowsServices.SetFirewall(false, changes);
+            changes.Commit();
+        });
+        Step("remove host", () => WindowsServices.Remove(WindowsServices.Host));
+        Step("remove network", () => WindowsServices.Remove(WindowsServices.Network));
+        // Files the MSI does not own, so RemoveFiles would leave the folder behind.
+        Step("Sunshine config", () => DeleteOwnedFolder(Path.Combine(Root, "Sunshine", "config")));
+        Step("startup log", () =>
+        {
+            string log = Path.Combine(Root, "Network", "startup.log");
+            InstallationFiles.NoLink(log);
+            File.Delete(log);
+        });
+        if (failures.Count > 0) throw new AggregateException("部分卸载清理未完成，详见日志。", failures);
+    }
+
+    // Only the protected folder this product created; never follows a link out of Program Files.
+    private static void DeleteOwnedFolder(string folder)
+    {
+        if (!Directory.Exists(folder)) return;
+        CheckProtected(folder);
+        foreach (var entry in new DirectoryInfo(folder).EnumerateFileSystemInfos("*", SearchOption.AllDirectories))
+        {
+            if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new InvalidDataException($"{folder} 含重解析点，已保留。");
+        }
+        Directory.Delete(folder, recursive: true);
+    }
+
+    /// <summary>
+    /// Ends any tray client, player or capture process still running from the installation folder (never this
+    /// process and never a same-named program elsewhere), so upgrade, repair and uninstall do not hit files in use.
+    /// The util:CloseApplication entry has already asked the tray client to exit gracefully where it could.
+    /// </summary>
+    private static void CloseInstalledProcesses(string action)
+    {
+        var targets = new (string Name, string Path)[]
+        {
+            ("Desk Remote", InstalledExe),
+            ("sunshine", InstallationFiles.FileAt(Root, "Sunshine/sunshine.exe")),
+            ("Moonlight", InstallationFiles.FileAt(Root, "Moonlight/Moonlight.exe")),
+        };
+        foreach (var (name, path) in targets)
+        {
+            foreach (var process in Process.GetProcessesByName(name))
+            {
+                using (process)
+                {
+                    try
+                    {
+                        if (process.Id == Environment.ProcessId ||
+                            !InstallationFiles.Compare.Equals(process.MainModule?.FileName, path)) continue;
+                        process.Kill(entireProcessTree: false);
+                        if (!process.WaitForExit(10000)) throw new TimeoutException($"{name} ({process.Id}) 未能退出。");
+                        Log("INFO", action, $"已结束仍在运行的 {Path.GetFileName(path)} ({process.Id})。");
+                    }
+                    catch (Exception error) when (error is Win32Exception or InvalidOperationException or NotSupportedException)
+                    {
+                        // Exited meanwhile, or a process we may not inspect: it is not ours to end.
+                    }
+                }
+            }
+        }
     }
 
     private static void RemoveServices(MaintenanceChanges changes)

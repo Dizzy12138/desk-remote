@@ -20,13 +20,29 @@ version = ET.parse(project).findtext('PropertyGroup/ProductVersion')
 assert version == ET.parse(root / 'Sources/DeskWindows/DeskWindows.csproj').findtext('PropertyGroup/Version')
 actions = {node.get('Id'): node for node in doc.findall('.//{*}CustomAction')}
 sequence = {node.get('Action') for node in doc.findall('.//{*}InstallExecuteSequence/{*}Custom')}
-assert actions.keys() == sequence and actions
+ui_sequence = {node.get('Action') for node in doc.findall('.//{*}InstallUISequence/{*}Custom')}
+# The only client-side action opens the installed app after an interactive install. It runs no maintenance command.
+assert ui_sequence == {'LaunchDeskRemote'} and not sequence & ui_sequence
+assert actions.keys() == sequence | ui_sequence and actions
+launch = actions['LaunchDeskRemote']
+assert launch.get('ExeCommand') == '' and launch.get('Return') == 'asyncNoWait' and launch.get('Execute') == 'immediate'
 bindings = (root / 'Sources/DeskWindows/WindowsMaintenance.cs').read_text()
-for identifier, action in actions.items():
+for identifier in sequence:
+    action = actions[identifier]
     command = action.get('ExeCommand')
     assert action.get('FileRef') == 'DeskRemoteExe'
     assert command.startswith('--desk-msi-') and '"' + command + '"' in bindings
     assert action.get('Impersonate') == ('yes' if command == '--desk-msi-user-cleanup' else 'no')
+assert launch.get('FileRef') == 'DeskRemoteExe'
+# Uninstall and rollback must never be blocked by a cleanup failure (it is logged to ProgramData instead).
+for identifier in ('CleanupNetworkAndFirewall', 'RollbackNewServices', 'CleanupCurrentUserOptIn'):
+    assert actions[identifier].get('Return') == 'ignore', identifier
+# Ask the tray client to exit without ever terminating by name (the host service shares the file name).
+closers = doc.findall('.//{http://wixtoolset.org/schemas/v4/wxs/util}CloseApplication')
+assert [c.get('Target') for c in closers] == ['Desk Remote.exe']
+assert all(c.get('TerminateProcess') is None and c.get('RebootPrompt') == 'no' and c.get('EndSessionMessage') == 'yes'
+           for c in closers)
+assert 'WixToolset.Util.wixext' in project.read_text()
 assert package.find('{*}Property[@Id="UNATTENDED"]').get('Value') == '0'
 assert package.find('{*}Property[@Id="TICKET"]').get('Hidden') == 'yes'
 print('PASS Windows MSI references and native commands')

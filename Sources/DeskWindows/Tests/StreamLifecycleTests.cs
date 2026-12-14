@@ -213,7 +213,7 @@ public sealed class StreamLifecycleTests
     {
         bool completed = false;
         bool paired = false;
-        await Assert.ThrowsAsync<InvalidOperationException>(() => StreamLifecycle.Prepare("active", "0001",
+        await Assert.ThrowsAsync<DirectPathException>(() => StreamLifecycle.Prepare("active", "0001",
             discover => Task.FromResult(discover == initial ? new NetworkPath(false, "derp", 1) : Direct),
             () => Task.FromResult(paired), (_, _) => Task.FromResult(paired = true),
             () => { completed = true; return Task.CompletedTask; }, default));
@@ -246,7 +246,7 @@ public sealed class StreamLifecycleTests
     [Fact]
     public async Task EstablishedPairWithoutPinRechecksPathBeforePlayback()
     {
-        await Assert.ThrowsAsync<InvalidOperationException>(() => StreamLifecycle.Prepare("active", null,
+        await Assert.ThrowsAsync<DirectPathException>(() => StreamLifecycle.Prepare("active", null,
             discover => Task.FromResult(discover ? Direct : NetworkPath.Unknown),
             () => Task.FromResult(true), (_, _) => throw new NotSupportedException(),
             () => throw new NotSupportedException(), default));

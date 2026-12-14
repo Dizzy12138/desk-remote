@@ -120,7 +120,13 @@ internal static class WindowsServices
         if (code != 0 || !Exists(name)) throw new InvalidOperationException($"注册 {name} 失败（{code}）。");
     }
 
-    internal static void ConfigureNetwork(MaintenanceChanges changes)
+    /// <summary>
+    /// Registers and starts the network daemon and opens the mesh-only firewall rules. With <paramref name="warn"/>
+    /// (Windows Installer setup), a firewall rule that cannot be claimed and a daemon that is slow to start are
+    /// reported instead of failing the whole installation: the client's 「修复组网」 finishes them later.
+    /// Registering the service itself always has to succeed.
+    /// </summary>
+    internal static void ConfigureNetwork(MaintenanceChanges changes, Action<string>? warn = null)
     {
         if (Exists(Network))
         {
@@ -133,11 +139,21 @@ internal static class WindowsServices
             changes.OnFailure(() => Remove(Network));
             Create(Network);
         }
-        SetFirewall(true, changes);
+        SetFirewall(true, changes, warn);
         // This demand-start Windows service may already have gone idle by
         // the time SCM is queried. Only our own daemon has to stay running.
         if (HostService.ServiceStatus("NetSetupSvc") == 1) _ = Execute(Sc, "start", "NetSetupSvc");
-        Start(Network);
+        if (warn is null)
+        {
+            Start(Network);
+            return;
+        }
+        try { Start(Network); }
+        catch (Exception error) when (error is TimeoutException or InvalidOperationException)
+        {
+            // The registration and start mode are in place; SCM keeps starting it at boot.
+            warn($"{Network} 未能在安装期间启动，已保留自动启动设置：{error.Message}");
+        }
     }
 
     internal static void EnableHost(string? exportedIdentity)
@@ -174,19 +190,25 @@ internal static class WindowsServices
         }
     }
 
-    internal static void SetFirewall(bool enabled, MaintenanceChanges changes)
+    internal static void SetFirewall(bool enabled, MaintenanceChanges changes, Action<string>? warn = null)
     {
         dynamic policy = Activator.CreateInstance(Type.GetTypeFromProgID("HNetCfg.FwPolicy2", true)!)!;
         dynamic rules = policy.Rules;
         string sunshine = InstallationFiles.FileAt(WindowsMaintenance.Root, "Sunshine/sunshine.exe");
-        void Set(string name, int protocol, string ports, string exe, bool obsolete = false)
+        dynamic? Find(string name)
         {
-            dynamic? previous = null;
-            try { previous = rules.Item(name); }
+            try { return rules.Item(name); }
             catch (FileNotFoundException) { }
             catch (COMException e) when (e.HResult is unchecked((int)0x80070002) or unchecked((int)0x80070490)) { }
-            if (previous != null)
+            return null;
+        }
+        void Set(string name, int protocol, string ports, string exe, bool obsolete = false)
+        {
+            // Earlier installs, repairs or a mix of EXE and MSI can leave several rules
+            // with one name. Replace every copy we own so the result is a single rule.
+            for (int copy = 0; Find(name) is { } previous; copy++)
             {
+                if (copy >= 16) throw new InvalidOperationException($"无法清理同名防火墙规则 {name}。");
                 string? app = previous.ApplicationName;
                 bool matchingPath = InstallationFiles.Compare.Equals(app, exe);
                 bool matchingRule = (int)previous.Protocol == protocol && (int)previous.Direction == 1 &&
@@ -216,10 +238,24 @@ internal static class WindowsServices
             rules.Add(rule);
             changes.OnFailure(() => rules.Remove(name));
         }
-        Set("Desk Remote Streaming TCP", 6, "47984,47989,48010", sunshine);
-        Set("Desk Remote Streaming UDP", 17, "47998,47999,48000,48002,48010", sunshine);
+        void Apply(string name, int protocol, string ports, string exe, bool obsolete = false)
+        {
+            if (warn is null)
+            {
+                Set(name, protocol, ports, exe, obsolete);
+                return;
+            }
+            try { Set(name, protocol, ports, exe, obsolete); }
+            catch (Exception error) when (error is InvalidOperationException or COMException or UnauthorizedAccessException
+                or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
+            {
+                warn($"防火墙规则 {name} 未能配置：{error.Message}");
+            }
+        }
+        Apply("Desk Remote Streaming TCP", 6, "47984,47989,48010", sunshine);
+        Apply("Desk Remote Streaming UDP", 17, "47998,47999,48000,48002,48010", sunshine);
         // The pre-1.0.1 MSI used this display name without the TCP suffix.
-        Set("Desk Remote File Transfer", 6, PeerProtocol.Port.ToString(), WindowsMaintenance.InstalledExe, obsolete: true);
-        Set("Desk Remote File Transfer TCP", 6, PeerProtocol.Port.ToString(), WindowsMaintenance.InstalledExe);
+        Apply("Desk Remote File Transfer", 6, PeerProtocol.Port.ToString(), WindowsMaintenance.InstalledExe, obsolete: true);
+        Apply("Desk Remote File Transfer TCP", 6, PeerProtocol.Port.ToString(), WindowsMaintenance.InstalledExe);
     }
 }

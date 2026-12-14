@@ -5,4 +5,8 @@
     <ProductVersion Condition="'$(ProductVersion)' == ''">1.0.1</ProductVersion>
     <DefineConstants>ProductVersion=$(ProductVersion);RepoRoot=$(RepoRoot);StageDir=$(StageDir);NetworkDir=$(NetworkDir)</DefineConstants>
   </PropertyGroup>
+  <ItemGroup>
+    <!-- util:CloseApplication -->
+    <PackageReference Include="WixToolset.Util.wixext" Version="5.0.2" />
+  </ItemGroup>
 </Project>
