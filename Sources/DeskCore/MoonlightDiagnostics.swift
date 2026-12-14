@@ -288,6 +288,9 @@ public final class MoonlightDiagnostics: Sendable {
         fileprivate var offset: Int64 = 0
         fileprivate var source: UInt64?
         fileprivate var sample = MoonlightSample()
+        fileprivate var milestones = PlayerMilestones()
+        /// Connection phases seen in this launch's log, in order (ConnectPhases.controller names).
+        public fileprivate(set) var reached: [String] = []
         public init() {}
     }
 
@@ -296,7 +299,9 @@ public final class MoonlightDiagnostics: Sendable {
         withLog { file, info in
             let limit: Int64 = 262144
             if cursor.source != info.st_ino || info.st_size < cursor.offset {
+                let reached = cursor.reached
                 cursor = Cursor()
+                cursor.reached = reached
                 cursor.source = info.st_ino
             }
             let remaining = info.st_size - cursor.offset
@@ -311,8 +316,11 @@ public final class MoonlightDiagnostics: Sendable {
                 start = (data.firstIndex(of: 10) ?? (data.count - 1)) + 1
             }
             if let end = data.lastIndex(of: 10), end >= start {
-                cursor.sample.ingest(String(decoding: data[start...end], as: UTF8.self),
-                                     offset: offset + Int64(start), inode: info.st_ino, contiguous: true)
+                let text = String(decoding: data[start...end], as: UTF8.self)
+                cursor.sample.ingest(text, offset: offset + Int64(start), inode: info.st_ino, contiguous: true)
+                for phase in cursor.milestones.read(text: text) where !cursor.reached.contains(phase) {
+                    cursor.reached.append(phase)
+                }
                 cursor.offset = offset + Int64(end + 1)
             }
             success = true

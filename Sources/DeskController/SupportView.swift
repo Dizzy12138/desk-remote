@@ -201,8 +201,11 @@ struct SupportView: View {
             HStack {
                 Button(checking ? "检查中…" : "重新检查") { Task { await check() } }.disabled(checking)
                 Button("复制诊断") {
+                    // Timing lines hold phase durations, a hashed session tag and fixed notes: no address or account.
+                    var timing = ConnectTimingLog.tail(ControllerModel.timingLogURL, count: 3)
+                    if let last = model.lastConnectTiming, !timing.contains(last) { timing.append(last) }
                     let report = ["Desk Remote \(DeskClientInfo.version)", ProcessInfo.processInfo.operatingSystemVersionString] +
-                        status.map { "\($0.0)  \($0.1)" } + (networkCheck.result.map { ["网络检测", $0.report] } ?? [])
+                        status.map { "\($0.0)  \($0.1)" } + (networkCheck.result.map { ["网络检测", $0.report] } ?? []) + timing
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString(report.joined(separator: "\n"), forType: .string)
                     message = "诊断已复制，未包含地址、设备码、账号或密码。"

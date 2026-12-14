@@ -67,11 +67,43 @@ internal sealed class Streaming
     private PeerFileServer? hostFiles;
     private long hostGeneration;
     internal long HostGeneration => Interlocked.Read(ref hostGeneration);
+
+    /// <summary>True while this instance's Sunshine process is alive.</summary>
+    internal bool HostRunning
+    {
+        get { lock (stateGate) return host is { HasExited: false }; }
+    }
+
+    /// <summary>
+    /// <see cref="HostIssue"/> for the readiness wait. Sunshine logs its encoder before its HTTP listeners accept
+    /// connections, so a refused serverinfo from a live process still means "starting" there.
+    /// </summary>
+    internal async Task<string?> StartingIssue(string address)
+    {
+        var issue = await HostIssue(address);
+        return issue == "stream" && HostRunning ? "starting" : issue;
+    }
+
+    /// <summary>True while hosting waits for an authenticated snapshot after a revocation, or for a blocked lease.</summary>
+    internal bool HostSuspended
+    {
+        get { lock (stateGate) return authorization.Suspended || blockedLease is not null; }
+    }
     private (string Lease, string Address)? watchedHost;
     private string? blockedLease;
     private CancellationTokenSource? hostWatch;
 
     private readonly HashSet<string> encoders = [];
+
+    // One host timeline per lease, from its session-start event to the session's encoder (or the end of the lease).
+    private HostConnectTiming? hostTiming;
+    // The tray also watches host events while the service hosts. Only the instance that runs Sunshine times them.
+    private bool hostedHere;
+    private CancellationTokenSource? hostTimingStop;
+    internal static readonly TimeSpan HostTimingLimit = TimeSpan.FromSeconds(90);
+
+    /// <summary>Receives one DESK-TIMING summary line per hosted connection.</summary>
+    internal Action<string>? TimingReport { get; set; }
 
     /// <summary>
     /// GDI device names by display index, supplied by the SYSTEM service (which runs in session 0 and learns them
@@ -390,6 +422,7 @@ internal sealed class Streaming
             }
             host = launched;
             hostAddress = address;
+            hostedHere = true;
         }
     }
 
@@ -421,6 +454,10 @@ internal sealed class Streaming
     internal bool HostHint(object source, HostEventEnvelope envelope)
     {
         bool ended = envelope.Type is "session-released" or "session-revoked" or "session-expired" or "host-disconnected";
+        if (envelope.Type is "session-started" or "consent-approved" &&
+            (envelope.Lease ?? envelope.LocalDevice.ActiveSession?.Lease) is { Length: > 0 } started &&
+            authorization.Epoch == source)
+            BeginHostTiming(started, "event");
         return authorization.Hint(source, envelope.LocalDevice.ActiveSession is null, ClearHostLocked,
             ended ? envelope.Lease : null);
     }
@@ -445,6 +482,8 @@ internal sealed class Streaming
             files.UpdateSession(current?.Lease, current?.Transfer, current?.ControllerAddress);
             pairing.Observe(next?.Lease, next?.Address);
             if (watchedHost == next) return true;
+            // A missed SSE event still gets a timeline, starting at this authenticated snapshot instead.
+            if (next is { } observed) BeginHostTiming(observed.Lease, "snapshot");
             hostWatch?.Cancel();
             hostWatch?.Dispose();
             hostWatch = null;
@@ -509,6 +548,7 @@ internal sealed class Streaming
     // replacement process, and revoke transfer tokens before stopping the listener.
     private void ClearHostLocked()
     {
+        hostTimingStop?.Cancel();
         hostWatch?.Cancel();
         hostWatch?.Dispose();
         hostWatch = null;
@@ -626,6 +666,9 @@ internal sealed class Streaming
         if (job is not null) QueuePairing(job, report);
     }
 
+    private const int LocalPinPolls = 10;
+    private static readonly TimeSpan LocalPinInterval = TimeSpan.FromMilliseconds(200);
+
     private async Task<bool> TryPair(Pairing job, CancellationToken token)
     {
         // Take a consistent snapshot, then release the lock before any network I/O. Disconnect, display
@@ -649,10 +692,23 @@ internal sealed class Streaming
         var localPassword = await File.ReadAllTextAsync(FileInHost("local-password"), token);
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
             Convert.ToBase64String(Encoding.UTF8.GetBytes($"desk-local:{localPassword}")));
-        var pending = await http.GetFromJsonAsync<JsonElement>("/api/pin", token);
-        var matches = pending.GetProperty("pairings").EnumerateArray().Where(item =>
-            item.GetProperty("address").GetString() is string source && (source == job.Source || source == $"::ffff:{job.Source}")).ToArray();
-        if (matches.Length != 1) return false;
+        // The controller's pair request reaches this local API moments after the job appears. Watch it in short
+        // local steps for a while before going back to the coordinator, which PairingRetry asks between attempts.
+        JsonElement[] matches;
+        for (int poll = 0; ; poll++)
+        {
+            var pending = await http.GetFromJsonAsync<JsonElement>("/api/pin", token);
+            matches = pending.GetProperty("pairings").EnumerateArray().Where(item =>
+                item.GetProperty("address").GetString() is string source && (source == job.Source || source == $"::ffff:{job.Source}")).ToArray();
+            if (matches.Length == 1) break;
+            if (matches.Length > 1 || poll >= LocalPinPolls) return false;
+            await Task.Delay(LocalPinInterval, token);
+            lock (stateGate)
+            {
+                if (generation != Interlocked.Read(ref hostGeneration) || watchedHost != (job.Lease, job.Source) ||
+                    blockedLease is not null) return false;
+            }
+        }
         await RequireDirect(job.Source, token: token);
         token.ThrowIfCancellationRequested();
         // The PIN or session may have changed while the direct path was being established.
@@ -667,8 +723,68 @@ internal sealed class Streaming
         {
             pairing_id = matches[0].GetProperty("id").GetString(), pin = job.Pin, name = $"Desk Remote {job.Source}"
         }, token);
-        return response.IsSuccessStatusCode &&
+        bool accepted = response.IsSuccessStatusCode &&
             (await response.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("status").GetBoolean();
+        if (accepted && Volatile.Read(ref hostTiming) is { } timing && timing.Lease == job.Lease)
+        {
+            timing.Timeline.Note("pairing", "pin");
+            timing.Timeline.Mark("pin");
+        }
+        return accepted;
+    }
+
+    /// <summary>
+    /// Starts the host timeline for <paramref name="lease"/> once. Sunshine's own log stamps place the launch, RTSP
+    /// and encoder milestones; a short local poll of the log is all this costs while a connection starts.
+    /// </summary>
+    private void BeginHostTiming(string lease, string origin)
+    {
+        HostConnectTiming timing;
+        CancellationTokenSource stop;
+        long offset;
+        lock (stateGate)
+        {
+            if (!hostedHere || hostTiming?.Lease == lease) return;
+            hostTimingStop?.Cancel();
+            timing = new HostConnectTiming(lease, DateTime.Now);
+            timing.Timeline.Note("origin", origin);
+            timing.Timeline.Completed += line => TimingReport?.Invoke(line);
+            bool warm = host is { HasExited: false } && captureIssue is null;
+            if (warm) timing.SunshineReady(alreadyRunning: true);
+            // While Sunshine is still probing, read from its start so a ready line just before the event counts.
+            var log = new FileInfo(FileInHost("sunshine.log"));
+            long length = log.Exists ? log.Length : 0;
+            offset = warm || startupLogOffset > length ? length : startupLogOffset;
+            hostTiming = timing;
+            hostTimingStop = stop = new CancellationTokenSource(HostTimingLimit);
+        }
+        _ = TrackHostTiming(timing, offset, stop);
+    }
+
+    private async Task TrackHostTiming(HostConnectTiming timing, long offset, CancellationTokenSource stop)
+    {
+        string outcome = "timeout";
+        var reader = new LogFollower(FileInHost("sunshine.log"), offset);
+        try
+        {
+            while (true)
+            {
+                await reader.ReadAsync(timing.Read, stop.Token);
+                if (timing.Complete) { outcome = "encoder"; break; }
+                await Task.Delay(200, stop.Token);
+            }
+        }
+        catch (OperationCanceledException) when (stop.IsCancellationRequested)
+        {
+            outcome = timing.Timeline.ElapsedMs >= HostTimingLimit.TotalMilliseconds - 50 ? "timeout" : "ended";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { outcome = "unreadable"; }
+        finally
+        {
+            lock (stateGate) if (hostTimingStop == stop) hostTimingStop = null;
+            stop.Dispose();
+        }
+        timing.Timeline.Finish(outcome);
     }
 
     private ProcessStartInfo Playback(string address, StreamProfile profile) =>
@@ -679,7 +795,8 @@ internal sealed class Streaming
         MoonlightProfile.Configure(DeskClient.StartInfo(MoonlightExe, args), DeskClient.Data,
             client.ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"));
 
-    internal async Task<StreamPlayer> OpenStream(StreamLease session, string quality, Action<string> reportStage, CancellationToken token)
+    internal async Task<StreamPlayer> OpenStream(StreamLease session, string quality, Action<string> reportStage,
+        CancellationToken token, ConnectTimeline? timeline = null)
     {
         if (!ClientPolicy.AllowsDirectStream(session.Capabilities?.DirectOnly, session.Capabilities?.RelayAllowed, session.Stream?.DirectOnly))
             throw new InvalidDataException("协调服务尚未启用仅直连模式，请升级服务后再连接。");
@@ -710,13 +827,13 @@ internal sealed class Streaming
                 return MoonlightProfile.RunPair(Moonlight(["pair", address, "--pin", pin]), stopPair);
             },
             () => { CheckOrigin(); return client.Complete(session.Lease, token); }, token,
-            () => MoonlightProfile.Identity(listCommand.WorkingDirectory));
+            () => MoonlightProfile.Identity(listCommand.WorkingDirectory), timeline);
         CheckOrigin();
         var profile = StreamProfiles.Choose(session.Stream, quality, path.Direct);
         LastPath = path;
         LastProfile = profile;
         reportStage($"正在打开远程画面（{StreamProfiles.Describe(profile, path)}）");
-        return StreamPlayer.Start(Playback(address, profile), token);
+        return StreamPlayer.Start(Playback(address, profile), token, timeline);
     }
 
     internal async Task<StreamPlayer?> Downshift(StreamAdaptation adaptation, StreamLease session,

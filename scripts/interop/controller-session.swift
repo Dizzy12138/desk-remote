@@ -60,6 +60,18 @@ struct ControllerSessionProbe {
                 let direct = labRunning && scenario != "blocked-udp" && address == "100.64.0.42" && !(scenario == "second-probe" && probes.count > 1)
                     && !(scenario == "adapt-route" && probes.count > 2)
                 return DeskNetworkPath(direct: direct, relay: direct ? nil : "test", latencyMs: 8)
+            },
+            trace: { line in
+                // One DESK-TIMING summary per connection; controller-session.py prints its breakdown.
+                guard line.hasPrefix(ConnectPhases.prefix) else { return }
+                let url = folder.appending(path: "timing")
+                if !FileManager.default.fileExists(atPath: url.path) {
+                    FileManager.default.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600])
+                }
+                guard let file = try? FileHandle(forWritingTo: url) else { return }
+                defer { try? file.close() }
+                _ = try? file.seekToEnd()
+                try? file.write(contentsOf: Data((line + "\n").utf8))
             }
         ))
         defer { model.disconnect() }

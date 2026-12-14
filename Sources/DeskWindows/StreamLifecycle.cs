@@ -232,6 +232,32 @@ internal static class StreamLifecycle
     }
 }
 
+/// <summary>
+/// The coordinator refuses new sessions while the host reports "starting". Sunshine usually finishes its encoder
+/// probe within a few seconds, so poll its local log and API in short steps and report readiness at once, rather
+/// than leaving the device unavailable until the next 2 s (service) or 2 s timer (tray) health cycle.
+/// </summary>
+internal static class HostReadiness
+{
+    internal static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(250);
+    internal static readonly TimeSpan Limit = TimeSpan.FromSeconds(15);
+
+    /// <summary>Returns the first issue other than "starting", or "starting" when the limit passed.</summary>
+    internal static async Task<string?> AwaitStart(string? current, Func<Task<string?>> issue, CancellationToken token,
+        TimeSpan? interval = null, TimeSpan? limit = null, Func<TimeSpan, CancellationToken, Task>? delay = null)
+    {
+        long started = Stopwatch.GetTimestamp();
+        var budget = limit ?? Limit;
+        while (current == "starting" && Stopwatch.GetElapsedTime(started) < budget)
+        {
+            await (delay ?? Task.Delay)(interval ?? Interval, token);
+            token.ThrowIfCancellationRequested();
+            current = await issue();
+        }
+        return current;
+    }
+}
+
 internal enum VideoEvidence { Unknown, Packet, Rendering, CaptureFailed, NoFrames, NoTraffic }
 internal enum PlaybackIdentity { Fresh, Saved, Unknown }
 
@@ -331,16 +357,21 @@ internal sealed class StreamPlayer : IDisposable
     private readonly object gate = new();
     private readonly PlayerFeedback feedback = new();
     private readonly long started = Stopwatch.GetTimestamp();
+    private readonly ConnectTimeline? timeline;
+    private readonly PlayerMilestones milestones = new();
     private VideoEvidence evidence;
 
-    private StreamPlayer(Process process, DirectoryInfo logs)
+    private StreamPlayer(Process process, DirectoryInfo logs, ConnectTimeline? timeline)
     {
         this.process = process;
         this.logs = logs;
+        this.timeline = timeline;
+        timeline?.Mark("player");
         drain = Task.WhenAll(Drain(process.StandardOutput), Drain(process.StandardError));
     }
 
-    internal static StreamPlayer Start(ProcessStartInfo info, CancellationToken token)
+    /// <summary>Starts the player. A timeline, when given, receives the player and connection milestones.</summary>
+    internal static StreamPlayer Start(ProcessStartInfo info, CancellationToken token, ConnectTimeline? timeline = null)
     {
         token.ThrowIfCancellationRequested();
         var logs = Directory.CreateTempSubdirectory("desk-player-");
@@ -351,7 +382,7 @@ internal sealed class StreamPlayer : IDisposable
             // handles Moonlight logs to the child pipes instead, isolated from all other runs.
             info.RedirectStandardOutput = info.RedirectStandardError = true;
             token.ThrowIfCancellationRequested();
-            return new(Process.Start(info) ?? throw new InvalidOperationException("无法启动串流播放器。"), logs);
+            return new(Process.Start(info) ?? throw new InvalidOperationException("无法启动串流播放器。"), logs, timeline);
         }
         catch
         {
@@ -396,6 +427,10 @@ internal sealed class StreamPlayer : IDisposable
 
     private void ReadLine(string line)
     {
+        // The pipes are read as Moonlight writes, so these are the times the player reached each stage.
+        string? phase;
+        lock (gate) phase = milestones.Read(line);
+        if (phase is not null && timeline?.Mark(phase) == true && phase == "frame") timeline.Finish("frame");
         lock (gate)
         {
             feedback.Read(line, Stopwatch.GetElapsedTime(started));
@@ -469,7 +504,19 @@ internal sealed class StreamPlayer : IDisposable
             token.ThrowIfCancellationRequested();
             // The pipes remain live for the whole session. Bound disk polling for older builds.
             var signal = Record(samples++ < 50 ? Inspect() : VideoEvidence.Unknown);
-            if (Failure(signal) is not null || switchProfile?.Invoke() == true) return signal;
+            // Moonlight may only print render statistics when the stream ends. Do not hold the summary for it.
+            if (timeline?["packet"] is { } packet && timeline.ElapsedMs - packet >= FrameWait.TotalMilliseconds)
+                timeline.Finish("packet");
+            if (Failure(signal) is not null)
+            {
+                timeline?.Finish("failed");
+                return signal;
+            }
+            if (switchProfile?.Invoke() == true)
+            {
+                timeline?.Finish("downshift");
+                return signal;
+            }
             if (signal == VideoEvidence.Unknown || signal == latest) continue;
             latest = signal;
             report(signal);
@@ -479,8 +526,12 @@ internal sealed class StreamPlayer : IDisposable
         try { await drain.WaitAsync(TimeSpan.FromSeconds(1), token); }
         catch (TimeoutException) { } // A process that inherited a pipe must not hold the lease.
         if (Downshift() == DownshiftCause.Decoder) Record(VideoEvidence.NoFrames);
-        return Record(Inspect());
+        var final = Record(Inspect());
+        timeline?.Finish(Failure(final) is not null ? "failed" : "exited");
+        return final;
     }
+
+    internal static readonly TimeSpan FrameWait = TimeSpan.FromSeconds(10);
 
     private VideoEvidence Inspect()
     {

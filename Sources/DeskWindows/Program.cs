@@ -240,7 +240,7 @@ internal sealed class DeskWindow : Form
     internal DeskWindow(string? launchUri = null)
     {
         initialLaunchUri = launchUri;
-        streaming = new(client);
+        streaming = new(client) { TimingReport = RecordTiming };
         peerFiles = new PeerFileServer(
             receiveDirectory: () => Directory.CreateDirectory(ReceivedFilesDirectory).FullName,
             targetPath: DeskClient.AvailableFilePath,
@@ -2310,8 +2310,11 @@ internal sealed class DeskWindow : Form
         catch (IOException exception) { startupLog = $"无法读取后台启动日志（0x{exception.HResult:X8}）"; }
         catch (UnauthorizedAccessException) { startupLog = "Windows 拒绝访问后台启动日志"; }
         string networkState = await Streaming.NetworkDiagnostic();
+        // Timing lines hold phase durations, a hashed session tag and fixed notes only: no address or account.
+        var timing = TimingLog.Tail(Path.Combine(DeskClient.Data, "connect-timing.log"), 5)
+            .Concat(TimingLog.Tail(HostServiceState.TimingPath, 5));
         SetClipboardText(string.Join(Environment.NewLine,
-            $"Desk Remote {Installation.Revision}", serviceState, networkState, startupLog), "组网诊断已复制。");
+            [$"Desk Remote {Installation.Revision}", serviceState, networkState, startupLog, .. timing]), "组网诊断已复制。");
     }
 
     private async Task ImportEnrollment()
@@ -2706,6 +2709,17 @@ internal sealed class DeskWindow : Form
         bool p2pFiles = streaming.EnsureHostFiles(peerFiles, address);
         await client.Heartbeat(issue, address, unattended: false, displays: DeskClient.ScreenInventory(), encoders: streaming.Encoders,
             p2pFiles: p2pFiles);
+        if (issue == "starting" && address is { } starting)
+        {
+            // Same as the service: report a finished encoder probe at once instead of on a later timer tick.
+            string? settled = await HostReadiness.AwaitStart(issue, () => streaming.StartingIssue(starting), CancellationToken.None);
+            if (settled != issue && !closing && receive.Checked && TrayHosts && !hostRejected && localAddress == address)
+            {
+                localHealth.Text = settled is null ? "本机可接收连接" : localHealth.Text;
+                await client.Heartbeat(settled, address, unattended: false, displays: DeskClient.ScreenInventory(),
+                    encoders: streaming.Encoders, p2pFiles: streaming.EnsureHostFiles(peerFiles, address));
+            }
+        }
     }
 
     private async Task RefreshControllerDevices()
@@ -2845,6 +2859,9 @@ internal sealed class DeskWindow : Form
         StreamLease? session = null;
         string? startupFailure = null;
         bool monitoring = false;
+        // Measured from the click. The summary is written once, by whichever of the player or a failure ends it.
+        var timeline = new ConnectTimeline("controller", "windows");
+        timeline.Completed += RecordTiming;
         try
         {
             RefreshControls();
@@ -2858,7 +2875,11 @@ internal sealed class DeskWindow : Form
             var origin = client.ControllerOrigin;
             var controller = client.Local?.ControllerKey;
             session = await StreamLifecycle.Acquire(
-                token => streaming.Join(forController: true, token: token),
+                async token =>
+                {
+                    await streaming.Join(forController: true, token: token);
+                    timeline.Mark("network");
+                },
                 () =>
                 {
                     status.Text = "正在验证设备访问权限…";
@@ -2894,6 +2915,8 @@ internal sealed class DeskWindow : Form
                     RefreshControls();
                 }
             }
+            timeline.Bind(session.Lease);
+            timeline.Mark("lease");
             _ = StreamLifecycle.KeepAlive(
                 token => client.Renew(session.Lease, token),
                 TransientSessionError,
@@ -2904,7 +2927,7 @@ internal sealed class DeskWindow : Form
                     if (!closing) status.Text = startupFailure;
                     stop.Cancel();
                 }, stop.Token);
-            player = await streaming.OpenStream(session, sessionQuality, stage => status.Text = stage, stop.Token);
+            player = await streaming.OpenStream(session, sessionQuality, stage => status.Text = stage, stop.Token, timeline);
             stop.Token.ThrowIfCancellationRequested();
             ConfigureActiveSessionToolbar(session);
             adaptCts = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
@@ -2927,6 +2950,7 @@ internal sealed class DeskWindow : Form
         {
             if (!monitoring)
             {
+                timeline.Finish(stop.IsCancellationRequested && startupFailure is null ? "cancelled" : "failed");
                 stop.Cancel();
                 adaptCts?.Dispose();
                 adaptCts = null;
@@ -2935,6 +2959,17 @@ internal sealed class DeskWindow : Form
                 activeOutgoingSession = null;
                 await ReleaseOutgoing(session?.Lease, stop);
             }
+        }
+    }
+
+    /// <summary>One line per connection, for "复制组网诊断" and scripts/interop/connect-timing.py.</summary>
+    private static void RecordTiming(string line)
+    {
+        SessionGuard.Log(line);
+        try { TimingLog.Append(Path.Combine(DeskClient.Data, "connect-timing.log"), line); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            SessionGuard.Log($"Recording connection timing failed: {error.Message}");
         }
     }
 

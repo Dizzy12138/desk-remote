@@ -447,6 +447,7 @@ exec """ + shlex.quote(sys.argv[4]) + ' "$cmd" 127.0.0.1:48989 "$@"\n')
             expected[case] = ["acquire", "pair", "verified", "paired", "report", "play-2160"] + extra + ["release"]
             if case in ("adapt-loss", "adapt-recovery"):
                 actual = [step for step in actual if step != "renew"]
+        print_timing(folder)
         if live:
             print("Device run events:", " ".join(actual), flush=True)
             if case == "live-native":
@@ -463,6 +464,22 @@ exec """ + shlex.quote(sys.argv[4]) + ' "$cmd" 127.0.0.1:48989 "$@"\n')
         if status != 0 or actual != expected[case]:
             raise RuntimeError(f"{case}: exit={status}, expected={expected[case]}, observed={actual}")
         print(f"PASS {case}  {' → '.join(actual)}", flush=True)
+
+
+def print_timing(folder):
+    """Per-phase breakdown of the controller's DESK-TIMING summaries for this run, if it wrote any."""
+    path = folder / "timing"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return
+        lines = path.read_text(errors="replace").splitlines()
+        path.unlink()
+    except OSError:
+        return
+    timing = runpy.run_path(str(Path(__file__).with_name("connect-timing.py")))
+    summaries = timing["read"](lines)
+    if summaries:
+        print("\n".join(timing["report"](summaries)).rstrip(), flush=True)
 
 
 def validate_native(summaries, actions, seconds):

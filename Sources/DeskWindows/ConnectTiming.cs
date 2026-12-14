@@ -14,11 +14,12 @@ internal static class ConnectPhases
 {
     internal const string Prefix = "DESK-TIMING ";
 
+    // network: this device's managed network is ready (before the lease request).
     // lease: authorization granted (active lease, after consent if any). direct: first direct-path check passed.
     // paired: pairing confirmed or skipped (see note "pairing"). player: player process launched. rtsp: the player
     // started its RTSP handshake. packet: first video packet. frame: the player reported rendered frames while the
     // stream was live. input: the player started its input stream (the last connection stage).
-    internal static readonly string[] Controller = ["lease", "direct", "paired", "player", "rtsp", "packet", "frame", "input"];
+    internal static readonly string[] Controller = ["network", "lease", "direct", "paired", "player", "rtsp", "packet", "frame", "input"];
 
     // event: session-start event received (always 0). sunshine: Sunshine had a working encoder and was running.
     // pin: the pairing PIN was accepted. reprobe: Sunshine re-probed encoders for /launch. launch: Sunshine handled
@@ -144,7 +145,7 @@ internal sealed class ConnectTimeline
 /// <summary>Moonlight 6.2 (moonlight-common-c) connection milestones in its log lines.</summary>
 internal sealed class PlayerMilestones
 {
-    private bool global;
+    private bool global, packet;
 
     /// <summary>Returns the controller phase a log line proves, or null.</summary>
     internal string? Read(string line)
@@ -153,11 +154,12 @@ internal sealed class PlayerMilestones
         if (line.Contains("Starting video stream...", StringComparison.Ordinal)) global = false;
         if (line.Contains("Starting RTSP handshake", StringComparison.Ordinal)) return "rtsp";
         if (line.Contains("Starting input stream", StringComparison.Ordinal)) return "input";
-        if (line.Contains("Received first video packet after ", StringComparison.Ordinal)) return "packet";
-        // The end-of-stream summary also prints this line. Only a live statistic is evidence of a first frame.
+        if (line.Contains("Received first video packet after ", StringComparison.Ordinal)) { packet = true; return "packet"; }
+        // The test decoder before the stream and the end-of-stream summary also print this line. Only a live
+        // statistic after the first packet is evidence of a rendered frame.
         const string prefix = "Rendering frame rate: ";
         int start = line.IndexOf(prefix, StringComparison.Ordinal);
-        if (global || start < 0) return null;
+        if (global || !packet || start < 0) return null;
         var rate = line.AsSpan(start + prefix.Length);
         int end = rate.IndexOf(" FPS", StringComparison.Ordinal);
         return end > 0 && double.TryParse(rate[..end], NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture,
@@ -223,14 +225,53 @@ internal sealed class HostConnectTiming
             DateTimeStyles.AssumeLocal, out var stamp) ? stamp : null;
 }
 
+/// <summary>
+/// Follows a log another process appends to and may rotate. Only complete lines are delivered, each once; a file
+/// that became shorter was replaced, so reading restarts at its beginning.
+/// </summary>
+internal sealed class LogFollower(string path, long offset)
+{
+    private long offset = Math.Max(0, offset);
+
+    internal long Offset => offset;
+
+    internal async Task ReadAsync(Action<string> line, CancellationToken token)
+    {
+        if (!File.Exists(path)) return;
+        await using var file = new FileStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.ReadWrite | FileShare.Delete, bufferSize: 4096, useAsync: true);
+        long end = file.Length;
+        if (end < offset) offset = 0;
+        // Bound one read. Anything older than the last 256 KiB is not a fresh milestone.
+        if (end - offset > 262_144) offset = end - 262_144;
+        if (end == offset) return;
+        file.Position = offset;
+        var bytes = new byte[checked((int)(end - offset))];
+        int length = await file.ReadAtLeastAsync(bytes, bytes.Length, false, token);
+        if (length == 0) return;
+        int last = Array.LastIndexOf(bytes, (byte)'\n', length - 1);
+        if (last < 0) return;
+        foreach (var text in Encoding.UTF8.GetString(bytes, 0, last).Split('\n'))
+            line(text.TrimEnd('\r'));
+        offset += last + 1;
+    }
+}
+
 /// <summary>A bounded, append-only file of summary lines for "复制诊断" and the measurement scripts.</summary>
 internal static class TimingLog
 {
     internal const int Keep = 40;
 
+    private static readonly object Gate = new();
+
     internal static void Append(string path, string line, int keep = Keep)
     {
         if (!line.StartsWith(ConnectPhases.Prefix, StringComparison.Ordinal) || line.Contains('\n')) return;
+        lock (Gate) Write(path, line, keep);
+    }
+
+    private static void Write(string path, string line, int keep)
+    {
         var lines = File.Exists(path) ? File.ReadAllLines(path).Where(l => l.StartsWith(ConnectPhases.Prefix, StringComparison.Ordinal)).ToList() : [];
         lines.Add(line);
         string temporary = path + ".new";

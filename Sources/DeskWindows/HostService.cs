@@ -346,7 +346,18 @@ internal static class HostService
         await Installation.PrepareComponents();
         if (!Installation.Ready) throw new InvalidDataException("Desk Remote 安装文件不完整，请先在客户端修复。");
         var client = new DeskClient(machineScopeOnly: true);
-        var streaming = new Streaming(client, DeskClient.MachineData);
+        var streaming = new Streaming(client, DeskClient.MachineData)
+        {
+            TimingReport = line =>
+            {
+                LogService(line);
+                try { HostServiceState.AppendTiming(line); }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    LogService($"Publishing connection timing failed: {error.Message}");
+                }
+            }
+        };
         using var sseCts = CancellationTokenSource.CreateLinkedTokenSource(token);
         // Direct (mesh) file port. The service owns the heartbeat, so it also owns port 47900 while it hosts; files
         // are accepted only on an authenticated direct path.
@@ -474,6 +485,20 @@ internal static class HostService
                         bool p2pFiles = streaming.EnsureHostFiles(peer, address);
                         await client.Heartbeat(issue, address, unattended: true, displays: displays, encoders: streaming.Encoders,
                             p2pFiles: p2pFiles);
+                        if (issue == "starting" && address is { } starting)
+                        {
+                            // Report a finished encoder probe at once: the coordinator turns controllers away while
+                            // this host says "starting".
+                            string? settled = await HostReadiness.AwaitStart(issue,
+                                () => streaming.StartingIssue(starting), token);
+                            if (settled != issue)
+                            {
+                                issue = settled;
+                                recovering = issue is "starting" or "stream";
+                                await client.Heartbeat(issue, address, unattended: true, displays: displays,
+                                    encoders: streaming.Encoders, p2pFiles: streaming.EnsureHostFiles(peer, address));
+                            }
+                        }
                         if (code is null || codeFor != client.Local?.Id || Environment.TickCount64 - codeAt > 600_000)
                         {
                             code = (await client.LocalDeviceStatus()).Code;
@@ -497,10 +522,16 @@ internal static class HostService
                 if (!recovering) recoveryChecks = 0;
                 int seconds = recovering && recoveryChecks < 23 ? 2 : 14;
                 if (seconds == 2) recoveryChecks++;
-                for (int i = 0; i < seconds; i++)
+                // A session that ended stopped Sunshine. Restart it as soon as the revocation has been reconciled
+                // (one authenticated read the end event already requested), so an immediate reconnect finds it ready.
+                long until = Environment.TickCount64 + seconds * 1000L;
+                long changed = 0;
+                while (Environment.TickCount64 < until)
                 {
-                    await Task.Delay(1000, token);
-                    if (client.Registered && streaming.HostGeneration != generation) break;
+                    await Task.Delay(200, token);
+                    if (!client.Registered || streaming.HostGeneration == generation) continue;
+                    if (changed == 0) changed = Environment.TickCount64;
+                    if (!streaming.HostSuspended || Environment.TickCount64 - changed >= 3000) break;
                 }
             }
         }
@@ -832,6 +863,15 @@ internal sealed record HostServiceState(bool Registered, string? Id, string? Ser
 {
     private static string Folder => Path.Combine(DeskClient.MachineData, "Public");
     private static string FilePath => Path.Combine(Folder, "service-state.json");
+
+    /// <summary>Connection timing summaries the service wrote, readable by interactive users for "复制组网诊断".</summary>
+    internal static string TimingPath => Path.Combine(Folder, "connect-timing.log");
+
+    internal static void AppendTiming(string line)
+    {
+        MachineSecurity.EnsurePrivateDirectory(Folder, interactiveRead: true);
+        TimingLog.Append(TimingPath, line);
+    }
 
     /// <summary>The service writes every 14 s; older state belongs to a service that hung or stopped.</summary>
     internal bool Fresh => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - UpdatedAt < 90_000;

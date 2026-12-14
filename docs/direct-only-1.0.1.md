@@ -250,6 +250,50 @@ Windows 经以太网、Mac 经 Wi-Fi 连接同一局域网。沿用 1920×1080 6
 - **退出检查**　第一轮动态桌面退出时，本地模拟接口报告一次未详请求异常，已收到释放事件。测试脚本改为保持事件流至会话结束，仅处理主动取消产生的断管和连接重置，后两轮都以释放事件结束且未再出现该异常。测试脚本退出时仅回收本场景登记、指向本场景临时配对目录的播放器文件夹。
 - **数据位置**　脱敏记录在本机 `local/validation-1.0.1/player-handoff-20261213.json`。Windows 动画回调在最后两轮相关的 77 个完整 5 秒窗口均值为 59.92 Hz，覆盖准备和空闲时间，不用于接收端渲染统计。
 
+### 连接分阶段计时
+
+每次连接时，控制端和 Windows 被控端各写一行 `DESK-TIMING {json}` 摘要，字段相同：`v`（版本 1）、`role`（controller 或 host）、`os`、`session`（租约 ID 的 SHA-256 前 8 位，用于对齐两端，不含租约本身）、`outcome`、`totalMs`、`phases`（毫秒）和 `notes`（固定词汇）。摘要不含地址、设备码或账号。两端时钟各自独立，控制端从点击连接开始计时，被控端从收到会话开始事件起计时。
+
+| 控制端阶段 | 含义 |
+| --- | --- |
+| `network` | 本机组网就绪，此后申请租约 |
+| `lease` | 取得有效租约（需确认时为确认后） |
+| `direct` | 首次直连检测通过 |
+| `paired` | 配对完成或跳过。`notes.pairing` 为 `skipped`（已配对，列表确认）、`pin`（本次 PIN 配对）或 `resume`（15 秒内重连） |
+| `player` | 播放器进程已启动 |
+| `rtsp` | 播放器开始 RTSP 握手 |
+| `packet` | 首个视频包 |
+| `frame` | 播放中报告了渲染帧率。播放器可能只在结束时输出渲染统计，缺失时以 `packet` 为准 |
+| `input` | 播放器启动输入流，是播放器的最后一个连接阶段，通常早于首包 |
+
+| 被控端阶段 | 含义 |
+| --- | --- |
+| `event` | 收到会话开始事件，恒为 0。漏收事件时由下一次授权快照开始，`notes.origin` 为 `snapshot` |
+| `sunshine` | Sunshine 已在运行并找到编码器。`notes.sunshine` 为 `warm`（事件前已就绪）或 `started`（事件后才就绪） |
+| `pin` | 本机接受配对 PIN，跳过配对时没有此项 |
+| `reprobe` | Sunshine 为 /launch 重新探测编码器。原版组件在每个进程的第一次会话都会出现 |
+| `launch` | Sunshine 处理完 /launch |
+| `rtsp` | 建立 RTSP 会话 |
+| `connected` | 控制流已连接 |
+| `encoder` | 为本会话创建编码器。Sunshine 默认日志级别不记录首个编码帧，以此作为最接近的时间点 |
+
+Windows 播放器阶段按管道收到日志行的时间记录。Mac 播放器写本地日志文件，连接期间每 0.2 秒读取一次，误差不超过 0.2 秒。被控端阶段按 Sunshine 日志行自带的本地时间计算。`reprobe` 至 `launch` 的间隔即 /launch 的编码器探测耗时。两端合并显示时，被控端时间以控制端 `lease` 为零点，只能近似。
+
+摘要位置如下。
+
+- Mac 控制端：`~/Library/Application Support/DeskRemote/connect-timing.log`，保留最近 40 行。「复制诊断」末尾附最近 3 行。
+- Windows 控制端和托盘被控：`%LOCALAPPDATA%\DeskRemote\connect-timing.log`，同时写入 `session-controls.log`。
+- Windows 无人值守服务：`%ProgramData%\DeskRemote\Public\connect-timing.log`，当前用户可读，同时写入 `host-service.log`。「复制组网诊断」末尾附两处各最近 5 行。
+
+用 `python3 -I scripts/interop/connect-timing.py <文件或粘贴内容>` 打印分阶段耗时。不给文件时读取标准输入。同一 `session` 同时有两端记录时，另行列出合并的时间线。`controller-session.sh` 结束时会打印本轮控制端摘要。
+
+**真机测量步骤**
+
+1. 两端安装本版本。Windows 被控端使用无人值守服务，打开「允许连接」，Mac 控制端登录同一部署，已对该设备授权且已配对。
+2. 等 Windows 设备显示可连接（Sunshine 已就绪）后，在 Mac 点击连接，看到画面后断开。连续测 5 次，再测 3 次断开后立即重连。
+3. Mac 上运行 `python3 -I scripts/interop/connect-timing.py ~/Library/Application\ Support/DeskRemote/connect-timing.log`。将 Windows 的 `C:\ProgramData\DeskRemote\Public\connect-timing.log` 复制到 Mac，作为第二个文件参数一起传入，即可看到合并时间线。
+4. 记录控制端 `packet`（及 `frame`，若有），以及 `notes.pairing`、被控端 `notes.sunshine` 和是否出现 `reprobe`。首次连接为冷启动，不计入暖路径结果。
+
 ### 复测配对和自动降档
 
 在已获授权的隔离局域网中复测。提前关闭含敏感信息的窗口和音频。Mac 使用前文所述的依赖缓存，准备好 `local/vendor/Moonlight.app` 与 `local/windows-vendor/Sunshine.zip`。下面的丢帧开关仅作用于测试用的接收进程。

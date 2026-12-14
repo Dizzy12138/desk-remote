@@ -154,6 +154,13 @@ final class ControllerModel {
     @ObservationIgnored private var outbound: Task<DeskSentFile, any Error>?
     @ObservationIgnored private var sessionEvents: Task<Void, Never>?
     @ObservationIgnored private var offerLedger = DeskOfferLedger()
+    /// Phase timing of the connection being set up or watched; nil once its summary was written.
+    @ObservationIgnored private var timeline: ConnectTimeline?
+    /// The last one-line DESK-TIMING summary, included in "复制诊断". Contains no address or account.
+    private(set) var lastConnectTiming: String?
+    nonisolated static var timingLogURL: URL {
+        URL.applicationSupportDirectory.appending(path: "DeskRemote/connect-timing.log")
+    }
 
     init(settings: ControllerSettings? = ControllerSettings.load(), runtime: ControllerRuntime = .live) {
         self.runtime = runtime
@@ -569,6 +576,7 @@ final class ControllerModel {
         endRequested = false
         sessionError = nil
         connectionStage = "准备连接"
+        timeline = ConnectTimeline()
         defer {
             waitingConsentLease = nil
             connectionStage = nil
@@ -588,6 +596,7 @@ final class ControllerModel {
             try checkConnecting()
             connectionStage = "建立组网通道"
             try await runtime.prepare(api, settings)
+            timeline?.mark("network")
             try checkConnecting()
             if let reconnectAfter, reconnectAfter > .now {
                 connectionStage = "等待上一轮串流释放"
@@ -612,6 +621,7 @@ final class ControllerModel {
             do {
                 try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
             } catch {
+                finishTiming(task.isCancelled || endRequested ? "cancelled" : "failed")
                 cancelSessionTasks()
                 let release = Task { await Self.releaseSession(api: api, lease: session.lease) }
                 _ = await release.value
@@ -619,15 +629,32 @@ final class ControllerModel {
                 throw error
             }
         } catch let error as DeskError {
+            finishTiming("failed")
             if case .upgradeRequired = error { await checkUpdate() }
             if !(error.localizedDescription.isEmpty) { report(error) }
             await refresh()
         } catch is CancellationError {
+            finishTiming("cancelled")
             await refresh()
         } catch {
+            finishTiming("failed")
             sessionError = error.localizedDescription
             await refresh()
         }
+    }
+
+    /// Writes the summary once: to the model (复制诊断), the runtime trace and a small file next to the profiles.
+    private func finishTiming(_ outcome: String) {
+        guard var current = timeline, let line = current.finish(outcome) else { return }
+        timeline = nil
+        lastConnectTiming = line
+        runtime.trace(line)
+        let url = Self.timingLogURL
+        Task.detached(priority: .utility) { try? ConnectTimingLog.append(line, to: url) }
+    }
+
+    private func markTiming(_ phase: String) {
+        timeline?.mark(phase)
     }
 
     /// Shows `error` and remembers whether it was a direct-path failure.
@@ -658,6 +685,8 @@ final class ControllerModel {
         guard session.lease == initial.lease, session.state == "active", let address = session.address,
               isTailnetIPv4(address) else { throw DeskError.response("未获取到有效的被控设备组网地址。") }
         try session.requireDirectPolicy()
+        timeline?.bind(lease: session.lease)
+        markTiming("lease")
         // Approval starts a 45 s lease. Discovery, CLI pairing and profile negotiation can take longer.
         startingLease = session.lease
         keepAlive(api: api, lease: session.lease)
@@ -670,21 +699,39 @@ final class ControllerModel {
         let warm = hint?.matches(device: session.deviceID ?? deviceID, address: address,
                                  profile: identity, executable: executable) == true
         runtime.trace(warm ? "resume.match" : hint == nil ? "resume.empty" : "resume.mismatch")
-        var path = await runtime.probe(address, !warm)
-        if warm && !path.direct {
-            try checkConnecting()
-            path = await runtime.probe(address, true)
+        // A saved identity's read-only list overlaps the first direct check. It cannot pair or stream, the
+        // managed tunnel drops relayed traffic, and its answer is used only after the path is confirmed
+        // direct. A PIN is never sent before that. A new profile has nothing to list (see pair()).
+        var listing: Task<Bool, any Error>?
+        if !warm && Self.listsFirst(pin: session.pin, identity: identity) {
+            listing = Task { try await Self.hasDesktop(executable, address: address, identity: identity, timeout: 10) }
         }
-        try checkConnecting()
-        try path.requireDirect()
+        var path = await runtime.probe(address, !warm)
+        do {
+            if warm && !path.direct {
+                try checkConnecting()
+                path = await runtime.probe(address, true)
+            }
+            try checkConnecting()
+            try path.requireDirect()
+        } catch {
+            listing?.cancel()
+            throw error
+        }
+        markTiming("direct")
         connectionStage = "正在确认远端桌面"
         // Moonlight stream resolves Desktop and authenticates the saved client itself.
         // Do not serialize another HTTP readiness probe and a whole list process
         // ahead of an authenticated stream on an unchanged one-shot reconnect.
         if !warm {
             runtime.trace("desktop.pair")
-            try await pair(executable: executable, address: address, pin: session.pin, identity: identity)
+            let pairing = try await pair(executable: executable, address: address, pin: session.pin,
+                                         identity: identity, listed: listing)
+            timeline?.note("pairing", pairing)
+        } else {
+            timeline?.note("pairing", "resume")
         }
+        markTiming("paired")
         try checkConnecting()
         if session.pin != nil {
             try await api.completePairing(lease: session.lease)
@@ -748,15 +795,25 @@ final class ControllerModel {
         }
     }
 
-    private func pair(executable: URL, address: String, pin: String?, identity: URL) async throws {
+    /// A new profile has no Moonlight certificate, so it cannot be paired yet. Avoid
+    /// launching a discovery process just to get a guaranteed negative answer.
+    nonisolated private static func listsFirst(pin: String?, identity: URL) -> Bool {
+        pin == nil || FileManager.default.fileExists(atPath: identity.appending(path: "Moonlight.ini").path)
+    }
+
+    /// Returns "skipped" when the saved identity already lists Desktop, or "pin" after PIN pairing.
+    private func pair(executable: URL, address: String, pin: String?, identity: URL,
+                      listed: Task<Bool, any Error>? = nil) async throws -> String {
         guard isTailnetIPv4(address),
               pin.map({ $0.utf8.count == 4 && $0.utf8.allSatisfy({ (48...57).contains($0) }) }) ?? true else {
+            listed?.cancel()
             throw DeskError.response("管理服务返回了无效的配对信息。")
         }
-        // A new profile has no Moonlight certificate, so it cannot be paired yet. Avoid
-        // launching a discovery process just to get a guaranteed negative answer.
-        if pin == nil || FileManager.default.fileExists(atPath: identity.appending(path: "Moonlight.ini").path) {
-            if try await Self.hasDesktop(executable, address: address, identity: identity, timeout: 10) { return }
+        if let listed {
+            let found = try await withTaskCancellationHandler { try await listed.value } onCancel: { listed.cancel() }
+            if found { return "skipped" }
+        } else if Self.listsFirst(pin: pin, identity: identity) {
+            if try await Self.hasDesktop(executable, address: address, identity: identity, timeout: 10) { return "skipped" }
         }
         try checkConnecting()
         guard let pin else { throw DeskError.response("当前设备尚未配对，未收到配对授权。请重新连接。") }
@@ -781,9 +838,10 @@ final class ControllerModel {
                 // The CLI can wait indefinitely for a click in its success dialog.
                 // Wait for the profile to land before opening a second CLI. A host
                 // entry may not fit in the bounded read on large deployments.
-                var delay = 1
+                // The profile check is a local file read, so start it early and repeat it in short
+                // steps. Each list is a whole player process: space those at a fixed second.
                 let fallback = ContinuousClock.now + .seconds(5)
-                try await Task.sleep(for: .seconds(1))
+                try await Task.sleep(for: .milliseconds(250))
                 while true {
                     guard MoonlightDiagnostics.canCheckPairing(in: identity, requireHost: ContinuousClock.now < fallback) else {
                         try await Task.sleep(for: .milliseconds(250))
@@ -792,19 +850,19 @@ final class ControllerModel {
                     if try await Self.hasDesktop(executable, address: address, identity: identity, timeout: 6) {
                         return true
                     }
-                    try await Task.sleep(for: .seconds(delay))
-                    delay = min(5, delay * 2)
+                    try await Task.sleep(for: .seconds(1))
                 }
             }
             defer { group.cancelAll() }
             return try await group.next() ?? false
         }
         try checkConnecting()
-        if paired { return }
+        if paired { return "pin" }
         guard try await Self.hasDesktop(executable, address: address, identity: identity, timeout: 10) else {
             try checkConnecting()
             throw DeskError.response("自动配对失败。请确认被控设备的串流权限和组网状态。")
         }
+        return "pin"
     }
 
     nonisolated private static func hasDesktop(_ executable: URL, address: String, identity: URL, timeout: Int) async throws -> Bool {
@@ -890,6 +948,10 @@ final class ControllerModel {
                 guard let self, self.player === finished, self.activeLease == lease else { return }
                 self.playerMonitor?.cancel()
                 let last = diagnostics.sample(after: self.videoState)
+                if attempts == 0 {
+                    self.finishTiming(last.state == .captureFailed || last.state == .noFrame || last.state == .noTraffic
+                                      ? "failed" : "exited")
+                }
                 let loss = self.loweringForLoss && (last.state == .packet || last.state == .rendering)
                 if let lower, !self.endRequested, loss || last.canRetryDecoder {
                     // Only the termination handler hands off the lease. Never overlap players.
@@ -925,6 +987,7 @@ final class ControllerModel {
         try checkConnecting()
         try process.run()
         runtime.trace("player.started")
+        if attempts == 0 { markTiming("player") }
         player = process
         if playbackActivity == nil {
             playbackActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
@@ -937,11 +1000,26 @@ final class ControllerModel {
             var loss = MoonlightSample.LossWindow()
             var cursor = MoonlightDiagnostics.Cursor()
             while !Task.isCancelled {
-                let interval = lower == nil && ContinuousClock.now - started > .seconds(30) ? 5 : 1
-                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
+                // Read the private log in short steps until the connection summary is written, so the
+                // player's milestones are timed to within 0.2 s. Then fall back to the usual cadence.
+                let timing = attempts == 0 && self?.timeline != nil && ContinuousClock.now - started < .seconds(30)
+                let interval: Duration = timing ? .milliseconds(200)
+                    : lower == nil && ContinuousClock.now - started > .seconds(30) ? .seconds(5) : .seconds(1)
+                do { try await Task.sleep(for: interval) } catch { return }
                 guard let self, self.activeLease == lease, self.player === process, process.isRunning,
                       !self.endRequested else { return }
                 let sample = diagnostics.poll(&cursor)
+                if attempts == 0, self.timeline != nil {
+                    let now = ContinuousClock.now
+                    for phase in cursor.reached { self.timeline?.mark(phase, at: now) }
+                    if self.timeline?["frame"] != nil {
+                        self.finishTiming("frame")
+                    } else if let packet = self.timeline?["packet"], let elapsed = self.timeline?.elapsedMs(at: now),
+                              elapsed - packet >= 10_000 {
+                        // Moonlight may print render statistics only when the stream ends.
+                        self.finishTiming("packet")
+                    }
+                }
                 let state = sample.state
                 if state != self.videoState { self.videoState = state }
                 if self.videoLoss != sample.poorConnection { self.videoLoss = sample.poorConnection }
