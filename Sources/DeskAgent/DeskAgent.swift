@@ -593,6 +593,12 @@ package enum DeskAgent {
 
     private static func monitorManaged(api: DeskAPI) async throws {
         let sunshine = ManagedSunshine(directory: stateFile.deletingLastPathComponent().appending(path: "Sunshine"))
+        if HostSessionControls.needsAgentAccessibility {
+            // Ask once, from the process that needs it, so desk-agent appears in the Accessibility list.
+            // The literal value of kAXTrustedCheckOptionPrompt (that global is not concurrency-safe in Swift 6).
+            let prompt = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(prompt)
+        }
         let inbox = HostPushInbox()
         let sessionControls = HostSessionControls()
         // The file listener accepts only the verified controller address of the current lease.
@@ -756,7 +762,11 @@ package enum DeskAgent {
                 if recovery.retrySoon(after: issue) {
                     nextHeartbeat = .now + .seconds(1)
                 }
-                if issue == nil && !AXIsProcessTrusted() {
+                // desk-agent itself only needs Accessibility for local input blocking (an event
+                // tap in the session-guard helper). Remote input is injected by Sunshine, whose
+                // permission desk-agent cannot query. Do not block hosting on a permission no
+                // enabled feature uses.
+                if issue == nil && HostSessionControls.needsAgentAccessibility && !AXIsProcessTrusted() {
                     issue = .accessibilityPermission
                 }
                 let peerListening = await peerFiles.ensureListening(address: address)

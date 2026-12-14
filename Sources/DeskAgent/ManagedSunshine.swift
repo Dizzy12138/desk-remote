@@ -47,6 +47,8 @@ actor ManagedSunshine {
     private var minimumGeneration: UInt64 = 0
     private var startupLogOffset: UInt64 = 0
     private var captureIssue: DeskHostIssue? = .starting
+    /// The bundled Sunshine has no slice for this Mac (arm64-only build on an Intel Mac).
+    private var unsupportedArchitecture = false
     /// Hardware encoders the running Sunshine reported (h264, hevc, av1), sent with heartbeats.
     private(set) var encoders: [String] = []
     private(set) var currentDisplayIndex: Int = 0
@@ -79,6 +81,8 @@ actor ManagedSunshine {
         guard let binary = executable() else {
             throw DeskError.response("缺少 Sunshine，请安装包含串流组件的 Desk Remote 安装包。")
         }
+        unsupportedArchitecture = !HostCapability.canHost(sunshine: binary)
+        guard !unsupportedArchitecture else { throw DeskError.response(HostCapability.unsupportedHostMessage) }
         // Keep the managed instance separate from any user-configured Sunshine instance.
         if await portReady(address) {
             throw DeskError.response("串流端口已被其他 Sunshine 实例占用。")
@@ -194,6 +198,9 @@ actor ManagedSunshine {
     }
 
     func issue() async -> DeskHostIssue? {
+        // Reported as a capture failure: the server has no dedicated reason, and the app shows the
+        // architecture message itself (HostCapability.canHost).
+        if unsupportedArchitecture { return .capture }
         if process != nil, let log = try? FileHandle(forReadingFrom: file("sunshine.log")) {
             defer { try? log.close() }
             if let size = try? log.seekToEnd() {

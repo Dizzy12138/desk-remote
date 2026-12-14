@@ -140,6 +140,8 @@ enum ScreenLocker {
 actor HostSessionControls {
     // No remote privacy, input blocking or screen locking before real-device validation.
     static let actionsEnabled = false
+    /// Only local input blocking (a CGEvent tap) needs desk-agent to be trusted for Accessibility.
+    static var needsAgentAccessibility: Bool { actionsEnabled }
     private(set) var active: DeskHostSession?
     private var lease: String? { active?.lease }
     private var controls = DeskSessionControls.off

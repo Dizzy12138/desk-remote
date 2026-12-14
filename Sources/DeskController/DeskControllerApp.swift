@@ -173,6 +173,7 @@ private struct ControllerView: View {
     @State private var copied: String?
     @State private var history = DeskDeviceHistory()
     @State private var panel: Panel?
+    @State private var networkCheck = NetworkCheck()
     @State private var checkedAutomaticRegistration = false
     @State private var search = ""
     @State private var localDeviceID: String?
@@ -307,6 +308,12 @@ private struct ControllerView: View {
                 }
                 if let error = model.sessionError {
                     feedback(error, symbol: "exclamationmark.circle", dismiss: { model.sessionError = nil })
+                    if model.directPathFailed {
+                        // Direct-only: explain why no peer-to-peer path was found instead of a generic error.
+                        NetworkCheckView(check: networkCheck, automatic: true)
+                            .padding(12)
+                            .background(Color.orange.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
+                    }
                 }
                 if let stage = model.connectionStage {
                     HStack(spacing: 10) {
