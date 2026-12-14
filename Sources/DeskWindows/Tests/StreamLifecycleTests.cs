@@ -557,4 +557,30 @@ public sealed class StreamLifecycleTests
         Assert.False(Directory.Exists(first.Environment["TEMP"]));
         Assert.False(Directory.Exists(second.Environment["TEMP"]));
     }
+
+    [Fact]
+    public void SoakStatsLogKeepsOnlyWhitelistedLinesAndIsOffByDefault()
+    {
+        Assert.Null(PlayerStatsLog.Open(null));
+        Assert.Null(PlayerStatsLog.Open("relative"));
+        var folder = Directory.CreateTempSubdirectory("desk-soak-test-");
+        try
+        {
+            using (var log = PlayerStatsLog.Open(folder.FullName)!)
+            {
+                log.Write("00:00:01 - SDL Info (0): Resolving host 192.0.2.1");
+                log.Write("00:00:02 - SDL Info (0): Received first video packet after 480 ms");
+                log.Write("Rendering frame rate: 59.90 FPS");
+                log.Dispose();
+                log.Write("Rendering frame rate: 1.00 FPS");
+            }
+            string text = File.ReadAllText(Assert.Single(folder.GetFiles("player-*.log")).FullName);
+            Assert.DoesNotContain("192.0.2.1", text);
+            Assert.Contains("Received first video packet after 480 ms", text);
+            Assert.Contains("Rendering frame rate: 59.90 FPS", text);
+            Assert.DoesNotContain("1.00 FPS", text);
+            Assert.Equal(2, text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Length);
+        }
+        finally { folder.Delete(recursive: true); }
+    }
 }

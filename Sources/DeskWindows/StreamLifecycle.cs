@@ -359,6 +359,7 @@ internal sealed class StreamPlayer : IDisposable
     private readonly long started = Stopwatch.GetTimestamp();
     private readonly ConnectTimeline? timeline;
     private readonly PlayerMilestones milestones = new();
+    private readonly PlayerStatsLog? stats = PlayerStatsLog.Open();
     private VideoEvidence evidence;
 
     private StreamPlayer(Process process, DirectoryInfo logs, ConnectTimeline? timeline)
@@ -428,6 +429,7 @@ internal sealed class StreamPlayer : IDisposable
     private void ReadLine(string line)
     {
         // The pipes are read as Moonlight writes, so these are the times the player reached each stage.
+        stats?.Write(line);
         string? phase;
         lock (gate) phase = milestones.Read(line);
         if (phase is not null && timeline?.Mark(phase) == true && phase == "frame") timeline.Finish("frame");
@@ -572,6 +574,7 @@ internal sealed class StreamPlayer : IDisposable
     public void Dispose()
     {
         process.Dispose();
+        stats?.Dispose();
         Clean(logs);
     }
 
@@ -579,5 +582,62 @@ internal sealed class StreamPlayer : IDisposable
     {
         try { logs.Delete(recursive: true); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
+    }
+}
+
+/// <summary>Opt-in only for scripts/interop/fps-soak.ps1: the player logs to our pipes, so no other process can read
+/// its statistics. When DESK_SOAK_STATS names an existing absolute directory, copy the whitelisted statistics
+/// lines of this player process (numbers and fixed words; no hosts or addresses) to a new file there.</summary>
+internal sealed class PlayerStatsLog : IDisposable
+{
+    private static readonly string[] Keep =
+    [
+        "Starting video stream", "Video stream is ", "Received first video packet after ", "Stopping video stream",
+        "Global video stats", "Video stream: ", "frame rate", "Frames dropped", "Average ", "Host processing latency",
+        "Connection status update: ", "Renderer '", "V-sync", "Frame pacing", "Video bitrate: ",
+        "Failed to initialize video capture/encoding", "Terminating connection due to"
+    ];
+    private const long Limit = 4 << 20;
+    private readonly StreamWriter writer;
+    private long written;
+    private bool closed;
+
+    private PlayerStatsLog(StreamWriter writer) => this.writer = writer;
+
+    internal static PlayerStatsLog? Open() => Open(Environment.GetEnvironmentVariable("DESK_SOAK_STATS"));
+
+    internal static PlayerStatsLog? Open(string? folder)
+    {
+        if (string.IsNullOrEmpty(folder) || !Path.IsPathFullyQualified(folder) || !Directory.Exists(folder)) return null;
+        try
+        {
+            string name = $"player-{DateTime.Now:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.log";
+            return new(new StreamWriter(new FileStream(Path.Combine(folder, name), FileMode.CreateNew, FileAccess.Write,
+                FileShare.Read), new UTF8Encoding(false)));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    internal void Write(string line)
+    {
+        if (!Keep.Any(k => line.Contains(k, StringComparison.Ordinal))) return;
+        lock (writer)
+        {
+            // Prefix the arrival time: Moonlight's own stamps may be absent on redirected output.
+            if (closed || written > Limit) return;
+            string text = $"{DateTime.Now:HH:mm:ss.fff} - {line}";
+            written += text.Length + 2;
+            try { writer.WriteLine(text); writer.Flush(); }
+            catch (Exception e) when (e is IOException or ObjectDisposedException) { }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (writer)
+        {
+            closed = true;
+            writer.Dispose();
+        }
     }
 }

@@ -447,7 +447,7 @@ def run_mac_to_win(args):
     tee = Tee(proc, lab_log, b"STREAM READY")
     print(f"""
 ==== On Windows (current user, PowerShell, a new empty folder) ====
-1. Wait for "Ready" above, then download and check the two disposable files:
+1. Wait for "Ready" above, then download and check the three disposable files:
      iwr http://{mac}:18528/host.exe -OutFile host.exe; (Get-FileHash host.exe -Algorithm SHA256).Hash
      iwr http://{mac}:18528/motion.cs -OutFile DeskMotionProbe.cs; (Get-FileHash DeskMotionProbe.cs -Algorithm SHA256).Hash
      iwr http://{mac}:18528/motion.ps1 -OutFile wpf-motion.ps1; (Get-FileHash wpf-motion.ps1 -Algorithm SHA256).Hash
@@ -500,7 +500,8 @@ def run_win_to_mac(args):
     proc = subprocess.Popen(motion, cwd=ROOT, start_new_session=True)
     print(f"""
 ==== Mac (host) ====
-A motion window opens full screen on this Mac (Esc closes it). Leave it in front.
+A motion window opens full screen on this Mac (Esc closes it). Leave it in front; come back to
+this Terminal (Cmd+Tab) only after the Windows side has finished.
 Desk Remote must be installed and allowing connections from the Windows controller.
 
 ==== On Windows (controller; Desk Remote installed with the soak hook, same version) ====

@@ -326,6 +326,103 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer scripts/interop/control
 
 只有完成单次播放、续期、正常退出和释放租约，且有足够时长及接收、解码、渲染三项统计时，才生成 Native result。记录实际渲染帧率、丢帧和时长。成功生成报告不等于达到 60 FPS。接收端的平均值不能替代连续 5 秒窗口统计。测试崩溃或中断时按 Q 退出 Windows 助手，在协调终端按 Ctrl+C 结束本轮测试，并核对临时文件已清理。
 
+## 60 FPS 持续测试
+
+每个版本发布前用同一条命令分别测两个方向，确认双向能持续 60 FPS。结果为通过或不通过，并保存一份 JSON，可与上一版直接对比。脚本为 `scripts/interop/fps-soak.py`，默认 1080p60、300 秒，可选 1440p60 和 2160p60，时长 60–420 秒（受测试协调器 12 分钟和 Windows 助手 660 秒上限约束）。下文的 Mac → Windows 指 Mac 控制并观看 Windows 桌面，Windows → Mac 反之。
+
+**准备**
+
+- Mac：Xcode、Python 3、Node.js 22.13+，以及[复测配对和自动降档](#复测配对和自动降档)所需的依赖缓存、`local/vendor/Moonlight.app`、`local/windows-vendor/Sunshine.zip` 和 `local/interop/desk-stream-host.exe`。
+- Windows → Mac 需两端安装同一版本。Windows 控制端须包含播放器统计开关（见下文“Windows 统计开关”），Mac 被控端已允许该 Windows 设备连接，并已配对。可选 [PresentMon](https://github.com/GameTechDev/PresentMon) 2.x，用于逐秒统计 Windows 上播放器的提交帧。
+- 两端接电源，关闭省电模式、通知和含敏感信息的窗口，被控端只保留一块显示器。全程不要操作键鼠。
+
+**Mac → Windows**
+
+在 Mac 仓库根目录运行。复用隔离测试协调器和真实 ControllerModel，不注入丢包。
+
+```sh
+MAC_LAN_IP=192.168.x.x WIN_LAN_IP=192.168.x.y python3 -I scripts/interop/fps-soak.py run mac-to-win --tier 1080p60 --seconds 300
+```
+
+脚本以 `DESK_LAB_NATIVE=1 DESK_LAB_ADAPT=0` 启动 `lan-lab.mjs`，并打印 Windows 端需要执行的命令：下载 `host.exe`、`motion.cs` 和 `motion.ps1` 并核对三项 SHA-256，运行 `host.exe` 并输入 `START`，再在另一个 PowerShell 窗口用 `wpf-motion.ps1` 打开最大化的动态窗口。Mac 看到 `STREAM READY` 后会提示按回车，随后运行 `controller-session.sh --live-native <pair 目录> <秒数> <档位>`。结束后脚本退出协调器、分析结果，并提示在 Windows 助手中按 Q 退出。Windows 生成的 `wpf-<id>.csv` 可复制到 Mac，与本轮日志一起重新分析，以确认源画面确有 60 FPS：
+
+```sh
+python3 -I scripts/interop/fps-soak.py analyze --direction mac-to-win --tier 1080p60 --seconds 300 \
+  local/soak/<本轮目录>/controller.log local/soak/<本轮目录>/lab.log wpf-<id>.csv
+```
+
+**Windows → Mac**
+
+在作为被控端的 Mac 上运行：
+
+```sh
+python3 -I scripts/interop/fps-soak.py run win-to-mac --tier 1080p60 --seconds 300
+```
+
+Mac 编译并打开全屏动态窗口 `mac-motion.sh`，按 Esc 关闭，并逐 5 秒记录到本轮目录的 `mac-motion.csv`。在 Windows 上从托盘退出 Desk Remote，把仓库中的 `scripts/interop/fps-soak.ps1` 复制过去，在当前用户的 PowerShell 中运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\fps-soak.ps1 -Seconds 300 -Tier 1080p60
+# 可选：在管理员 PowerShell 中加 -PresentMon C:\path\PresentMon.exe
+```
+
+脚本设置 `DESK_SOAK_STATS` 后重启 Desk Remote。在应用中把画质设为同一档位（不要选自动），连接这台 Mac。脚本在收到首个视频包后倒计时，结束时响铃。此时在播放器窗口按 Ctrl+Alt+Shift+Q 结束串流，播放器才会写出整段统计。Desk Remote 的断开按钮会直接结束播放器进程，不留统计。把脚本最后打印的目录复制到 Mac，在 Mac 终端输入该路径即可分析。也可稍后运行：
+
+```sh
+python3 -I scripts/interop/fps-soak.py analyze --direction win-to-mac --tier 1080p60 --seconds 300 \
+  <Windows 目录>/* local/soak/<本轮目录>/mac-motion.csv
+```
+
+**耗时**　300 秒的一轮，Mac → Windows 约 10 分钟，含编译、Windows 助手下载与配对约 3–4 分钟。Windows → Mac 约 7 分钟，另加复制文件的时间。两个方向和三个档位全部测完约 1 小时。
+
+**比较两轮**
+
+```sh
+python3 -I scripts/interop/fps-soak.py compare local/soak/<旧>/result.json local/soak/<新>/result.json
+```
+
+逐项列出旧值、新值和差值。方向、档位、时长或逐窗口数据来源不同时会提示，此时窗口指标不能直接比较。
+
+**结果解读**
+
+结果写入 `local/soak/<UTC 时间>-<方向>-<档位>/result.json`，同时打印摘要，末行为 `RESULT PASS` 或 `RESULT FAIL`，退出码分别为 0 和 1。默认标准如下，均可用命令行参数调整。
+
+| 判定项 | 默认 | 参数 | 数据来源 |
+| --- | --- | --- | --- |
+| 平均渲染帧率 | ≥ 58 FPS | `--min-mean-fps` | 播放器整段统计 `Rendering frame rate`，多段时按时长加权 |
+| 1% 低帧 | ≥ 50 FPS | `--min-low-fps` | 逐窗口帧率的第 1 百分位（最近秩），不足 100 个窗口时即最小窗口 |
+| 最长卡顿 | ≤ 1000 ms | `--max-stall-ms` | 逐窗口来源中相邻两帧的最大间隔 |
+| 网络丢帧 | < 1% | `--max-network-drop` | 播放器 `Frames dropped by your network connection` |
+| 非预期档位变化 | 0 | `--allow-downgrade` | 每段视频流协商的 `Video stream is WxHxF` 与所选档位不符 |
+| 有效播放时长 | ≥ 95% | `--min-duration-ratio` | 首个视频包到停止视频流的日志时间差，多段相加 |
+| 源画面帧率 | ≥ 58 FPS | `--min-source-fps` | 仅在提供动态窗口 CSV 时判定 |
+
+摘要还列出接收、解码帧率，抖动丢帧，解码、帧队列、渲染、网络和主机处理耗时，播放器报告网络不佳的次数和累计时长，低于 55 FPS（`--low-window-fps`）的窗口数及最长连续时长，以及各档位的播放时长。某项没有数据时标为 `UNMEASURED`，默认判为不通过。只有确认缺失可以接受时才加 `--allow-unmeasured`，并在记录中注明。
+
+逐窗口数据按以下顺序选取一个作为判定依据（摘要中以 `*` 标出），其余仅供参考：
+
+| 来源 | 窗口 | 含义 | 何时有 |
+| --- | --- | --- | --- |
+| `presentmon` | 1 秒 | Windows 上 Moonlight.exe 的提交次数，排除 PresentMon 标为 Dropped 的帧 | Windows → Mac 且提供 PresentMon |
+| `player-live` | 两行之间 | 播放中输出的 `Rendering frame rate` | 当前 Moonlight 6.2 不输出，预留 |
+| `mac-receiver` | 5 秒 | Mac 测试节点收到的新视频帧号，在播放器解码之前 | Mac → Windows |
+| `windows-sender` | 5 秒 | Windows 测试节点发出的新视频帧号 | Mac → Windows，仅参考 |
+
+Moonlight 6.2 只在结束串流（或重建解码器）时输出一次整段统计，因此平均帧率、丢帧和各项耗时都是整段均值，逐窗口指标只能取自上表的其他来源。没有逐窗口来源时（例如 Windows → Mac 未使用 PresentMon），1% 低帧和最长卡顿两项为 `UNMEASURED`。
+
+**测量边界**
+
+- 渲染帧率是播放器提交帧的速率，不等于显示器实际刷新的帧数。开启垂直同步时，提交与显示更接近，但会增加排队延迟，参见[Mac 渲染对照复测](#mac-渲染对照复测)。
+- `mac-receiver` 按视频包头的帧号计数，只要收到一个分片就算一帧，仍可能缺分片、解码失败或延后显示。它的间隔也不能换算成用户看到的冻结时长，参见[计数方法](#windows-采集与直连接收对照)。
+- 动态窗口 CSV 记录的是 WPF 渲染回调或 Mac 显示链接回调，只能证明源程序每秒更新约 60 次，不能证明系统合成或采集了每一帧。Windows 动画回调的统计包含准备和空闲时间，参见 12 月 13 日实测中的“数据位置”。
+- 首个视频包不等于首帧画面。播放时长从首个视频包算起。
+- PresentMon 统计的是提交而非显示。1.x 与 2.x 的列名不同，脚本兼容 `MsBetweenPresents`/`Dropped` 和 `FrameTime` 两种格式，尚未用真实的 PresentMon 输出验证。
+- 播放器在一段串流中重建解码器时，整段统计只覆盖最后一个解码器，摘要会给出警告。
+- Mac → Windows 的控制接口和租约由本机回环模拟，不覆盖正式账号、安装后的系统服务和跨国线路。Windows 源桌面为原生 1080p，选择 1440p60 或 2160p60 时由采集端放大。
+- 单轮结果受网络和负载波动影响。比较两个版本时，至少各测两轮，并保持同一网络、显示器和档位。
+
+**Windows 统计开关**　Windows 控制端把播放器日志接入自身管道，不写文件，其他进程无法读取。为此在 `StreamLifecycle.cs` 中加入 `PlayerStatsLog`，仅当环境变量 `DESK_SOAK_STATS` 指向已存在的绝对路径目录时启用。每个播放器进程新建一个 `player-*.log`，只复制统计相关的白名单行，每行前加收到该行的本地时间，单个文件最多 4 MiB。白名单不含地址和主机名。正常启动的应用不设置此变量，不受影响。
+
 ## 正式分发前
 
 另见[分发检查与材料清单](distribution-checks.md)，包括 Windows Sunshine lite 上游签名表异常及企业应用控制策略验收。
