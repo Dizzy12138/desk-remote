@@ -42,7 +42,7 @@ class RangedFetcherTest {
             onProgress: (DownloadProgress) -> Unit = {},
         ): File = RangedFetcher(RetryPolicy(maxAttempts = 4, initialDelayMs = 50, jitter = 0.0), sleeper).fetch(
             { from ->
-                val request = Request.Builder().url(server.url("/v1/sessions/$LEASE/files/$FILE_ID"))
+                val request = Request.Builder().url(server.url("/v1/sessions/$LEASE/files/$FILE_ID").newBuilder().host("127.0.0.1").build())
                     .apply { if (from > 0) header("Range", "bytes=$from-") }
                     .build()
                 client.newCall(request).execute()
