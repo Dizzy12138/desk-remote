@@ -225,7 +225,7 @@ class FileTransfersTest {
             MockResponse().setHeader("Content-Type", "text/event-stream")
                 .setBody("event: session\ndata: {}\n\nevent: update\ndata: {\"type\":\"file-delivered\",\"fileId\":\"$P2P_FILE_ID\"}\n\n"),
         )
-        server.start()
+        server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
         try {
             val updates = mutableListOf<SessionUpdate>()
             ControllerEvents(server.api()).listen(LEASE, onUpdate = { updates += it })
@@ -245,7 +245,7 @@ class FileTransfersTest {
             MockResponse().setHeader("Content-Type", "text/event-stream")
                 .setBody(": keepalive\n\n".repeat(50)).throttleBody(1, 1, java.util.concurrent.TimeUnit.SECONDS),
         )
-        server.start()
+        server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
         try {
             val events = ControllerEvents(server.api())
             val canceller = Thread { Thread.sleep(300); events.cancel() }.apply { start() }

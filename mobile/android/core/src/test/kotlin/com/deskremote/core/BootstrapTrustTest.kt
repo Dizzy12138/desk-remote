@@ -47,7 +47,7 @@ class BootstrapTrustTest {
         val server = MockWebServer()
         server.useHttps(cert.context.socketFactory, false)
         repeat(4) { server.enqueue(MockResponse().setBody("ok")) }
-        server.start()
+        server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
         try {
             block(server)
         } finally {

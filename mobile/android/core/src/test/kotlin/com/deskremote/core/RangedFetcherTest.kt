@@ -28,7 +28,7 @@ class RangedFetcherTest {
     fun start() {
         server = MockWebServer()
         server.dispatcher = fake
-        server.start()
+        server.start(java.net.InetAddress.getByName("127.0.0.1"), 0)
     }
 
     @AfterEach
