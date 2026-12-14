@@ -11,8 +11,8 @@
  *      - Creates an isolated temporary enterprise tenant (`loadtest-<runId>`)
  *      - Batch-enrolls N simulated unattended multi-display hosts via deployment tickets
  *      - Executes concurrent heartbeat bursts, SSE push stream subscriptions (`/v1/host/events`),
- *        and full remote-control session lifecycles (acquire -> live display switch -> clipboard sync ->
- *        SHA-256 verified file transfer -> release; automatically skips session acquire if a live Headscale
+ *        and full remote-control session lifecycles (acquire -> live display switch ->
+ *        P2P offer and delivery metadata -> release; marks the run incomplete if a live Headscale
  *        shard requires real WireGuard nodes not simulated by HTTP)
  *      - Reports p50 / p95 / p99 latencies, throughput (req/s), and enforces 0% unexpected error rate
  *      - Deletes the temporary tenant (`DELETE /v1/platform/organizations/:id`) on exit so zero test data remains!
@@ -29,7 +29,7 @@
  *     [--max-p95-ms 800] \
  *     [--json]
  */
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { pathToFileURL } from 'node:url';
@@ -92,14 +92,21 @@ function percentile(sortedMs, p) {
 async function mapConcurrent(items, limit, worker) {
   const results = new Array(items.length);
   let cursor = 0;
+  let failure;
   const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
-    while (cursor < items.length) {
+    while (!failure && cursor < items.length) {
       const idx = cursor;
       cursor += 1;
-      results[idx] = await worker(items[idx], idx);
+      try {
+        results[idx] = await worker(items[idx], idx);
+      } catch (error) {
+        failure ??= error;
+      }
     }
   });
+  // Do not delete the test tenant while enrollment transactions are still in flight.
   await Promise.all(runners);
+  if (failure) throw failure;
   return results;
 }
 
@@ -211,6 +218,11 @@ export async function runHostedAcceptance(opts) {
     recordStage('tenant-setup', dep.elapsed, dep.status === 200);
     if (dep.status !== 200) throw new Error(`签发批量部署票据失败: HTTP ${dep.status}`);
 
+    const policy = await api('tenant-setup', 'PATCH', '/v1/admin/organization', {
+      key: orgToken, body: { allowFileTransfer: true },
+    });
+    recordStage('tenant-setup', policy.elapsed, policy.status === 200);
+
     const ctrl = await api('tenant-setup', 'POST', '/v1/admin/controllers', {
       key: orgToken,
       body: { name: 'LoadTest-Controller' },
@@ -226,20 +238,25 @@ export async function runHostedAcceptance(opts) {
       address: `192.168.${10 + Math.floor(i / 200)}.${10 + (i % 200)}`,
     }));
 
-    await mapConcurrent(deviceSpecs, opts.concurrency, async spec => {
-      const res = await api('enroll', 'POST', '/v1/deploy', {
-        body: {
-          invitation: dep.data.invitation,
-          id: spec.id,
-          credential: spec.credential,
-          name: `LT-Host-${spec.index + 1}`,
-        },
+    // /v1/deploy is capped at 300 per source per minute. Wait between waves
+    // of new registrations. Heartbeats below still target the entire fleet.
+    for (let offset = 0; offset < deviceSpecs.length; offset += 250) {
+      if (offset) await new Promise(resolve => setTimeout(resolve, 62_000));
+      await mapConcurrent(deviceSpecs.slice(offset, offset + 250), opts.concurrency, async spec => {
+        const res = await api('enroll', 'POST', '/v1/deploy', {
+          body: {
+            invitation: dep.data.invitation,
+            id: spec.id,
+            credential: spec.credential,
+            name: `LT-Host-${spec.index + 1}`,
+          },
+        });
+        recordStage('enroll', res.elapsed, res.status === 200);
+        if (res.status !== 200) {
+          throw new Error(`设备并发登记失败 (#${spec.index}): HTTP ${res.status} ${JSON.stringify(res.data)}`);
+        }
       });
-      recordStage('enroll', res.elapsed, res.status === 200);
-      if (res.status !== 200) {
-        throw new Error(`设备并发登记失败 (#${spec.index}): HTTP ${res.status} ${JSON.stringify(res.data)}`);
-      }
-    });
+    }
 
     // Assign devices to controller
     const assign = await api('tenant-setup', 'PATCH', `/v1/admin/controllers/${ctrl.data.id}`, {
@@ -270,7 +287,8 @@ export async function runHostedAcceptance(opts) {
             ready: true,
             address: spec.address,
             platform: spec.index % 2 === 0 ? 'windows' : 'macos',
-            clientVersion: '1.0.0',
+            clientVersion: '1.0.1',
+            p2pFilePort: 47900,
             unattended: true,
             displays: [
               { index: 0, name: 'Primary', width: 2560, height: 1440, primary: true },
@@ -290,10 +308,9 @@ export async function runHostedAcceptance(opts) {
     // Note: when live Headscale is enabled on a real server, HTTP-simulated hosts aren't registered as
     // real WireGuard peers in Headscale, so `/v1/devices/:id/session` legitimately returns 409 NETWORK_NOT_READY.
     const sessionTargets = deviceSpecs.slice(0, Math.min(opts.sessions, deviceSpecs.length));
-    const filePayload = Buffer.from('Desk Remote Production Acceptance File Transfer Verification\n', 'utf8');
-    const fileSha = createHash('sha256').update(filePayload).digest('hex');
-
-    await mapConcurrent(sessionTargets, Math.min(opts.concurrency, 10), async spec => {
+    // Hold all leases until the last acquire completes. The previous
+    // per-worker release silently limited a 50-session run to 10 leases.
+    const started = await mapConcurrent(sessionTargets, opts.concurrency, async spec => {
       const startRes = await api('session-start', 'POST', `/v1/devices/${spec.id}/session`, {
         key: ctrl.data.key,
         body: { displayIndex: 0 },
@@ -304,41 +321,34 @@ export async function runHostedAcceptance(opts) {
       );
       if (isExpectedWireGuardGate) {
         // Expected on live Headscale cluster because simulated HTTP hosts do not run real tailscaled WireGuard tunnels.
-        recordStage('session-start-network-gated', startRes.elapsed, true);
+        recordStage('session-start-network-gated', startRes.elapsed, false);
         return;
       }
-      recordStage('session-start', startRes.elapsed, startRes.status === 200);
+      recordStage('session-start', startRes.elapsed, startRes.status === 200 && Boolean(startRes.data?.p2p?.token));
       if (startRes.status !== 200) return;
 
-      const lease = startRes.data.lease;
+      return { spec, lease: startRes.data.lease };
+    });
+    const active = started.filter(Boolean);
+    smoke.activeSessions = active.length;
+    await opts.onSessionsAcquired?.(active.length);
+    await mapConcurrent(active, opts.concurrency, async ({ spec, lease }) => {
       const dispRes = await api('display-switch', 'PATCH', `/v1/sessions/${lease}/display`, {
         key: ctrl.data.key,
         body: { displayIndex: 1 },
       });
       recordStage('display-switch', dispRes.elapsed, dispRes.status === 200);
 
-      const clipPush = await api('clipboard', 'POST', `/v1/sessions/${lease}/clipboard`, {
-        key: ctrl.data.key,
-        body: { text: `loadtest-clip-${spec.id}` },
+      // No media or file contents are sent to the API.
+      const record = { fileId: randomUUID(), name: 'acceptance.txt', size: 1024, sha256: 'a'.repeat(64) };
+      const offer = await api('p2p-file-signaling', 'POST', `/v1/sessions/${lease}/p2p-files`, {
+        key: spec.credential, body: { ...record, stage: 'offered' },
       });
-      recordStage('clipboard', clipPush.elapsed, clipPush.status === 200);
-
-      const clipPull = await api('clipboard', 'GET', `/v1/sessions/${lease}/clipboard`, {
-        key: spec.credential,
+      const delivered = await api('p2p-file-signaling', 'POST', `/v1/sessions/${lease}/p2p-files`, {
+        key: ctrl.data.key, body: { ...record, stage: 'delivered' },
       });
-      recordStage('clipboard', clipPull.elapsed, clipPull.status === 200 && clipPull.data?.text === `loadtest-clip-${spec.id}`);
-
-      const uploadRes = await api('file-transfer', 'POST', `/v1/sessions/${lease}/files`, {
-        key: ctrl.data.key,
-        body: filePayload,
-        rawBody: true,
-        headers: {
-          'content-type': 'application/octet-stream',
-          'x-desk-file-name': 'acceptance.txt',
-          'x-desk-sha256': fileSha,
-        },
-      });
-      recordStage('file-transfer', uploadRes.elapsed, uploadRes.status === 200);
+      recordStage('p2p-file-signaling', offer.elapsed, offer.status === 200);
+      recordStage('p2p-file-delivered', delivered.elapsed, delivered.status === 200);
 
       const endRes = await api('session-end', 'DELETE', `/v1/sessions/${lease}`, { key: ctrl.data.key });
       recordStage('session-end', endRes.elapsed, endRes.status === 200);

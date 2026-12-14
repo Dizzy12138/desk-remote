@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
 import test from 'node:test';
+import { hash, token } from '../src/util.mjs';
 import { activate, admin, startServer } from './helpers.mjs';
 
 function fakeNetwork() {
@@ -96,7 +94,7 @@ async function openSseClient(url, key) {
 
 test('unattended host flag, multi-display inventory, and live mid-session display switching with host SSE push', async context => {
   const net = fakeNetwork();
-  const { request, base } = await startServer(context, { network: net });
+  const { request, base, app } = await startServer(context, { network: net });
 
   const hostCred = 'h'.repeat(32);
   const invite = await request('POST', '/v1/invitations', admin);
@@ -155,17 +153,39 @@ test('unattended host flag, multi-display inventory, and live mid-session displa
     assert.equal(started.data.displayIndex, 1);
     assert.equal(started.data.displays.length, 3);
     assert.deepEqual(started.data.capabilities, {
-      clipboard: true,
-      fileTransfer: true,
+      directOnly: true,
+      relayAllowed: false,
+      clipboard: false,
+      fileTransfer: false,
       maxFileTransferMb: 50,
-      privacyScreen: true,
-      remoteLock: true,
-      resumableUpload: true,
+      privacyScreen: false,
+      blockInput: false,
+      remoteLock: false,
+      lockOnEnd: false,
+      resumableUpload: false,
     });
 
     const startedPush = await hostSse.next();
     assert.equal(startedPush.event, 'update');
     assert.equal(startedPush.data.localDevice.activeSession.displayIndex, 1);
+    assert.equal(startedPush.data.localDevice.activeSession.controllerAddress, '100.64.0.12');
+    assert.equal(startedPush.data.localDevice.activeSession.directOnly, true);
+
+    // Previous releases may still emit transfer notifications on the shared bus.
+    // Neither participant should receive those, even if an older client asks for them.
+    const lease = started.data.lease;
+    const ctrlSse = await openSseClient(`${base}/v1/controller/events?lease=${lease}`, ctrl.data.key);
+    try {
+      assert.equal((await ctrlSse.next()).event, 'session');
+      for (const type of ['file-transferred', 'file-relay-requested', 'clipboard-updated', 'controls-changed', 'lock-requested']) {
+        await app.desk.bus.emit(`host:${deviceId}`, { type, lease });
+        await app.desk.bus.emit(`lease:${lease}`, { type });
+      }
+      await app.desk.bus.emit(`lease:${lease}`, { type: 'file-delivered', via: 'p2p' });
+      assert.equal((await ctrlSse.next()).data.type, 'file-delivered');
+    } finally {
+      ctrlSse.close();
+    }
 
     const switched = await request('PATCH', `/v1/sessions/${started.data.lease}/display`, ctrl.data.key, { displayIndex: 2 });
     assert.equal(switched.status, 200);
@@ -185,197 +205,106 @@ test('unattended host flag, multi-display inventory, and live mid-session displa
   }
 });
 
-test('bidirectional session clipboard sync, SSE push, participant isolation, and DLP policy enforcement', async context => {
-  const { request, base } = await startServer(context);
-
-  const hostCred = 'd'.repeat(32);
-  const outsiderCred = 'o'.repeat(32);
-  const invite1 = await request('POST', '/v1/invitations', admin);
-  const dev1 = await request('POST', '/v1/enroll', null, {
-    invitation: invite1.data.invitation, credential: hostCred, name: 'Host-1', address: '192.168.10.5',
-  });
-  const invite2 = await request('POST', '/v1/invitations', admin);
-  await request('POST', '/v1/enroll', null, {
-    invitation: invite2.data.invitation, credential: outsiderCred, name: 'Outsider-Host', address: '192.168.10.6',
-  });
-  await request('POST', '/v1/heartbeat', hostCred, { ready: true, address: '192.168.10.5' });
-
-  const ctrl = await request('POST', '/v1/admin/controllers', admin, { name: 'Ctrl-1' });
-  const outsiderCtrl = await request('POST', '/v1/admin/controllers', admin, { name: 'Ctrl-Outsider' });
-  await request('PATCH', `/v1/admin/controllers/${ctrl.data.id}`, admin, { deviceIDs: [dev1.data.id] });
-
-  const session = await request('POST', `/v1/devices/${dev1.data.id}/session`, ctrl.data.key);
-  assert.equal(session.status, 200);
-  const lease = session.data.lease;
-
-  const hostSse = await openSseClient(`${base}/v1/host/events`, hostCred);
-  const ctrlSse = await openSseClient(`${base}/v1/controller/events?lease=${lease}`, ctrl.data.key);
-  try {
-    await hostSse.next(); // initial snapshot
-    await ctrlSse.next(); // initial session
-
-    // Unrelated host or controller tokens cannot access this session's clipboard!
-    const badCtrl = await request('GET', `/v1/sessions/${lease}/clipboard`, outsiderCtrl.data.key);
-    assert.equal(badCtrl.status, 403);
-    assert.equal(badCtrl.data.code, 'SESSION_FORBIDDEN');
-    const badHost = await request('POST', `/v1/sessions/${lease}/clipboard`, outsiderCred, { text: 'steal' });
-    assert.equal(badHost.status, 403);
-
-    // Controller pushes clipboard -> host receives SSE notification and pulls text.
-    const push1 = await request('POST', `/v1/sessions/${lease}/clipboard`, ctrl.data.key, { text: '你好，远端剪贴板！' });
-    assert.equal(push1.status, 200);
-    assert.equal(push1.data.sequence, 1);
-    assert.equal(push1.data.direction, 'controller-to-host');
-
-    const hostClipPush = await hostSse.next();
-    assert.equal(hostClipPush.data.type, 'clipboard-updated');
-    assert.equal(hostClipPush.data.sequence, 1);
-
-    const hostRead = await request('GET', `/v1/sessions/${lease}/clipboard`, hostCred);
-    assert.equal(hostRead.status, 200);
-    assert.equal(hostRead.data.text, '你好，远端剪贴板！');
-    assert.equal(hostRead.data.sequence, 1);
-
-    // Deduplicated ?after=1 returns unchanged: true.
-    const dupRead = await request('GET', `/v1/sessions/${lease}/clipboard?after=1`, hostCred);
-    assert.equal(dupRead.status, 200);
-    assert.equal(dupRead.data.unchanged, true);
-
-    // Host pushes clipboard -> controller receives SSE notification on /v1/controller/events!
-    const push2 = await request('POST', `/v1/sessions/${lease}/clipboard`, hostCred, { text: '来自被控端的报错日志' });
-    assert.equal(push2.status, 200);
-    assert.equal(push2.data.sequence, 2);
-    assert.equal(push2.data.direction, 'host-to-controller');
-
-    const ctrlClipPush = await ctrlSse.next();
-    assert.equal(ctrlClipPush.event, 'update');
-    assert.equal(ctrlClipPush.data.type, 'clipboard-updated');
-    assert.equal(ctrlClipPush.data.sequence, 2);
-
-    const ctrlRead = await request('GET', `/v1/sessions/${lease}/clipboard?after=1`, ctrl.data.key);
-    assert.equal(ctrlRead.status, 200);
-    assert.equal(ctrlRead.data.text, '来自被控端的报错日志');
-
-    // Organization admin disables allowClipboard via DLP setting -> immediate 403 CLIPBOARD_DISABLED.
-    const dlpOff = await request('PATCH', '/v1/admin/organization', admin, { allowClipboard: false });
-    assert.equal(dlpOff.status, 200);
-    const blockedPush = await request('POST', `/v1/sessions/${lease}/clipboard`, ctrl.data.key, { text: 'blocked' });
-    assert.equal(blockedPush.status, 403);
-    assert.equal(blockedPush.data.code, 'CLIPBOARD_DISABLED');
-  } finally {
-    hostSse.close();
-    ctrlSse.close();
+test('macOS and Windows swap roles using device codes, host consent, pairing and direct-only leases', async context => {
+  let now = 1_000_000;
+  let grants = [];
+  const network = fakeNetwork();
+  network.publish = async (tags, assignments, controllerTag) => {
+    grants = assignments.map(({ controller, device }) => [controllerTag(controller), device]);
+  };
+  const { request, base } = await startServer(context, { network, now: () => now });
+  async function call(method, path, key, payload) {
+    const { status, data } = await request(method, path, key, payload);
+    assert.equal(status, 200, `${method} ${path}: ${data?.code}`);
+    return data;
   }
-});
+  const { invitation } = await call('POST', '/v1/admin/deployments', admin, { limit: 2, hostOnly: false });
+  async function desktop(platform, address) {
+    const id = randomUUID();
+    const credential = token();
+    const controllerKey = token();
+    await call('POST', '/v1/deploy', null, { invitation, id, credential, controllerKey, name: platform });
+    const { tag } = await call('GET', '/v1/network/host', credential);
+    assert.equal((await call('GET', '/v1/network/controller', controllerKey)).tag, tag);
+    network.table.set(tag, address);
+    const { code } = await call('GET', '/v1/local-device', credential);
+    assert.match(code, /^[1-9]\d{8}$/);
+    const passwordHash = hash(token());
+    await call('POST', '/v1/connection-password', credential, { passwordHash });
+    const heartbeat = ready => call('POST', '/v1/heartbeat', credential, {
+      platform, clientVersion: '1.0.1', address, ready, healthReason: ready ? null : 'stream',
+      displays: [{ index: 0, name: 'Main', width: 3840, height: 2160, primary: true }],
+      media: { encoders: ['hevc'], maxFps: 60 },
+    });
+    return { id, credential, controllerKey, address, tag, code, passwordHash, heartbeat };
+  }
+  const mac = await desktop('macos', '100.64.0.22');
+  const win = await desktop('windows', '100.64.0.23');
+  assert.notEqual(mac.code, win.code);
 
-test('SHA-256 verified streaming file transfer, path traversal sanitization, DLP quota/toggle, audit & spool cleanup', async context => {
-  const spoolDir = await mkdtemp(join(tmpdir(), 'desk-test-spool-'));
-  context.after(async () => {
-    await rm(spoolDir, { recursive: true, force: true });
-  });
-  const { request, base } = await startServer(context, { fileSpoolDir: spoolDir });
-
-  // Configure maxFileTransferMb = 1 MB for quota testing.
-  const policyRes = await request('PATCH', '/v1/admin/organization', admin, { maxFileTransferMb: 1 });
-  assert.equal(policyRes.status, 200);
-
-  const hostCred = 'f'.repeat(32);
-  const invite = await request('POST', '/v1/invitations', admin);
-  const dev = await request('POST', '/v1/enroll', null, {
-    invitation: invite.data.invitation, credential: hostCred, name: 'File-Host', address: '192.168.20.9',
-  });
-  await request('POST', '/v1/heartbeat', hostCred, { ready: true, address: '192.168.20.9' });
-  const ctrl = await request('POST', '/v1/admin/controllers', admin, { name: 'File-Ctrl' });
-  await request('PATCH', `/v1/admin/controllers/${ctrl.data.id}`, admin, { deviceIDs: [dev.data.id] });
-
-  const session = await request('POST', `/v1/devices/${dev.data.id}/session`, ctrl.data.key);
-  assert.equal(session.status, 200);
-  const lease = session.data.lease;
-  assert.equal(session.data.capabilities.maxFileTransferMb, 1);
-
-  const payload = Buffer.from('Desk Remote H6 安全文件传输与 SHA-256 完整性校验测试内容\n', 'utf8');
-  const sha = createHash('sha256').update(payload).digest('hex');
-
-  // 1. Checksum mismatch is rejected and leaves no orphan file.
-  const badShaRes = await fetch(`${base}/v1/sessions/${lease}/files`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${ctrl.data.key}`,
-      'content-type': 'application/octet-stream',
-      'x-desk-file-name': encodeURIComponent('report.txt'),
-      'x-desk-sha256': '0'.repeat(64),
-    },
-    body: payload,
-  });
-  assert.equal(badShaRes.status, 400);
-  assert.equal((await badShaRes.json()).code, 'FILE_CHECKSUM_MISMATCH');
-
-  // 2. Upload with path-traversal attempt `../../etc/诊断报告.txt` -> sanitized to `诊断报告.txt` & verified!
-  const uploadRes = await fetch(`${base}/v1/sessions/${lease}/files`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${ctrl.data.key}`,
-      'content-type': 'application/octet-stream',
-      'x-desk-file-name': encodeURIComponent('../../etc/诊断报告.txt'),
-      'x-desk-sha256': sha,
-    },
-    body: payload,
-  });
-  assert.equal(uploadRes.status, 200);
-  const uploaded = await uploadRes.json();
-  assert.equal(uploaded.name, '诊断报告.txt');
-  assert.equal(uploaded.sha256, sha);
-  assert.equal(uploaded.size, payload.length);
-  assert.equal(uploaded.direction, 'controller-to-host');
-
-  // 3. Host lists and downloads the file, verifying exact bytes and X-Desk-SHA256 header.
-  const listed = await request('GET', `/v1/sessions/${lease}/files`, hostCred);
-  assert.equal(listed.status, 200);
-  assert.equal(listed.data.files.length, 1);
-  assert.equal(listed.data.files[0].name, '诊断报告.txt');
-
-  const downloadRes = await fetch(`${base}/v1/sessions/${lease}/files/${uploaded.id}`, {
-    headers: { authorization: `Bearer ${hostCred}` },
-  });
-  assert.equal(downloadRes.status, 200);
-  assert.equal(downloadRes.headers.get('x-desk-sha256'), sha);
-  assert.deepEqual(Buffer.from(await downloadRes.arrayBuffer()), payload);
-
-  // 4. Oversized upload (> 1 MB policy cap) returns 413 FILE_TOO_LARGE.
-  const bigBuffer = Buffer.alloc(1024 * 1024 + 64, 0x61);
-  const tooBigRes = await fetch(`${base}/v1/sessions/${lease}/files`, {
-    method: 'POST',
-    headers: {
-      authorization: `Bearer ${hostCred}`,
-      'content-type': 'application/octet-stream',
-      'x-desk-file-name': 'oversized.bin',
-    },
-    body: bigBuffer,
-  });
-  assert.equal(tooBigRes.status, 413);
-  assert.equal((await tooBigRes.json()).code, 'FILE_TOO_LARGE');
-
-  // 5. Audit trail recorded `session.file-transfer` with SHA-256 and sanitized file name.
-  const auditRes = await request('GET', '/v1/admin/audit?limit=10', admin);
-  assert.equal(auditRes.status, 200);
-  const transferAudit = auditRes.data.events.find(e => e.action === 'session.file-transfer');
-  assert.ok(transferAudit);
-  assert.equal(transferAudit.detail.fileName, '诊断报告.txt');
-  assert.equal(transferAudit.detail.sha256, sha);
-
-  // 6. Disabling allowFileTransfer blocks downloads/uploads with 403 FILE_TRANSFER_DISABLED.
-  await request('PATCH', '/v1/admin/organization', admin, { allowFileTransfer: false });
-  const blockedList = await request('GET', `/v1/sessions/${lease}/files`, hostCred);
-  assert.equal(blockedList.status, 403);
-  assert.equal(blockedList.data.code, 'FILE_TRANSFER_DISABLED');
-
-  // 7. Ending the session immediately purges the session's spool directory on disk!
-  const beforeEntries = await readdir(spoolDir);
-  assert.ok(beforeEntries.includes(lease));
-  const released = await request('DELETE', `/v1/sessions/${lease}`, ctrl.data.key);
-  assert.equal(released.status, 200);
-  const afterEntries = await readdir(spoolDir);
-  assert.ok(!afterEntries.includes(lease));
+  for (const [controller, host] of [[mac, win], [win, mac]]) {
+    const consent = host === mac;
+    const quality = consent ? '1080p60' : '2160p60';
+    await call('PATCH', '/v1/admin/organization', admin, { requireHostConsent: consent });
+    const key = controller.controllerKey;
+    const credentials = { code: host.code, passwordHash: host.passwordHash, quality };
+    await host.heartbeat(false);
+    const offline = await request('POST', '/v1/direct-session', key, credentials);
+    assert.equal(offline.data.code, 'DEVICE_UNAVAILABLE');
+    assert.equal(offline.data.reason, 'stream');
+    await host.heartbeat(true);
+    const events = await openSseClient(`${base}/v1/host/events`, host.credential);
+    try {
+      assert.equal((await events.next()).data.localDevice.activeSession, null);
+      const started = await call('POST', '/v1/direct-session', key, credentials);
+      const path = `/v1/sessions/${started.lease}`;
+      if (consent) {
+        assert.equal(started.state, 'pending');
+        assert.equal(started.pin, undefined);
+        assert.equal((await events.next()).data.pairingJob, null);
+        assert.deepEqual(grants, []);
+        await call('POST', `/v1/host/sessions/${started.lease}/decision`, host.credential, { approve: true });
+      }
+      const active = await call('GET', path, key);
+      assert.equal(active.state, 'active');
+      assert.equal(active.address, host.address);
+      assert.deepEqual(grants, [[controller.tag, host.id]]);
+      assert.equal(active.capabilities.directOnly, true);
+      assert.equal(active.capabilities.relayAllowed, false);
+      assert.equal(active.stream.directOnly, true);
+      assert.equal(active.stream.direct.tier, quality);
+      assert.match(active.pin, /^\d{4}$/);
+      const { localDevice, pairingJob } = (await events.next()).data;
+      assert.equal(localDevice.activeSession.controllerAddress, controller.address);
+      assert.equal(localDevice.activeSession.expires, now + 45_000);
+      assert.equal(localDevice.activeSession.expires, active.expires);
+      assert.equal(localDevice.activeSession.directOnly, true);
+      assert.equal(pairingJob.source, controller.address);
+      assert.equal(pairingJob.pin, active.pin);
+      assert.equal(pairingJob.lease, started.lease);
+      assert.deepEqual((await call('GET', '/v1/pairing', host.credential)).job, pairingJob);
+      const { profile } = await call('POST', path + '/stream', key, { path: 'direct', tier: '2160p60' });
+      assert.deepEqual(profile, active.stream.direct);
+      await call('POST', path + '/pairing-complete', key);
+      assert.equal((await events.next()).data.pairingJob, null);
+      now += 30_000;
+      await call('PATCH', path, key);
+      now += 20_000; // The original 45-second lease would have expired.
+      assert.equal((await call('GET', path, key)).streamPath, 'direct');
+      if (consent) {
+        const blocked = await request('POST', path + '/stream', key, { path: 'relay' });
+        assert.equal(blocked.status, 409);
+        assert.equal(blocked.data.code, 'DIRECT_REQUIRED');
+      } else {
+        await call('DELETE', path, key);
+      }
+      assert.equal((await events.next()).data.localDevice.activeSession, null);
+      assert.deepEqual(grants, []);
+      assert.equal((await request('PATCH', path, key)).status, 409);
+    } finally {
+      events.close();
+    }
+  }
 });
 
 test('mobile web workspace PWA assets and personal mobile controller provisioning follow user grants', async context => {
@@ -389,6 +318,7 @@ test('mobile web workspace PWA assets and personal mobile controller provisionin
 
   const jsRes = await fetch(`${base}/mobile/app.js`);
   assert.equal(jsRes.status, 200);
+  assert.doesNotMatch(await jsRes.text(), /\/(clipboard|files|uploads)\b/);
   const manifestRes = await fetch(`${base}/mobile/manifest.webmanifest`);
   assert.equal(manifestRes.status, 200);
   assert.equal((await manifestRes.json()).start_url, '/mobile');

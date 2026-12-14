@@ -25,6 +25,9 @@ export function createHeadscaleClient({ url, internalUrl = null, apiKey, user = 
   let cache = null;
   let inflight = null;
   let userEnsured = false;
+  let owner = user;
+  let numericUsers = false;
+  let userId = null;
 
   async function call(path, method = 'GET', body) {
     const headers = { authorization: `Bearer ${apiKey}` };
@@ -35,15 +38,35 @@ export function createHeadscaleClient({ url, internalUrl = null, apiKey, user = 
     });
     if (!res.ok) {
       const detail = await res.text().catch(() => '');
-      throw new Error(`Headscale ${method} ${path} HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+      const failure = new Error(`Headscale ${method} ${path} HTTP ${res.status}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+      // Match only explicit schema rejections before truncating long tag names
+      // for diagnostics. Never replay an ambiguous key-creation failure.
+      failure.invalidOwner = path === 'policy' && /invalid owner format|v2\.OwnerEnc/.test(detail);
+      failure.numericUserRequired = path === 'preauthkey' && res.status === 400 && /uint64 field user/.test(detail);
+      throw failure;
     }
     return res.json();
   }
 
   async function ensureInfraUser() {
     if (userEnsured) return;
-    await call('user', 'POST', { name: user }).catch(() => {});
+    const created = await call('user', 'POST', { name: user }).catch(() => null);
+    userId = created?.user?.id ?? null;
     userEnsured = true;
+  }
+
+  async function enrollmentUser() {
+    if (!numericUsers) return user;
+    if (userId == null) {
+      // An existing infrastructure user cannot be created twice. Resolve it by
+      // exact local name and preserve the decimal string for the full uint64 range.
+      const { users } = await call('user');
+      const matches = (users ?? []).filter(item => item.name === user && !item.provider);
+      if (matches.length !== 1) throw new Error('无法唯一确定 Headscale 本地组网用户');
+      userId = matches[0].id;
+    }
+    if (!/^[1-9]\d*$/.test(String(userId))) throw new Error('Headscale 组网用户 ID 无效');
+    return String(userId);
   }
 
   function indexNodes(nodes) {
@@ -92,7 +115,6 @@ export function createHeadscaleClient({ url, internalUrl = null, apiKey, user = 
     },
     async publish(tags, assignments, controllerTag) {
       await ensureInfraUser();
-      const owners = Object.fromEntries(tags.map(tag => [tag, [user]]));
       // Only GameStream TCP/UDP ports and the Desk P2P file port are reachable. Sunshine's admin API (47990) stays local.
       const acls = [];
       for (const { controller, device } of assignments) {
@@ -108,7 +130,18 @@ export function createHeadscaleClient({ url, internalUrl = null, apiKey, user = 
       if (!acls.length) {
         acls.push({ action: 'accept', proto: 'tcp', src: ['127.0.0.1/32'], dst: ['127.0.0.1/32:9'] });
       }
-      await call('policy', 'PUT', { policy: JSON.stringify({ tagOwners: owners, acls }) });
+      const publish = name => call('policy', 'PUT', {
+        policy: JSON.stringify({ tagOwners: Object.fromEntries(tags.map(tag => [tag, [name]])), acls }),
+      });
+      try {
+        await publish(owner);
+      } catch (error) {
+        if (!error.invalidOwner || user.includes('@')) throw error;
+        // v0.23 accepts raw names. The newer v2 policy parser uses a trailing
+        // @ for local usernames. Keep the exact same owners and port grants.
+        await publish(`${user}@`);
+        owner = `${user}@`;
+      }
     },
     async nodes() {
       return (await loadSnapshot()).nodes;
@@ -129,22 +162,27 @@ export function createHeadscaleClient({ url, internalUrl = null, apiKey, user = 
     async enroll(tag) {
       await ensureInfraUser();
       const payload = {
-        user,
         aclTags: [tag],
         reusable: false,
         ephemeral: false,
         expiration: new Date(Date.now() + 300_000).toISOString(),
       };
       let result;
-      try {
-        result = await call('preauthkey', 'POST', payload);
-      } catch (err) {
-        if (String(err?.message).includes('user not found')) {
+      let refreshed = false;
+      for (;;) {
+        const identity = await enrollmentUser();
+        try {
+          result = await call('preauthkey', 'POST', { ...payload, user: identity });
+          break;
+        } catch (err) {
+          if (err.numericUserRequired && identity === user && !/^\d+$/.test(user)) {
+            numericUsers = true;
+            continue;
+          }
+          if (refreshed || !String(err?.message).includes('user not found')) throw err;
+          refreshed = true;
           userEnsured = false;
           await ensureInfraUser();
-          result = await call('preauthkey', 'POST', payload);
-        } else {
-          throw err;
         }
       }
       const key = result.preAuthKey?.key;

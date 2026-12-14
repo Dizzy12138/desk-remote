@@ -91,8 +91,8 @@ export default async function meRoutes(app) {
         action: 'controller.delete-own', targetType: 'controller', targetId: id, ip: request.ip, detail: { name: removed.name } });
       return { shard: org?.network_shard ?? 'default', leases: revoked };
     });
-    await app.desk.publishPolicy(shard);
     await notifyLeasesRevoked(app.desk.bus, leases, request.log);
+    await app.desk.publishPolicy(shard);
     await app.desk.network?.forShard(shard).removeNodes?.(nodeTag('controller', id))
       .catch(error => app.log.warn({ err: error, shard }, 'failed to remove network node'));
     return { ok: true };

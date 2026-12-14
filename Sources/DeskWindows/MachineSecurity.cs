@@ -53,57 +53,41 @@ internal static class MachineSecurity
     {
         var directory = new DirectoryInfo(path);
         var desired = PrivateDirectorySecurity(interactiveRead);
-        if (directory.Exists && directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
-        {
-            // ProgramData lets standard users create folders, so the folder itself may be a planted junction or
-            // symlink. Following it would let SYSTEM re-ACL and delete files anywhere on the disk: remove the link
-            // (never its target) and create a real folder in its place.
-            directory.Delete(recursive: false);
-            directory.Refresh();
-        }
         if (!directory.Exists)
         {
             directory.Create(desired);
             directory.Refresh();
-            if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint))
-                throw new UnauthorizedAccessException($"无法保护目录 {path}。");
-            return;
         }
+        // ProgramData can contain a junction, a directory left by an older
+        // installation, or user files. Never traverse or erase unknown content.
+        const string conflict = "旧版数据目录含未受保护的文件或链接。请管理员先备份并核对目录后重新运行，原文件已保留。";
+        if (directory.Attributes.HasFlag(FileAttributes.ReparsePoint) || !IsAdminOwnedDirectory(path))
+            throw new UnauthorizedAccessException($"{conflict} {path}");
         if (IsPrivateDirectory(path, interactiveRead)) return;
-        directory.SetAccessControl(desired);
-        // Anything a standard user owns in here was planted (or written by an older, unprivileged build) and cannot
-        // be trusted by SYSTEM, so it is deleted. What SYSTEM/Administrators wrote is reset to inherit the new ACL.
-        foreach (var entry in EntriesWithoutFollowingLinks(directory).OrderByDescending(item => item.FullName.Length))
+        var entries = EntriesWithoutFollowingLinks(directory);
+        foreach (var entry in entries)
         {
-            try
+            if (entry.Attributes.HasFlag(FileAttributes.ReparsePoint) ||
+                !(entry is FileInfo ? IsAdminOwnedFile(entry.FullName) : IsAdminOwnedDirectory(entry.FullName)))
+                throw new UnauthorizedAccessException($"{conflict} {path}");
+        }
+        directory.SetAccessControl(desired);
+        foreach (var entry in entries)
+        {
+            if (entry is FileInfo file)
             {
-                bool trustedOwner = entry is FileInfo ? IsAdminOwnedFile(entry.FullName) : IsAdminOwnedDirectory(entry.FullName);
-                bool reparse = entry.Attributes.HasFlag(FileAttributes.ReparsePoint);
-                if (reparse || !trustedOwner)
-                {
-                    // A link is removed without descending into (and deleting) whatever it points at.
-                    if (entry is DirectoryInfo planted) planted.Delete(recursive: !reparse);
-                    else entry.Delete();
-                    continue;
-                }
-                if (entry is FileInfo file)
-                {
-                    var security = new FileSecurity();
-                    security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
-                    file.SetAccessControl(security);
-                }
-                else if (entry is DirectoryInfo child)
-                {
-                    var security = new DirectorySecurity();
-                    security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
-                    child.SetAccessControl(security);
-                }
+                var security = new FileSecurity();
+                security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+                file.SetAccessControl(security);
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            else if (entry is DirectoryInfo child)
             {
-                // Already removed together with a planted parent folder, or in use; the next start retries.
+                var security = new DirectorySecurity();
+                security.SetAccessRuleProtection(isProtected: false, preserveInheritance: false);
+                child.SetAccessControl(security);
             }
         }
+        if (!IsPrivateDirectory(path, interactiveRead)) throw new UnauthorizedAccessException(conflict);
     }
 
     /// <summary>Every file and folder below <paramref name="root"/>, never descending into junctions or symlinks.</summary>
@@ -115,9 +99,7 @@ internal static class MachineSecurity
         while (pending.Count > 0)
         {
             var folder = pending.Pop();
-            IEnumerable<FileSystemInfo> children;
-            try { children = folder.EnumerateFileSystemInfos().ToArray(); }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException) { continue; }
+            var children = folder.EnumerateFileSystemInfos().ToArray();
             foreach (var child in children)
             {
                 result.Add(child);
@@ -157,7 +139,7 @@ internal static class MachineSecurity
                 if (rule.AccessControlType != AccessControlType.Allow) continue;
                 var sid = (SecurityIdentifier)rule.IdentityReference;
                 if (sid == LocalSystem || sid == Administrators) continue;
-                const FileSystemRights writeLike = FileSystemRights.Write | FileSystemRights.Modify | FileSystemRights.Delete |
+                const FileSystemRights writeLike = FileSystemRights.Write | FileSystemRights.Delete | FileSystemRights.DeleteSubdirectoriesAndFiles |
                     FileSystemRights.ChangePermissions | FileSystemRights.TakeOwnership | FileSystemRights.CreateFiles |
                     FileSystemRights.AppendData;
                 if (interactiveRead && sid == Interactive && (rule.FileSystemRights & writeLike) == 0) continue;

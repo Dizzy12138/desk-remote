@@ -10,6 +10,7 @@ export const approvalCodePattern = /^[A-F0-9]{8}$/;
 export const durations = Object.freeze({
   heartbeatTimeout: 90_000,
   lease: 45_000,
+  pairingWindow: 10 * 60_000,
   approval: 10 * 60_000,
   assistance: 10 * 60_000,
   invitation: 60 * 60_000,

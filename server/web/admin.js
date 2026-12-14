@@ -1108,10 +1108,7 @@ async function refreshSettings() {
   byID('org-external').checked = Boolean(organization.allowExternalAssistance);
   byID('org-require-consent').checked = Boolean(organization.requireHostConsent);
   byID('org-require-totp').checked = Boolean(organization.requireTotp);
-  byID('org-allow-clipboard').checked = organization.allowClipboard !== false;
   byID('org-allow-file-transfer').checked = organization.allowFileTransfer !== false;
-  byID('org-allow-privacy-screen').checked = organization.allowPrivacyScreen !== false;
-  byID('org-allow-remote-lock').checked = organization.allowRemoteLock !== false;
   byID('org-max-file-mb').value = String(organization.maxFileTransferMb ?? 50);
 
   byID('billing-email').value = billing.organization.billingEmail ?? '';
@@ -1159,10 +1156,7 @@ byID('organization-form').addEventListener('submit', event => {
     await request('/v1/admin/organization', 'PATCH', {
       name: byID('org-name').value.trim(), allowExternalAssistance: byID('org-external').checked,
       requireHostConsent: byID('org-require-consent').checked, requireTotp: byID('org-require-totp').checked,
-      allowClipboard: byID('org-allow-clipboard').checked,
       allowFileTransfer: byID('org-allow-file-transfer').checked,
-      allowPrivacyScreen: byID('org-allow-privacy-screen').checked,
-      allowRemoteLock: byID('org-allow-remote-lock').checked,
       maxFileTransferMb,
     });
     await refreshSettings();

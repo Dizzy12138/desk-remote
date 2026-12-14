@@ -63,7 +63,6 @@ spec:
     - hosts:
         - global.desk.example.com
         - mesh.global.desk.example.com
-        - derp.global.desk.example.com
       secretName: desk-global-tls
   rules:
     - host: global.desk.example.com
@@ -144,13 +143,3 @@ spec:
                 name: desk-headscale
                 port:
                   name: http
-    - host: derp.global.desk.example.com
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-derp
-                port:
-                  name: derp-https

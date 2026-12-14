@@ -9,9 +9,19 @@ using System.Text.Json;
 
 namespace DeskWindows;
 
-internal sealed class Streaming(DeskClient client, string? dataRoot = null)
+internal sealed class Streaming
 {
+    private readonly DeskClient client;
+    internal Streaming(DeskClient client, string? dataRoot = null)
+    {
+        this.client = client;
+        workRoot = dataRoot ?? DeskClient.Data;
+        sunshineData = Path.Combine(workRoot, "Sunshine");
+        authorization = client.HostAccess;
+        authorization.IdentityLost += ClearHostLocked;
+    }
     private const string NetworkStatusUrl = "http://local-tailscaled.sock/localapi/v0/status?peers=false";
+    private const string NetworkPrefsUrl = "http://local-tailscaled.sock/localapi/v0/prefs";
     private readonly SemaphoreSlim joining = new(1);
     private static readonly HttpClient LocalNetwork = new(new SocketsHttpHandler
     {
@@ -37,13 +47,13 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
 
     private static string SunshineExe => DeskClient.Vendor("Sunshine", "sunshine.exe");
     private static string MoonlightExe => DeskClient.Vendor("Moonlight", "Moonlight.exe");
-    private readonly string workRoot = dataRoot ?? DeskClient.Data;
-    private readonly string sunshineData = Path.Combine(dataRoot ?? DeskClient.Data, "Sunshine");
+    private readonly string workRoot;
+    private readonly string sunshineData;
     private Func<string, IEnumerable<string>, Process>? hostLauncher;
     private Process? host;
     private string? hostAddress;
     private int currentDisplayIndex;
-    private string? lastPairing;
+    private readonly PairingRetry pairing = new();
     private long startupLogOffset;
     private string? captureIssue;
     // The service's 14 s loop and its SSE watcher both drive Sunshine; without a lock two StartHost calls could each
@@ -51,8 +61,16 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
     private readonly SemaphoreSlim hostLock = new(1, 1);
     // StopHost must never wait for hostLock: it is called on the UI thread while a StartHost continuation may need
     // that thread. It bumps the generation instead, and a start that finishes afterwards discards its process.
-    private readonly object stateGate = new();
+    private readonly HostAuthorization authorization;
+    private object stateGate => authorization.Gate;
+    internal long HostRevision => authorization.Revision;
+    private PeerFileServer? hostFiles;
     private long hostGeneration;
+    internal long HostGeneration => Interlocked.Read(ref hostGeneration);
+    private (string Lease, string Address)? watchedHost;
+    private string? blockedLease;
+    private CancellationTokenSource? hostWatch;
+
     private readonly HashSet<string> encoders = [];
 
     /// <summary>
@@ -75,72 +93,105 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         get { lock (encoders) return encoders.ToArray(); }
     }
 
-    internal async Task<string> Join(bool forController = false)
+    internal static async Task VerifyNetworkComponents(CancellationToken token = default)
     {
-        await joining.WaitAsync();
+        const string repair = "无法确认本机组网组件支持仅直连。请点「修复组网」，仍失败请重新安装最新版 Desk Remote。";
         try
         {
+            var result = await DeskClient.Run(Installation.NetworkCLI, ["version", "--daemon", "--json"], 5, token);
+            if (!ClientPolicy.DirectComponents(result.ExitCode, result.Output)) throw new NetworkServiceException(repair);
+        }
+        catch (Exception error) when (error is TimeoutException or IOException or UnauthorizedAccessException
+            or System.ComponentModel.Win32Exception || error is InvalidOperationException and not NetworkServiceException)
+        {
+            throw new NetworkServiceException(repair, error);
+        }
+    }
+
+    internal async Task<string> Join(bool forController = false, CancellationToken token = default)
+    {
+        await joining.WaitAsync(token);
+        try
+        {
+            await VerifyNetworkComponents(token);
             string cli = Installation.NetworkCLI;
+            object source = authorization.Epoch;
             bool useHostIdentity = !forController || (client.Registered && client.HostOrigin == client.ControllerOrigin);
             if (forController && useHostIdentity)
             {
-                await client.BindControllerToLocalHostIfPossible();
+                await client.BindControllerToLocalHostIfPossible(token);
             }
 
             string serverOrigin = useHostIdentity
                 ? (client.HostOrigin ?? throw new InvalidOperationException("本机尚未登记为被控设备。"))
                 : (client.ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"));
+            var credential = useHostIdentity ? client.Local?.DeviceKey : client.Local?.ControllerKey;
+            void RequireCurrentIdentity()
+            {
+                token.ThrowIfCancellationRequested();
+                if (string.IsNullOrEmpty(credential) || (useHostIdentity ? authorization.Epoch != source :
+                    client.ControllerOrigin != serverOrigin || client.Local?.ControllerKey != credential))
+                    throw new InvalidOperationException("组网身份已更改，正在等待重新验证。");
+            }
 
-            if (!(await client.SendTo(serverOrigin, HttpMethod.Get, "v1/network")).GetProperty("managed").GetBoolean())
-                throw new InvalidOperationException("管理服务还没启用 Headscale。");
+            if (!(await client.SendTo(serverOrigin, HttpMethod.Get, "v1/network", token: token)).GetProperty("managed").GetBoolean())
+                throw new InvalidOperationException(ClientPolicy.ConnectionHint("NETWORK_NOT_CONFIGURED"));
 
             string route = useHostIdentity ? "v1/network/host" : "v1/network/controller";
-            var identity = useHostIdentity
-                ? await client.Host(HttpMethod.Get, route)
-                : await client.Control(HttpMethod.Get, route);
+            RequireCurrentIdentity();
+            var identity = await client.SendTo(serverOrigin, HttpMethod.Get, route, credential, token: token);
 
             var origin = DeskClient.SecureServer(identity.GetProperty("server").GetString()!);
             string tag = identity.GetProperty("tag").GetString()!;
-            var status = await ReadNetwork(tag);
+            if (string.IsNullOrWhiteSpace(tag)) throw new InvalidDataException("管理服务未确认本机组网身份。");
+            var status = await ReadNetwork(tag, token);
+            RequireCurrentIdentity();
             if (status.Address is not null) return status.Address;
             var flags = new List<string>
             {
                 "up", $"--login-server={origin.GetLeftPart(UriPartial.Authority)}",
                 "--accept-dns=false", "--accept-routes=false", "--unattended=true", "--timeout=18s"
             };
-            if (status.Other || (status.Backend == "Running" && !status.Own))
-                throw new InvalidOperationException("Desk Remote 后台服务已绑定其他设备身份。");
-            if (status.Own)
+            string? controlUrl = null;
+            if (status.Own && status.Backend == "NeedsLogin")
             {
-                await ApplyNetwork(cli, flags);
+                var prefs = await LocalNetwork.GetFromJsonAsync<JsonElement>(NetworkPrefsUrl, token);
+                if (prefs.TryGetProperty("ControlURL", out var url)) controlUrl = url.GetString();
+            }
+            if (!ClientPolicy.RequiresNetworkTicket(status.Own, status.Other, status.Backend, origin, controlUrl))
+            {
+                await ApplyNetwork(cli, flags, token);
             }
             else
             {
-                var ticket = useHostIdentity
-                    ? await client.Host(HttpMethod.Post, route)
-                    : await client.Control(HttpMethod.Post, route);
+                RequireCurrentIdentity();
+                var ticket = await client.SendTo(serverOrigin, HttpMethod.Post, route, credential, token: token);
+                RequireCurrentIdentity();
                 if (DeskClient.SecureServer(ticket.GetProperty("server").GetString()!) != origin)
                     throw new InvalidDataException("入网凭据与组网服务不匹配。");
                 Directory.CreateDirectory(workRoot);
                 var keyFile = Path.Combine(workRoot, $"join-{Guid.NewGuid():N}");
                 try
                 {
-                    await File.WriteAllTextAsync(keyFile, ticket.GetProperty("key").GetString());
+                    await File.WriteAllTextAsync(keyFile, ticket.GetProperty("key").GetString(), token);
                     flags.Add($"--auth-key=file:{keyFile}");
-                    await ApplyNetwork(cli, flags);
+                    RequireCurrentIdentity();
+                    await ApplyNetwork(cli, flags, token);
                 }
                 finally { File.Delete(keyFile); }
             }
-            return (await ReadNetwork(tag)).Address ??
+            var joined = await ReadNetwork(tag, token);
+            RequireCurrentIdentity();
+            return joined.Address ??
                 throw new InvalidOperationException("后台服务尚未获得组网地址，请稍后重试。");
         }
         finally { joining.Release(); }
     }
 
-    private static async Task ApplyNetwork(string cli, List<string> flags)
+    private static async Task ApplyNetwork(string cli, List<string> flags, CancellationToken token)
     {
         (int ExitCode, string Output, string Error) update;
-        try { update = await DeskClient.Run(cli, flags, 24); }
+        try { update = await DeskClient.Run(cli, flags, 24, token); }
         catch (TimeoutException error)
         {
             throw new InvalidOperationException("后台已响应，但接入协调服务器时超时。", error);
@@ -157,13 +208,14 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         throw new InvalidOperationException($"后台入网命令失败（{update.ExitCode}），请检查服务地址及网络。");
     }
 
-    private static async Task<(string? Address, string? Backend, bool Own, bool Other)> ReadNetwork(string tag)
+    private static async Task<(string? Address, string? Backend, bool Own, bool Other)> ReadNetwork(string tag, CancellationToken token)
     {
         JsonElement payload;
         try
         {
-            payload = await LocalNetwork.GetFromJsonAsync<JsonElement>(NetworkStatusUrl);
+            payload = await LocalNetwork.GetFromJsonAsync<JsonElement>(NetworkStatusUrl, token);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
         catch (HttpRequestException error) when (error.InnerException is UnauthorizedAccessException)
         {
             throw new NetworkServiceException("Windows 拒绝访问后台组网管道。请点「修复组网」重新配置。", error);
@@ -263,6 +315,11 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         Func<string, IEnumerable<string>, Process>? customLauncher)
     {
         if (!DeskClient.TailnetAddress(address)) throw new InvalidDataException("被控端需要有效的组网地址。");
+        lock (stateGate)
+        {
+            if (authorization.Suspended || blockedLease is not null)
+                throw new InvalidOperationException("直连已中断，正在等待远程会话结束。");
+        }
         if (customLauncher is not null) hostLauncher = customLauncher;
         int targetDisplay = Math.Max(0, displayIndex ?? currentDisplayIndex);
         if (host is { HasExited: false } && hostAddress == address && currentDisplayIndex == targetDisplay) return;
@@ -273,12 +330,19 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         string config = FileInHost("sunshine.conf");
         var lines = new List<string>
         {
-            "address_family = ipv4", $"bind_address = {address}", "origin_web_ui_allowed = wan",
+            "address_family = ipv4", $"bind_address = {address}", "origin_web_ui_allowed = lan",
             "upnp = disabled", "system_tray = disabled", "lan_encryption_mode = 2", "wan_encryption_mode = 2",
+            StreamLifecycle.GamepadOption(Installation.DesktopPolicy("EnableGamepad")),
             $"credentials_file = {FileInHost("credentials.json")}", $"file_state = {FileInHost("state.json")}",
             $"file_apps = {FileInHost("apps.json")}", $"log_path = {FileInHost("sunshine.log")}",
             $"cert = {FileInHost("cert.pem")}", $"pkey = {FileInHost("key.pem")}"
         };
+        var codecPolicy = Installation.DesktopPolicy("FastStartH264");
+        var screens = codecPolicy is null && OwnSessionId != 0 && currentDisplayIndex == 0
+            ? DeskClient.ScreenInventory() : Array.Empty<DisplayInfo>();
+        var screen = screens.Length == 1 ? screens[0] : null;
+        lines.AddRange(StreamLifecycle.EncoderOptions(codecPolicy, screens.Length,
+            screen?.Width ?? 0, screen?.Height ?? 0));
         if (currentDisplayIndex > 0)
         {
             // Index 0 is the primary monitor, which Sunshine captures by default. Other indexes map to the GDI device
@@ -309,7 +373,7 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
             : DeskClient.Launch(SunshineExe, [config]);
         lock (stateGate)
         {
-            if (generation != Interlocked.Read(ref hostGeneration))
+            if (generation != Interlocked.Read(ref hostGeneration) || authorization.Suspended || blockedLease is not null)
             {
                 // StopHost ran while this start was in progress.
                 try { launched.Kill(); } catch (InvalidOperationException) { } catch (System.ComponentModel.Win32Exception) { }
@@ -321,11 +385,15 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         }
     }
 
-    internal async Task SwitchHostDisplay(int displayIndex)
+    internal async Task SwitchHostDisplay(int displayIndex, string lease)
     {
         await hostLock.WaitAsync();
         try
         {
+            lock (stateGate)
+            {
+                if (watchedHost?.Lease != lease || authorization.Suspended || blockedLease is not null) return;
+            }
             int clamped = Math.Max(0, displayIndex);
             if (clamped == currentDisplayIndex) return;
             currentDisplayIndex = clamped;
@@ -338,25 +406,119 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         finally { hostLock.Release(); }
     }
 
-    internal async Task RestartHostIfRunning()
+    /// <summary>
+    /// Watch the authorized controller even when the tray is closed. An old policy
+    /// or missing verified address must not grant access to the host or its files.
+    /// </summary>
+    internal bool HostHint(object source, HostEventEnvelope envelope)
     {
-        await hostLock.WaitAsync();
-        try
-        {
-            string? address = hostAddress;
-            StopHostCore();
-            if (address is not null)
-            {
-                await StartHostCore(address, currentDisplayIndex, null);
-            }
-        }
-        finally { hostLock.Release(); }
+        bool ended = envelope.Type is "session-released" or "session-revoked" or "session-expired" or "host-disconnected";
+        return authorization.Hint(source, envelope.LocalDevice.ActiveSession is null, ClearHostLocked,
+            ended ? envelope.Lease : null);
     }
 
-    internal void StopHost()
+    internal bool ObserveHost(HostSessionInfo? current, PeerFileServer files, Action<string> report,
+        long expectedRevision)
     {
+        lock (stateGate)
+        {
+            if (expectedRevision != HostRevision) return false;
+            hostFiles = files;
+            if (current?.Lease != blockedLease) blockedLease = null;
+            if (blockedLease is not null) return false;
+            bool authorized = current?.DirectOnly == true && DeskClient.TailnetAddress(current.ControllerAddress);
+            (string Lease, string Address)? next = current is null ? null :
+                (current.Lease, authorized ? current.ControllerAddress! : string.Empty);
+            if (!authorization.Observe(next, current?.Expires, ClearHostLocked))
+            {
+                report("被控会话已失效，或协调服务未确认直连和控制端地址。");
+                return false;
+            }
+            files.UpdateSession(current?.Lease, current?.Transfer, current?.ControllerAddress);
+            pairing.Observe(next?.Lease, next?.Address);
+            if (watchedHost == next) return true;
+            hostWatch?.Cancel();
+            hostWatch?.Dispose();
+            hostWatch = null;
+            watchedHost = next;
+            if (next is not { } target) return true;
+            hostWatch = new CancellationTokenSource();
+            _ = WatchHostPath(target, report, hostWatch.Token);
+            return true;
+        }
+    }
+
+    private async Task WatchHostPath((string Lease, string Address) target,
+        Action<string> report, CancellationToken token)
+    {
+        bool discover = true;
+        try
+        {
+            while (!token.IsCancellationRequested)
+            {
+                await RequireDirect(target.Address, discover, token);
+                discover = false;
+                await Task.Delay(TimeSpan.FromSeconds(3), token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            lock (stateGate)
+            {
+                if (token.IsCancellationRequested || watchedHost != target) return;
+                blockedLease = target.Lease;
+                authorization.Revoke(ClearHostLocked);
+            }
+            report($"已停止远程会话：{error.Message}");
+            try { await client.DisconnectHostSession(target.Lease); }
+            catch (Exception failure) { report($"会话已在本机停止，通知管理服务失败：{failure.Message}"); }
+        }
+    }
+
+    internal void StopHost() => authorization.Revoke(ClearHostLocked);
+    internal bool StopHost(object source)
+    {
+        lock (stateGate)
+        {
+            if (authorization.Epoch != source) return false;
+            StopHost();
+            return true;
+        }
+    }
+
+    internal void BlockHostLease(string lease)
+    {
+        lock (stateGate)
+        {
+            if (watchedHost?.Lease != lease) return;
+            blockedLease = lease;
+            StopHost();
+        }
+    }
+
+    // Called with stateGate held. Invalidate pending starts before they can publish a
+    // replacement process, and revoke transfer tokens before stopping the listener.
+    private void ClearHostLocked()
+    {
+        hostWatch?.Cancel();
+        hostWatch?.Dispose();
+        hostWatch = null;
+        watchedHost = null;
+        pairing.Observe(null, null);
         Interlocked.Increment(ref hostGeneration);
-        StopHostCore();
+        StopHostLocked();
+        hostFiles?.UpdateSession(null, null);
+        hostFiles?.Stop();
+    }
+
+    internal bool EnsureHostFiles(PeerFileServer files, string? address)
+    {
+        lock (stateGate)
+        {
+            hostFiles = files;
+            return !authorization.Suspended && blockedLease is null && files.Ensure(address);
+        }
     }
 
     private void StopHostCore()
@@ -427,90 +589,172 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
         catch (TaskCanceledException) { return "stream"; }
     }
 
-    internal async Task AcceptPairing(Pairing? pushedJob = null)
+    private void QueuePairing(Pairing? job, Action<string> report)
     {
-        await hostLock.WaitAsync();
-        try { await AcceptPairingCore(pushedJob); }
-        finally { hostLock.Release(); }
+        if (job is not null && !DeskClient.TailnetAddress(job.Source)) return;
+        _ = pairing.Schedule(job, PendingPairing, TryPair, report);
     }
 
-    private async Task AcceptPairingCore(Pairing? pushedJob)
+    private async Task<Pairing?> PendingPairing(CancellationToken token)
     {
-        if (hostAddress is null || host is not { HasExited: false } || !File.Exists(FileInHost("cert.pem"))) return;
-        Pairing? job = pushedJob;
-        if (job is null)
+        var source = authorization.Epoch;
+        try { return await client.PendingPairing(token); }
+        catch (Exception error) when (HostAuthorization.Denied(error))
         {
-            var queue = await client.Host(HttpMethod.Get, "v1/pairing");
-            job = queue.GetProperty("job").Deserialize<Pairing>(DeskClient.Json);
+            if (!token.IsCancellationRequested) StopHost(source);
+            throw;
         }
-        if (job is null || !DeskClient.TailnetAddress(job.Source) ||
-            job.Pin is not { Length: 4 } || !job.Pin.All(char.IsAsciiDigit)) return;
-        // Keyed on lease AND PIN: a mobile Moonlight generates its own PIN and the controller submits it later, so
-        // the same lease must be accepted again whenever its PIN changes.
-        string pairingKey = $"{job.Lease}:{job.Pin}";
-        if (pairingKey == lastPairing) return;
-        using var expected = X509Certificate2.CreateFromPem(await File.ReadAllTextAsync(FileInHost("cert.pem")));
+    }
+
+    internal async Task PollPairing(Action<string> report, CancellationToken token)
+    {
+        lock (stateGate)
+        {
+            if (watchedHost is null || blockedLease is not null) return;
+        }
+        var job = await PendingPairing(token);
+        token.ThrowIfCancellationRequested();
+        // A stale null must not cancel a newer pending request.
+        if (job is not null) QueuePairing(job, report);
+    }
+
+    private async Task<bool> TryPair(Pairing job, CancellationToken token)
+    {
+        // Take a consistent snapshot, then release the lock before any network I/O. Disconnect, display
+        // switch and subsequent server events must never wait for an absent Moonlight pairing request.
+        string address;
+        long generation;
+        lock (stateGate)
+        {
+            if (hostAddress is null || host is not { HasExited: false } || blockedLease is not null ||
+                watchedHost != (job.Lease, job.Source) || !File.Exists(FileInHost("cert.pem"))) return false;
+            address = hostAddress;
+            generation = Interlocked.Read(ref hostGeneration);
+        }
+        using var expected = X509Certificate2.CreateFromPem(await File.ReadAllTextAsync(FileInHost("cert.pem"), token));
         using var http = new HttpClient(new HttpClientHandler
         {
             UseProxy = false, AllowAutoRedirect = false,
             ServerCertificateCustomValidationCallback = (_, cert, _, _) =>
                 cert is not null && cert.RawData.AsSpan().SequenceEqual(expected.RawData)
-        }) { BaseAddress = new Uri($"https://{hostAddress}:47990"), Timeout = TimeSpan.FromSeconds(4) };
-        var localPassword = await File.ReadAllTextAsync(FileInHost("local-password"));
+        }) { BaseAddress = new Uri($"https://{address}:47990"), Timeout = TimeSpan.FromSeconds(4) };
+        var localPassword = await File.ReadAllTextAsync(FileInHost("local-password"), token);
         http.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Basic",
             Convert.ToBase64String(Encoding.UTF8.GetBytes($"desk-local:{localPassword}")));
-        var pending = await http.GetFromJsonAsync<JsonElement>("/api/pin");
+        var pending = await http.GetFromJsonAsync<JsonElement>("/api/pin", token);
         var matches = pending.GetProperty("pairings").EnumerateArray().Where(item =>
             item.GetProperty("address").GetString() is string source && (source == job.Source || source == $"::ffff:{job.Source}")).ToArray();
-        if (matches.Length != 1) return;
+        if (matches.Length != 1) return false;
+        await RequireDirect(job.Source, token: token);
+        token.ThrowIfCancellationRequested();
+        // The PIN or session may have changed while the direct path was being established.
+        if (await PendingPairing(token) != job) return false;
+        lock (stateGate)
+        {
+            if (hostAddress != address || generation != Interlocked.Read(ref hostGeneration) ||
+                watchedHost != (job.Lease, job.Source) || blockedLease is not null) return false;
+        }
+        token.ThrowIfCancellationRequested();
         using var response = await http.PostAsJsonAsync("/api/pin", new
         {
             pairing_id = matches[0].GetProperty("id").GetString(), pin = job.Pin, name = $"Desk Remote {job.Source}"
-        });
-        if (response.IsSuccessStatusCode && (await response.Content.ReadFromJsonAsync<JsonElement>()).GetProperty("status").GetBoolean())
-            lastPairing = pairingKey;
+        }, token);
+        return response.IsSuccessStatusCode &&
+            (await response.Content.ReadFromJsonAsync<JsonElement>(token)).GetProperty("status").GetBoolean();
     }
 
-    internal async Task<Process> OpenStream(StreamLease session, string quality, Action<string> reportStage)
+    private ProcessStartInfo Playback(string address, StreamProfile profile) =>
+        StreamLifecycle.ConfigureRenderer(Moonlight(StreamProfiles.MoonlightArguments(address, profile)),
+            profile, Installation.DesktopPolicy("Renderer1080p60"));
+
+    private ProcessStartInfo Moonlight(string[] args) =>
+        MoonlightProfile.Configure(DeskClient.StartInfo(MoonlightExe, args), DeskClient.Data,
+            client.ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"));
+
+    internal async Task<StreamPlayer> OpenStream(StreamLease session, string quality, Action<string> reportStage, CancellationToken token)
     {
+        if (!ClientPolicy.AllowsDirectStream(session.Capabilities?.DirectOnly, session.Capabilities?.RelayAllowed, session.Stream?.DirectOnly))
+            throw new InvalidDataException("协调服务尚未启用仅直连模式，请升级服务后再连接。");
         if (!DeskClient.TailnetAddress(session.Address))
             throw new InvalidDataException("串流会话缺少有效的组网地址。");
-        if (session.Pin is { Length: 4 } pin && pin.All(char.IsAsciiDigit))
+        string address = session.Address!;
+        string origin = client.ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。");
+        void CheckOrigin()
         {
-            reportStage("正在配对");
-            if (await ReadPaired(session.Address!) == false)
-            {
-                var pairing = await DeskClient.Run(MoonlightExe, ["pair", session.Address!, "--pin", pin], 24);
-                if (pairing.ExitCode != 0 && !await ReadPaired(session.Address!))
-                    throw new InvalidOperationException("自动配对失败，请检查远端串流服务。");
-            }
-            await client.Complete(session.Lease);
+            token.ThrowIfCancellationRequested();
+            if (client.ControllerOrigin != origin)
+                throw new InvalidOperationException("连接账号已变更，请重新连接。");
         }
-        reportStage("正在检测网络路径");
-        var path = await ProbePath(session.Address!);
+        var listCommand = Moonlight(["list", address]);
+        reportStage("正在确认两台设备可直连");
+        var path = await StreamLifecycle.Prepare(session.State, session.Pin,
+            discover => ProbePath(address, discover, token),
+            async () =>
+            {
+                CheckOrigin();
+                reportStage("正在确认配对状态");
+                return await ReadPaired(listCommand, token);
+            },
+            (pin, stopPair) =>
+            {
+                CheckOrigin();
+                reportStage("正在配对");
+                return MoonlightProfile.RunPair(Moonlight(["pair", address, "--pin", pin]), stopPair);
+            },
+            () => { CheckOrigin(); return client.Complete(session.Lease, token); }, token,
+            () => MoonlightProfile.Identity(listCommand.WorkingDirectory));
+        CheckOrigin();
         var profile = StreamProfiles.Choose(session.Stream, quality, path.Direct);
         LastPath = path;
         LastProfile = profile;
         reportStage($"正在打开远程画面（{StreamProfiles.Describe(profile, path)}）");
-        return DeskClient.Launch(MoonlightExe, StreamProfiles.MoonlightArguments(session.Address!, profile));
+        return StreamPlayer.Start(Playback(address, profile), token);
     }
 
-    /// <summary>
-    /// Restarts the player with a new profile mid-session: asks the host to end the running stream (so it re-inits
-    /// capture at the new resolution) and launches Moonlight again. The caller has already stopped the old player.
-    /// </summary>
-    internal async Task<Process> Relaunch(string address, StreamProfile profile, NetworkPath path)
+    internal async Task<StreamPlayer?> Downshift(StreamAdaptation adaptation, StreamLease session,
+        StreamPlayer old, DownshiftCause cause, Action<string> progress, CancellationToken token)
     {
-        if (!DeskClient.TailnetAddress(address)) throw new InvalidDataException("串流会话缺少有效的组网地址。");
-        try { await DeskClient.Run(MoonlightExe, ["quit", address], 10); }
-        catch (Exception error) when (error is TimeoutException or InvalidOperationException or System.ComponentModel.Win32Exception) { }
-        LastPath = path;
-        LastProfile = profile;
-        return DeskClient.Launch(MoonlightExe, StreamProfiles.MoonlightArguments(address, profile));
+        if (LastProfile is not { } current || !DeskClient.TailnetAddress(session.Address)) return null;
+        var address = session.Address!;
+        return await adaptation.Switch(current, cause,
+            async () =>
+            {
+                var active = await client.PollSession(session.Lease, token);
+                bool allowed = PlaybackLease.MatchesSession(session.Lease, address, active.Lease, active.State,
+                    active.Address, active.StreamPath, active.Capabilities?.DirectOnly, active.Capabilities?.RelayAllowed);
+                return new PlaybackLease(allowed, active.Expires, active.Stream);
+            },
+            () => RequireDirect(address, token: token),
+            () => old.Downshift() == cause,
+            async () =>
+            {
+                progress(cause == DownshiftCause.Decoder
+                    ? "解码器启动失败，正在降低一档重新打开画面…"
+                    : "检测到持续丢帧，正在降低一档重新打开画面…");
+                if (!old.HasExited) old.Kill();
+                else if (cause != DownshiftCause.Decoder) throw new InvalidOperationException("播放器已退出。");
+                await old.WaitForExitAsync(token).WaitAsync(TimeSpan.FromSeconds(5), token);
+                token.ThrowIfCancellationRequested();
+                // Reset the host's capture size. A decoder failure may have already ended the app.
+                await DeskClient.Run(Moonlight(["quit", address]), 10, token);
+            },
+            (profile, path) =>
+            {
+                var next = StreamPlayer.Start(Playback(address, profile), token);
+                LastPath = path;
+                LastProfile = profile;
+                return next;
+            }, token);
     }
 
     /// <summary>Network path measured for the last stream (direct peer-to-peer or relayed) and its latency.</summary>
     internal NetworkPath? LastPath { get; private set; }
+
+    internal void RecordPath(NetworkPath path)
+    {
+        path.RequireDirect();
+        LastPath = path;
+    }
 
     /// <summary>Profile the last stream was opened with.</summary>
     internal StreamProfile? LastProfile { get; private set; }
@@ -519,56 +763,52 @@ internal sealed class Streaming(DeskClient client, string? dataRoot = null)
     /// Asks the mesh daemon to reach the host directly. <c>tailscale ping</c> keeps trying until NAT traversal yields a
     /// direct path (or gives up), so the last pong says whether traffic will flow peer-to-peer or through DERP.
     /// </summary>
-    internal static async Task<NetworkPath> ProbePath(string address)
+    internal static async Task<NetworkPath> ProbePath(string address, bool discover = false, CancellationToken token = default)
     {
+        if (!DeskClient.TailnetAddress(address)) return NetworkPath.Unknown;
+        await VerifyNetworkComponents(token);
         try
         {
-            var result = await DeskClient.Run(Installation.NetworkCLI, ["ping", "--c", "8", "--timeout", "2s", address], 20);
-            return NetworkPath.Parse(result.Output);
+            for (int attempt = 0; ; attempt++)
+            {
+                var result = await DeskClient.Run(Installation.NetworkCLI,
+                    ["ping", "--c", discover ? "4" : "1", "--timeout", "2s", address], discover ? 10 : 4, token);
+                if (!NetworkPath.AwaitingPeer(discover, attempt, result.ExitCode, result.Output, result.Error))
+                    return NetworkPath.Parse(address, result.ExitCode, result.Output);
+                await Task.Delay(400, token);
+            }
         }
-        catch (Exception error) when (error is TimeoutException or FileNotFoundException or InvalidOperationException)
+        catch (Exception error) when (error is TimeoutException or IOException or InvalidOperationException
+            or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
         {
-            return new NetworkPath(Direct: false, Relay: null, LatencyMs: null);
+            return NetworkPath.Unknown;
         }
     }
 
-    private static async Task<bool> ReadPaired(string address)
+    internal static async Task<bool> IsDirect(string address)
     {
-        try { return (await DeskClient.Run(MoonlightExe, ["list", address], 6)).ExitCode == 0; }
+        try { return (await ProbePath(address)).Direct; }
+        catch (NetworkServiceException) { return false; }
+    }
+
+    internal static async Task<NetworkPath> RequireDirect(string address, bool discover = false, CancellationToken token = default)
+    {
+        var path = await ProbePath(address, discover, token);
+        path.RequireDirect();
+        return path;
+    }
+
+    private static async Task<bool> ReadPaired(ProcessStartInfo list, CancellationToken token)
+    {
+        try
+        {
+            var result = await DeskClient.Run(list, 6, token);
+            return MoonlightProfile.Paired(result.ExitCode, result.Output);
+        }
         catch (TimeoutException) { return false; }
     }
 
     private string FileInHost(string name) => Path.Combine(sunshineData, name);
-}
-
-/// <summary>Result of a mesh ping: whether the path is direct, the DERP region when relayed, and round-trip time.</summary>
-internal sealed record NetworkPath(bool Direct, string? Relay, int? LatencyMs)
-{
-    /// <summary>
-    /// Path class reported to the server: <c>direct</c> or <c>relay</c>; null when the probe got no pong at all
-    /// (inconclusive, must not trigger a switch).
-    /// </summary>
-    internal string? Kind => Direct ? "direct" : Relay is not null || LatencyMs is not null ? "relay" : null;
-
-    private static readonly System.Text.RegularExpressions.Regex Pong = new(
-        @"pong from .* via (?<via>\S+(?:\([^)]*\))?)(?: in (?<ms>\d+(?:\.\d+)?)ms)?",
-        System.Text.RegularExpressions.RegexOptions.CultureInvariant);
-
-    internal static NetworkPath Parse(string output)
-    {
-        NetworkPath result = new(false, null, null);
-        foreach (string line in output.Split('\n'))
-        {
-            var match = Pong.Match(line);
-            if (!match.Success) continue;
-            string via = match.Groups["via"].Value;
-            int? latency = double.TryParse(match.Groups["ms"].Value, System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out double ms) ? (int)Math.Round(ms) : null;
-            bool relayed = via.StartsWith("DERP(", StringComparison.OrdinalIgnoreCase);
-            result = new NetworkPath(!relayed, relayed ? via[5..].TrimEnd(')') : null, latency);
-        }
-        return result;
-    }
 }
 
 /// <summary>Turns a negotiated profile into Moonlight arguments, with a local fallback for older servers.</summary>
@@ -583,23 +823,10 @@ internal static class StreamProfiles
 
     internal static StreamProfile Choose(StreamNegotiation? negotiated, string quality, bool direct)
     {
-        if (negotiated is not null) return direct ? negotiated.Direct : negotiated.Relay;
-        // Server predates negotiation: honour an explicit tier, otherwise 4K on direct paths and 1080p when relayed.
-        string tier = quality != "auto" && Fallback.ContainsKey(quality) ? quality : direct ? "2160p60" : "1080p60";
-        var profile = Fallback[tier];
-        return direct ? profile : profile with { BitrateKbps = Math.Min(profile.BitrateKbps, 12_000) };
+        if (!direct) throw new InvalidOperationException("尚未建立直连，无法开始串流。");
+        if (negotiated is not null) return negotiated.Direct;
+        return Fallback.GetValueOrDefault(quality) ?? Fallback["2160p60"];
     }
-
-    /// <summary>Height of a quality tier id such as <c>1440p60</c>; null for <c>auto</c> or unknown.</summary>
-    internal static int? TierHeight(string tier)
-    {
-        int p = tier.IndexOf('p');
-        return p > 0 && int.TryParse(tier.AsSpan(0, p), out int height) ? height : null;
-    }
-
-    /// <summary>True when two profiles would run the stream differently (codec is negotiated by Moonlight itself).</summary>
-    internal static bool Differs(StreamProfile a, StreamProfile b) =>
-        a.Width != b.Width || a.Height != b.Height || a.Fps != b.Fps || a.BitrateKbps != b.BitrateKbps;
 
     internal static string Describe(StreamProfile profile, NetworkPath path)
     {
@@ -617,7 +844,9 @@ internal static class StreamProfiles
         // Let Moonlight pick the best codec both ends decode in hardware (AV1 > HEVC > H.264); the bitrate above was
         // sized for the best codec the host can encode.
         "--video-codec", "auto",
-        "--display-mode", "windowed", "--absolute-mouse", "--no-game-optimization"
+        "--display-mode", StreamLifecycle.DisplayMode(profile, Installation.DesktopPolicy("Fullscreen1080p60")),
+        "--absolute-mouse", "--no-game-optimization",
+        .. StreamLifecycle.PresentationOptions(profile, Installation.DesktopPolicy("FramePacing1080p60"))
     ];
 }
 

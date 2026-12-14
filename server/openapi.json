@@ -2,7 +2,8 @@
   "openapi": "3.0.3",
   "info": {
     "title": "Desk Remote API",
-    "version": "1.0.0"
+    "version": "1.0.1",
+    "description": "Control plane only. Sessions require direct peer connectivity (capabilities.directOnly=true, relayAllowed=false). Clipboard and server uploads are disabled. File signaling is available only for direct P2P transfer. stream.relay is a disabled zero-value placeholder for legacy decoders; ladder.relay is empty."
   },
   "components": {
     "securitySchemes": {
@@ -30,7 +31,7 @@
     },
     "/readyz": {
       "get": {
-        "summary": "Readiness probe (database and Redis cluster bus reachable)",
+        "summary": "Readiness probe (database, cluster bus and configured mesh policy publishers)",
         "tags": [
           "health"
         ],
@@ -218,6 +219,19 @@
             "in": "query",
             "name": "platform",
             "required": false
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": [
+                "exe",
+                "msi"
+              ]
+            },
+            "in": "query",
+            "name": "package",
+            "required": false,
+            "description": "Windows installation format. Omit for legacy Windows or macOS clients."
           },
           {
             "schema": {
@@ -541,6 +555,7 @@
         "tags": [
           "account"
         ],
+        "description": "When emailCodeRequired is true, request an email code before registering with an email address. smsEnabled indicates the equivalent requirement for phone sign-up.",
         "security": [],
         "responses": {
           "200": {
@@ -1621,7 +1636,7 @@
     },
     "/v1/local-device": {
       "get": {
-        "summary": "Own device code, health and incoming session status",
+        "summary": "Own device code, health and session status, including activeSession.controllerAddress (verified mesh IP or null)",
         "tags": [
           "host"
         ],
@@ -1988,6 +2003,7 @@
         "tags": [
           "registration"
         ],
+        "description": "An approved legacy dual-role installation includes the authenticated controller UUID in id. For recovery require approved and an exact match with the local device UUID. Other approvals omit id.",
         "responses": {
           "200": {
             "description": "Default Response"
@@ -2396,6 +2412,448 @@
         }
       }
     },
+    "/v1/sessions/{id}/clipboard": {
+      "get": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/files": {
+      "get": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/files/{fileId}": {
+      "get": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "fileId",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/uploads": {
+      "post": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/uploads/{uploadId}": {
+      "get": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "uploadId",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "uploadId",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "uploadId",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/sessions/{id}/p2p-files/{fileId}/relay": {
+      "post": {
+        "summary": "Retired: the server never relays session data",
+        "tags": [
+          "experience"
+        ],
+        "deprecated": true,
+        "security": [],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          },
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "fileId",
+            "required": true
+          }
+        ],
+        "responses": {
+          "410": {
+            "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "description": "RELAY_DISABLED. Establish a direct peer connection instead.",
+                  "type": "object",
+                  "properties": {
+                    "code": {
+                      "type": "string"
+                    },
+                    "message": {
+                      "type": "string"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/me/mobile-controller": {
       "post": {
         "summary": "Provision or rotate the signed-in user personal Mobile/Web controller identity",
@@ -2444,161 +2902,6 @@
             },
             "in": "path",
             "name": "id",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      }
-    },
-    "/v1/sessions/{id}/clipboard": {
-      "get": {
-        "summary": "Read latest synced clipboard text for an active session",
-        "tags": [
-          "experience"
-        ],
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^\\d{1,12}$"
-            },
-            "in": "query",
-            "name": "after",
-            "required": false
-          },
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      },
-      "post": {
-        "summary": "Push clipboard text between controller and controlled host",
-        "tags": [
-          "experience"
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "required": [
-                  "text"
-                ],
-                "additionalProperties": false,
-                "properties": {
-                  "text": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 262144
-                  }
-                }
-              }
-            }
-          }
-        },
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      }
-    },
-    "/v1/sessions/{id}/files": {
-      "get": {
-        "summary": "List files transferred within an active session",
-        "tags": [
-          "experience"
-        ],
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      },
-      "post": {
-        "summary": "Stream-upload a file across an active session with SHA-256 integrity & DLP audit",
-        "tags": [
-          "experience"
-        ],
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      }
-    },
-    "/v1/sessions/{id}/files/{fileId}": {
-      "get": {
-        "summary": "Download a file transferred within an active session",
-        "tags": [
-          "experience"
-        ],
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          },
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "fileId",
             "required": true
           }
         ],
@@ -2677,45 +2980,13 @@
         }
       }
     },
-    "/v1/sessions/{id}/p2p-files/{fileId}/relay": {
-      "post": {
-        "summary": "Ask the host to send an offered file through the server relay because the peer-to-peer path failed",
-        "tags": [
-          "experience"
-        ],
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          },
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "fileId",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      }
-    },
     "/v1/sessions/{id}/controls": {
       "put": {
-        "summary": "Toggle host privacy screen, local input blocking and lock-on-disconnect for an active session",
+        "summary": "Clear legacy controls. Enabling privacy, local input blocking or lock-on-end returns 403.",
         "tags": [
           "controller"
         ],
+        "description": "Only false flags are accepted. A reset clears all three flags, including settings saved by older versions.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2759,7 +3030,7 @@
     },
     "/v1/sessions/{id}/lock": {
       "post": {
-        "summary": "Lock the host workstation immediately",
+        "summary": "Unavailable in this version. Returns 403 REMOTE_LOCK_DISABLED.",
         "tags": [
           "controller"
         ],
@@ -2827,10 +3098,11 @@
     },
     "/v1/sessions/{id}/stream": {
       "post": {
-        "summary": "Report the measured mesh path and running profile; returns the profile recommended for it",
+        "summary": "Report direct/local path and receive a direct streaming profile",
         "tags": [
           "controller"
         ],
+        "description": "Reporting relay revokes the lease and returns 409 DIRECT_REQUIRED. No relay profile is available.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2898,156 +3170,6 @@
         }
       }
     },
-    "/v1/sessions/{id}/uploads": {
-      "post": {
-        "summary": "Create a resumable upload for a large file (resume with HEAD/PUT)",
-        "tags": [
-          "experience"
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "type": "object",
-                "required": [
-                  "name",
-                  "size",
-                  "sha256"
-                ],
-                "additionalProperties": false,
-                "properties": {
-                  "name": {
-                    "type": "string",
-                    "minLength": 1,
-                    "maxLength": 1024
-                  },
-                  "size": {
-                    "type": "integer",
-                    "minimum": 1
-                  },
-                  "sha256": {
-                    "type": "string",
-                    "pattern": "^[0-9a-fA-F]{64}$"
-                  }
-                }
-              }
-            }
-          }
-        },
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      }
-    },
-    "/v1/sessions/{id}/uploads/{uploadId}": {
-      "get": {
-        "summary": "Bytes already received for a resumable upload",
-        "tags": [
-          "experience"
-        ],
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          },
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "uploadId",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      },
-      "put": {
-        "summary": "Append a chunk at X-Desk-Offset; the last chunk verifies SHA-256 and publishes the file",
-        "tags": [
-          "experience"
-        ],
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          },
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "uploadId",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      },
-      "delete": {
-        "summary": "Abandon a resumable upload",
-        "tags": [
-          "experience"
-        ],
-        "parameters": [
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "id",
-            "required": true
-          },
-          {
-            "schema": {
-              "type": "string",
-              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
-            },
-            "in": "path",
-            "name": "uploadId",
-            "required": true
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Default Response"
-          }
-        }
-      }
-    },
     "/v1/admin/organization": {
       "get": {
         "summary": "Current organization settings",
@@ -3089,7 +3211,9 @@
                     "type": "boolean"
                   },
                   "allowClipboard": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "deprecated": true,
+                    "description": "Clipboard relay is disabled. Only false is supported."
                   },
                   "allowFileTransfer": {
                     "type": "boolean"
@@ -3100,10 +3224,14 @@
                     "maximum": 102400
                   },
                   "allowPrivacyScreen": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "deprecated": true,
+                    "description": "Unavailable. Only false is supported."
                   },
                   "allowRemoteLock": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "deprecated": true,
+                    "description": "Unavailable. Only false is supported."
                   }
                 }
               }

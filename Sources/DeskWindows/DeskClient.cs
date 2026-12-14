@@ -24,8 +24,6 @@ internal record Identity(
     string? LocalConnectionPassword = null
 );
 
-internal record AuthOptionsInfo(bool AllowSelfSignup = true, bool EmailPassword = true, bool PhonePassword = true, bool SmsEnabled = false);
-
 internal record DirectAuthUser(string Id, string? Email, string? Phone, string Name, string Role)
 {
     internal string DisplayAccount =>
@@ -35,7 +33,10 @@ internal record DirectAuthUser(string Id, string? Email, string? Phone, string N
 
 internal record DirectProvisionedController(string Id, string Name, string Key, string Server);
 internal record DirectHostEnrollment(string Ticket, string Link, long Expires, string Server);
-internal record DirectAuthOutcome(DirectAuthUser User, DirectProvisionedController? Controller, DirectHostEnrollment? HostEnrollment);
+internal record DirectAuthOutcome(DirectAuthUser User, DirectProvisionedController? Controller, DirectHostEnrollment? HostEnrollment)
+{
+    internal string? HostWarning { get; init; }
+}
 
 internal record DisplayInfo(int Index, string? Name, int Width, int Height, bool Primary = false)
 {
@@ -47,13 +48,13 @@ internal record DisplayInfo(int Index, string? Name, int Width, int Height, bool
 }
 
 internal record SessionCapabilities(
-    bool Clipboard = true,
-    bool FileTransfer = true,
+    bool FileTransfer = false,
     int MaxFileTransferMb = 50,
     // Absent on servers that predate session controls: treat as not allowed.
     bool PrivacyScreen = false,
     bool RemoteLock = false,
-    bool ResumableUpload = false);
+    bool? DirectOnly = null,
+    bool? RelayAllowed = null);
 
 /// <summary>Per-session host controls set by the controller (privacy screen, local input blocking, lock on end).</summary>
 internal record SessionControls(bool PrivacyScreen = false, bool BlockInput = false, bool LockOnEnd = false)
@@ -61,25 +62,18 @@ internal record SessionControls(bool PrivacyScreen = false, bool BlockInput = fa
     internal bool AnyActive => PrivacyScreen || BlockInput;
 }
 
-/// <summary>
-/// State of a resumable upload kept by the UI so a transfer that ran out of retries can be continued later from the
-/// offset the server already holds.
-/// </summary>
+/// <summary>Peer upload state, kept until completion, cancellation, or the end of the lease.</summary>
 internal sealed class PendingUpload(string lease, string filePath)
 {
     internal string Lease { get; } = lease;
     internal string FilePath { get; } = filePath;
     internal string Name => Path.GetFileName(FilePath);
-    internal string? UploadId { get; set; }
     internal string? Sha256 { get; set; }
     internal long Size { get; set; }
     internal DateTime LastWriteUtc { get; set; }
-    /// <summary>Set once the direct (mesh) attempt failed: the transfer continues through the relay only.</summary>
-    internal bool PeerFailed { get; set; }
     /// <summary>Id of the direct upload on the host (keeps its partial bytes addressable for HEAD and resume).</summary>
     internal string? PeerFileId { get; set; }
 }
-internal record ClipboardState(int Sequence, string? Direction, string? Text, bool Unchanged = false);
 internal record TransferredFile(string Id, string Direction, string Name, long Size, string Sha256, long CreatedAt);
 
 internal record Device(
@@ -104,17 +98,11 @@ internal record StreamLease(
     SessionCapabilities? Capabilities = null,
     StreamNegotiation? Stream = null,
     SessionControls? Controls = null,
-    // Host's mesh file port for direct transfer; null = relay only.
-    PeerEndpoint? P2p = null
+    // Host's mesh file port for direct transfer; null = no file transfer.
+    PeerEndpoint? P2p = null,
+    string? StreamPath = null
 );
 
-/// <summary>One rung of the stream quality ladder negotiated by the server.</summary>
-internal record StreamProfile(string Tier, int Width, int Height, int Fps, string Codec, int BitrateKbps);
-
-/// <summary>Server-negotiated profiles for a direct (peer-to-peer) path and for a relayed path.</summary>
-internal record StreamNegotiation(string Quality, string Codec, StreamProfile Direct, StreamProfile Relay);
-
-internal record Pairing(string Lease, string Source, string Pin);
 internal record Assistance(string Code, string Password, long Expires);
 
 internal record HostSessionInfo(
@@ -128,7 +116,9 @@ internal record HostSessionInfo(
     int DisplayIndex = 0,
     SessionControls? Controls = null,
     // Direct-transfer token for this session; null = direct transfer refused.
-    SessionTransfer? Transfer = null
+    SessionTransfer? Transfer = null,
+    string? ControllerAddress = null,
+    bool? DirectOnly = null
 )
 {
     internal string DisplayCaller =>
@@ -220,7 +210,7 @@ internal static class EnrollmentLink
 internal sealed class DeskClient
 {
     internal const string ClientPlatform = "windows";
-    internal const string OfficialServer = "https://183.195.251.174:44205";
+    internal static readonly string OfficialServer = Installation.DefaultServer ?? "https://183.195.251.174:44205";
     private const string PinnedBootstrapCertSha256 = "F66D8380DE5C03468C3CCC7AC32F9398D64CB7CA4031B731C194E07719C50EF8";
     private const string PinnedBootstrapPublicKeySha256 = "FABF4CE9C9EE1B172A8FB5E4E5BFF68EF8736C589C832F99C500C25D38884215";
     private static readonly HashSet<string> PinnedBootstrapHosts = new(StringComparer.OrdinalIgnoreCase)
@@ -281,7 +271,21 @@ internal sealed class DeskClient
     private static readonly HttpClient StreamHttp = new(CreateHttpHandler()) { Timeout = Timeout.InfiniteTimeSpan };
     private static readonly HttpMethod Patch = new("PATCH");
 
-    internal Identity? Local { get; private set; }
+    internal HostAuthorization HostAccess { get; } = new();
+    private volatile Identity? local;
+    internal Identity? Local
+    {
+        get => local;
+        private set
+        {
+            lock (HostAccess.Gate)
+            {
+                local = value;
+                HostAccess.Bind(value is { Registered: true, DeviceKey.Length: > 0 }
+                    ? (value.Id, value.Server, value.DeviceKey) : null);
+            }
+        }
+    }
     internal bool Registered => Local?.Registered == true && !string.IsNullOrEmpty(Local.DeviceKey);
     internal bool HasController => !string.IsNullOrEmpty(Local?.ControllerKey) && !string.IsNullOrEmpty(ControllerOrigin);
     internal string? HostOrigin => Registered ? Local?.Server : null;
@@ -310,9 +314,12 @@ internal sealed class DeskClient
                 ? machineHost with
                 {
                     ControllerKey = userEntry.ControllerKey,
-                    ControllerServer = userEntry.ControllerServer,
+                    ControllerServer = userEntry.ControllerServer ?? (userEntry.ControllerKey is null ? null : userEntry.Server),
                     AccountLabel = userEntry.AccountLabel,
-                    LocalConnectionPassword = userEntry.LocalConnectionPassword ?? machineHost.LocalConnectionPassword
+                    LocalConnectionPassword = userEntry.Server == machineHost.Server && userEntry.Id == machineHost.Id &&
+                        userEntry.DeviceKey == machineHost.DeviceKey
+                        ? userEntry.LocalConnectionPassword ?? machineHost.LocalConnectionPassword
+                        : machineHost.LocalConnectionPassword
                 }
                 : userEntry;
         }
@@ -335,7 +342,7 @@ internal sealed class DeskClient
 
     /// <summary>
     /// Exports the host identity (without controller secrets) to a private temporary file for an elevated helper
-    /// (<c>--install-machine-identity</c>) to install. The caller deletes the file.
+    /// (<c>--desk-enable-host</c>) to install. The caller deletes the file.
     /// </summary>
     internal string ExportHostIdentityForElevation()
     {
@@ -353,32 +360,32 @@ internal sealed class DeskClient
         if (!MachineSecurity.IsPrivileged) throw new UnauthorizedAccessException("需要管理员权限。");
         var identity = TryReadIdentity(exportPath, DataProtectionScope.LocalMachine)
             ?? throw new InvalidDataException("无效的本机登记信息。");
-        if (!identity.Registered || string.IsNullOrEmpty(identity.DeviceKey) || identity.ControllerKey is not null)
+        if (!identity.Registered || string.IsNullOrEmpty(identity.DeviceKey) || !Guid.TryParse(identity.Id, out _) ||
+            identity.ControllerKey is not null || identity.ControllerServer is not null)
             throw new InvalidDataException("无效的本机登记信息。");
         SecureServer(identity.Server);
-        // Rebinding an already installed machine identity to a different server is an explicit admin decision.
-        if (TryReadIdentity(MachineIdentityFile, DataProtectionScope.LocalMachine) is { } existing &&
-            !string.Equals(existing.Server, identity.Server, StringComparison.OrdinalIgnoreCase))
-        {
-            AppendMachineLog($"machine identity moved from {existing.Server} to {identity.Server}");
-        }
         WriteMachineIdentity(identity);
     }
 
     private static void WriteMachineIdentity(Identity identity)
     {
         MachineSecurity.EnsurePrivateDirectory(MachineData);
+        // Apply the same guard to the elevated helper, service writes and in-process promotion.
+        bool exists = File.Exists(MachineIdentityFile);
+        var existing = exists ? TryReadIdentity(MachineIdentityFile, DataProtectionScope.LocalMachine) : null;
+        ClientPolicy.CheckHostReplacement(exists,
+            existing is { Registered: true } ? (existing.Server, existing.Id, existing.DeviceKey) : null,
+            (identity.Server, identity.Id, identity.DeviceKey));
         var encrypted = ProtectedData.Protect(JsonSerializer.SerializeToUtf8Bytes(identity, Json), null, DataProtectionScope.LocalMachine);
-        string temp = MachineIdentityFile + ".new";
-        File.WriteAllBytes(temp, encrypted);
-        File.Move(temp, MachineIdentityFile, overwrite: true);
-    }
-
-    private static void AppendMachineLog(string message)
-    {
-        try { File.AppendAllText(Path.Combine(MachineData, "security.log"), $"{DateTimeOffset.Now:O} {message}{Environment.NewLine}"); }
-        catch (IOException) { }
-        catch (UnauthorizedAccessException) { }
+        string temp = MachineIdentityFile + $".{Guid.NewGuid():N}.new";
+        try
+        {
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                stream.Write(encrypted);
+            // A simultaneous first registration must never overwrite the winner.
+            File.Move(temp, MachineIdentityFile, overwrite: exists);
+        }
+        finally { File.Delete(temp); }
     }
 
     private static Identity? TryReadIdentity(string path, DataProtectionScope scope)
@@ -477,7 +484,14 @@ internal sealed class DeskClient
 
         if (bindHost && outcome.HostEnrollment is { } hostEnroll && !string.IsNullOrWhiteSpace(hostEnroll.Ticket))
         {
-            await EnrollHostForDirectAuth(origin, hostEnroll.Ticket);
+            // Registration/login already succeeded. Retrying that request would create another
+            // controller or fail with ACCOUNT_EXISTS and hide the successful sign-in.
+            try { await EnrollHostForDirectAuth(origin, hostEnroll.Ticket); }
+            catch (Exception error) when (error is DeskApiException or HttpRequestException or OperationCanceledException
+                or InvalidDataException or JsonException or IOException or UnauthorizedAccessException)
+            {
+                return outcome with { HostWarning = error.Message };
+            }
         }
 
         return outcome;
@@ -485,38 +499,26 @@ internal sealed class DeskClient
 
     private async Task EnrollHostForDirectAuth(string origin, string ticket)
     {
-        bool canRebind = string.IsNullOrWhiteSpace(Installation.ReadManagedPolicy().Server);
         var current = Local!;
-        if (Registered && current.Server != origin && !canRebind)
-            return;
+        if (Registered && current.Server != origin)
+            throw new InvalidDataException("本机已登记到其他管理服务，原登记保持不变。");
 
-        async Task DeployWithIdentity(string deviceId, string deviceKey)
+        // A rejected or paused host must not be silently replaced by a fresh device. Keep
+        // the first unregistered draft durable for idempotent retry after a network failure.
+        var draft = current.Server == origin ? current : current with
         {
-            var draft = current with { Server = origin, Id = deviceId, DeviceKey = deviceKey };
-            Save(draft);
-            var response = await SendTo(origin, HttpMethod.Post, "v1/deploy", body: new
-            {
-                invitation = ticket,
-                credential = deviceKey,
-                id = deviceId,
-                name = Environment.MachineName
-            });
-            string confirmedId = response.GetProperty("id").GetString() ?? deviceId;
-            Save(draft with { Id = confirmedId, Registered = true });
-        }
-
-        bool reuseExisting = Registered && current.Server == origin && !string.IsNullOrEmpty(current.Id) && !string.IsNullOrEmpty(current.DeviceKey);
-        string firstId = reuseExisting ? current.Id : Guid.NewGuid().ToString();
-        string firstKey = reuseExisting ? current.DeviceKey : RandomKey();
-
-        try
+            Server = origin, Id = Guid.NewGuid().ToString(), DeviceKey = RandomKey(),
+            Registered = false, LocalConnectionPassword = null
+        };
+        if (!Registered) Save(draft);
+        var response = await SendTo(origin, HttpMethod.Post, "v1/deploy", body: new
         {
-            await DeployWithIdentity(firstId, firstKey);
-        }
-        catch (DeskApiException ex) when (canRebind && reuseExisting && ex.StatusCode is 403 or 409)
-        {
-            await DeployWithIdentity(Guid.NewGuid().ToString(), RandomKey());
-        }
+            invitation = ticket, credential = draft.DeviceKey, id = draft.Id, name = Environment.MachineName
+        });
+        if (!response.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String ||
+            !string.Equals(id.GetString(), draft.Id, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("登记返回了无效设备身份。");
+        Save(draft with { Registered = true });
         await EnsureInitialConnectionPasswordAsync();
     }
 
@@ -531,7 +533,7 @@ internal sealed class DeskClient
             string key = RandomKey();
             await SendTo(origin, HttpMethod.Post, "v1/controller-enroll", key, new { invitation = profile.Invitation });
             var baseIdentity = Local ?? new Identity(origin, Guid.NewGuid().ToString(), RandomKey(), null, false);
-            Save(baseIdentity with { ControllerKey = key, ControllerServer = origin });
+            Save(baseIdentity with { ControllerKey = key, ControllerServer = origin, AccountLabel = null });
             return;
         }
 
@@ -540,10 +542,13 @@ internal sealed class DeskClient
         if (Registered) return;
 
         bool bidirectional = profile.Deployment && profile.HostOnly == false;
-        string deviceId = !string.IsNullOrEmpty(Local?.Id) ? Local.Id : Guid.NewGuid().ToString();
-        string deviceKey = !string.IsNullOrEmpty(Local?.DeviceKey) ? Local.DeviceKey : RandomKey();
+        if (bidirectional && HasController && ControllerOrigin != origin)
+            throw new InvalidOperationException("双向登记服务与当前控制端账号不一致。请先退出控制端账号，再核对登记地址。");
+        var draft = Local?.Server == origin ? Local : null;
+        string deviceId = !string.IsNullOrEmpty(draft?.Id) ? draft.Id : Guid.NewGuid().ToString();
+        string deviceKey = !string.IsNullOrEmpty(draft?.DeviceKey) ? draft.DeviceKey : RandomKey();
         string? controllerKey = bidirectional ? (Local?.ControllerKey ?? RandomKey()) : Local?.ControllerKey;
-        var identity = new Identity(origin, deviceId, deviceKey, controllerKey, false, Local?.ControllerServer, Local?.AccountLabel, Local?.LocalConnectionPassword);
+        var identity = new Identity(origin, deviceId, deviceKey, controllerKey, false, ControllerOrigin, Local?.AccountLabel, draft?.LocalConnectionPassword);
         Save(identity);
 
         if (profile.Deployment)
@@ -604,15 +609,16 @@ internal sealed class DeskClient
         Save(Local with { ControllerKey = null, ControllerServer = null, AccountLabel = null });
     }
 
-    internal async Task BindControllerToLocalHostIfPossible()
+    internal async Task BindControllerToLocalHostIfPossible(CancellationToken token = default)
     {
         if (!Registered || !HasController || Local!.Server != ControllerOrigin) return;
         try
         {
-            await Control(HttpMethod.Post, "v1/network/controller/bind-host", new { deviceCredential = Local.DeviceKey });
+            await Control(HttpMethod.Post, "v1/network/controller/bind-host", new { deviceCredential = Local.DeviceKey }, token);
         }
         catch
         {
+            token.ThrowIfCancellationRequested();
             // Non-fatal: controller can still use its own node if host binding is unavailable.
         }
     }
@@ -647,31 +653,45 @@ internal sealed class DeskClient
     internal Task<JsonElement> Send(HttpMethod method, string route, string? key = null, object? body = null) =>
         SendTo(AnyOrigin ?? throw new InvalidOperationException("尚未配置管理服务地址。"), method, route, key, body);
 
-    internal async Task<JsonElement> SendTo(string serverOrigin, HttpMethod method, string route, string? key = null, object? body = null)
+    internal async Task<JsonElement> SendTo(string serverOrigin, HttpMethod method, string route, string? key = null,
+        object? body = null, CancellationToken token = default)
     {
         using var request = new HttpRequestMessage(method, new Uri(SecureServer(serverOrigin), route));
         request.Headers.TryAddWithoutValidation("X-Desk-Client-Platform", ClientPlatform);
         request.Headers.TryAddWithoutValidation("X-Desk-Client-Version", Installation.Revision);
         if (key is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
         if (body is not null) request.Content = JsonContent.Create(body, options: Json);
-        using var response = await Http.SendAsync(request);
+        using var response = await Http.SendAsync(request, token);
         // A proxy or load balancer in front of the server answers outages with HTML or an empty body: report the
         // HTTP status instead of a JSON parse error.
-        var payload = await ReadPayload(response, CancellationToken.None);
+        var payload = await ReadPayload(response, token);
         if (!response.IsSuccessStatusCode)
             throw ApiError(response, payload, $"管理服务返回 HTTP {(int)response.StatusCode}。");
         return payload;
     }
 
-    internal Task<JsonElement> Host(HttpMethod method, string route, object? body = null) =>
-        SendTo(Local!.Server, method, route, Local.DeviceKey, body);
+    internal Task<JsonElement> Host(HttpMethod method, string route, object? body = null)
+    {
+        var entry = Local ?? throw new InvalidOperationException("本机尚未登记。");
+        return SendTo(entry.Server, method, route, entry.DeviceKey, body);
+    }
 
-    internal Task<JsonElement> Control(HttpMethod method, string route, object? body = null) =>
-        SendTo(ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"), method, route, Local!.ControllerKey, body);
+    internal Task<JsonElement> Control(HttpMethod method, string route, object? body = null, CancellationToken token = default) =>
+        SendTo(ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"), method, route, Local!.ControllerKey, body, token);
 
-    internal async Task<LocalDeviceInfo> LocalDeviceStatus() =>
-        (await Host(HttpMethod.Get, "v1/local-device")).Deserialize<LocalDeviceInfo>(Json)
-            ?? throw new InvalidDataException("无法读取本机设备状态。");
+    internal async Task<Pairing?> PendingPairing(CancellationToken token)
+    {
+        var (origin, key) = Endpoint(asHost: true);
+        var queue = await SendJson(origin, key, HttpMethod.Get, "v1/pairing", null, token);
+        return queue.GetProperty("job").Deserialize<Pairing>(Json);
+    }
+
+    internal async Task<LocalDeviceInfo> LocalDeviceStatus(CancellationToken token = default)
+    {
+        var (origin, key) = Endpoint(asHost: true);
+        return (await SendJson(origin, key, HttpMethod.Get, "v1/local-device", null, token))
+            .Deserialize<LocalDeviceInfo>(Json) ?? throw new InvalidDataException("无法读取本机设备状态。");
+    }
 
     internal static string Sha256Hex(string value) =>
         Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(value))).ToLowerInvariant();
@@ -699,6 +719,8 @@ internal sealed class DeskClient
     internal Task<string> RotateLocalConnectionPassword() =>
         SetConnectionPassword(GenerateLocalPassword(8));
 
+    internal bool PasswordPolicyPending { get; private set; }
+
     internal async Task<string> SetConnectionPassword(string customPassword)
     {
         if (!Registered || Local is null)
@@ -706,8 +728,13 @@ internal sealed class DeskClient
         string trimmed = customPassword.Trim();
         if (trimmed.Length is < 6 or > 32)
             throw new InvalidDataException("连接密码长度需在 6～32 位之间。");
-        await Host(HttpMethod.Post, "v1/connection-password", new { passwordHash = Sha256Hex(trimmed) });
+        var identity = HostAccess.Epoch;
+        var result = await Host(HttpMethod.Post, "v1/connection-password", new { passwordHash = Sha256Hex(trimmed) });
+        if (identity != HostAccess.Epoch || !Registered)
+            throw new InvalidOperationException("本机登记已更改，请重新查看当前设备的密码。");
         Save(Local with { LocalConnectionPassword = trimmed });
+        PasswordPolicyPending = result.ValueKind == JsonValueKind.Object &&
+            result.TryGetProperty("policySyncPending", out var pending) && pending.ValueKind == JsonValueKind.True;
         return trimmed;
     }
 
@@ -731,8 +758,11 @@ internal sealed class DeskClient
     internal Task DecideHostSession(string lease, bool approve) =>
         Host(HttpMethod.Post, $"v1/host/sessions/{Guid.Parse(lease):D}/decision", new { approve });
 
-    internal Task DisconnectHostSession(string lease) =>
-        Host(HttpMethod.Delete, $"v1/host/sessions/{Guid.Parse(lease):D}");
+    internal Task DisconnectHostSession(string lease, CancellationToken token = default)
+    {
+        var (origin, key) = Endpoint(asHost: true);
+        return SendJson(origin, key, HttpMethod.Delete, $"v1/host/sessions/{Guid.Parse(lease):D}", null, token);
+    }
 
     internal async Task<Device[]> Devices() => (await Control(HttpMethod.Get, "v1/devices")).Deserialize<Device[]>(Json) ?? [];
 
@@ -747,75 +777,15 @@ internal sealed class DeskClient
     internal Task SwitchDisplay(string lease, int displayIndex) =>
         Control(Patch, $"v1/sessions/{Guid.Parse(lease):D}/display", new { displayIndex });
 
-    internal async Task<int> PushClipboard(string lease, string text, bool asHost = false)
+    private (string Origin, string Key) Endpoint(bool asHost)
     {
-        string route = $"v1/sessions/{Guid.Parse(lease):D}/clipboard";
-        var res = asHost
-            ? await Host(HttpMethod.Post, route, new { text })
-            : await Control(HttpMethod.Post, route, new { text });
-        return res.GetProperty("sequence").GetInt32();
+        var entry = Local;
+        if (asHost) return entry is { Registered: true, DeviceKey.Length: > 0 }
+            ? (entry.Server, entry.DeviceKey) : throw new InvalidOperationException("本机尚未登记。");
+        return entry is { ControllerKey.Length: > 0 }
+            ? (entry.ControllerServer ?? entry.Server, entry.ControllerKey)
+            : throw new InvalidOperationException("请先登录控制端账号。");
     }
-
-    internal async Task<ClipboardState> PullClipboard(string lease, int after = 0, bool asHost = false)
-    {
-        string route = $"v1/sessions/{Guid.Parse(lease):D}/clipboard?after={after}";
-        var res = asHost ? await Host(HttpMethod.Get, route) : await Control(HttpMethod.Get, route);
-        return res.Deserialize<ClipboardState>(Json) ?? new ClipboardState(after, null, null, true);
-    }
-
-    internal async Task<TransferredFile[]> ListSessionFiles(string lease, bool asHost = false)
-    {
-        string route = $"v1/sessions/{Guid.Parse(lease):D}/files";
-        var res = asHost ? await Host(HttpMethod.Get, route) : await Control(HttpMethod.Get, route);
-        return res.GetProperty("files").Deserialize<TransferredFile[]>(Json) ?? [];
-    }
-
-    internal async Task<TransferredFile> UploadSessionFile(string lease, string filePath, bool asHost = false)
-    {
-        var info = new FileInfo(filePath);
-        if (!info.Exists || info.Length == 0)
-            throw new InvalidDataException("请选择有效的非空文件。");
-
-        string origin = asHost
-            ? (HostOrigin ?? throw new InvalidOperationException("本机尚未登记。"))
-            : (ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"));
-        string key = asHost
-            ? (Local?.DeviceKey ?? throw new InvalidOperationException("本机尚未登记。"))
-            : (Local?.ControllerKey ?? throw new InvalidOperationException("请先登录控制端账号。"));
-
-        string shaHex;
-        await using (var hashStream = File.OpenRead(filePath))
-        {
-            byte[] digest = await SHA256.HashDataAsync(hashStream);
-            shaHex = Convert.ToHexString(digest).ToLowerInvariant();
-        }
-
-        await using var bodyStream = File.OpenRead(filePath);
-        using var request = new HttpRequestMessage(HttpMethod.Post, new Uri(SecureServer(origin), $"v1/sessions/{Guid.Parse(lease):D}/files"));
-        request.Headers.TryAddWithoutValidation("X-Desk-Client-Platform", ClientPlatform);
-        request.Headers.TryAddWithoutValidation("X-Desk-Client-Version", Installation.Revision);
-        request.Headers.TryAddWithoutValidation("X-Desk-File-Name", Uri.EscapeDataString(info.Name));
-        request.Headers.TryAddWithoutValidation("X-Desk-SHA256", shaHex);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
-        request.Content = new StreamContent(bodyStream);
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-
-        using var response = await StreamHttp.SendAsync(request);
-        var payload = await ReadPayload(response, CancellationToken.None);
-        if (!response.IsSuccessStatusCode)
-            throw ApiError(response, payload, $"文件上传失败（HTTP {(int)response.StatusCode}）。");
-        if (payload.ValueKind != JsonValueKind.Object) throw new InvalidDataException("文件上传响应无效。");
-        return payload.Deserialize<TransferredFile>(Json) ?? throw new InvalidDataException("文件上传响应无效。");
-    }
-
-    private const int MaxTransferAttempts = 10;
-    private const int PreferredChunkBytes = 8 * 1024 * 1024;
-
-    private (string Origin, string Key) Endpoint(bool asHost) => asHost
-        ? (HostOrigin ?? throw new InvalidOperationException("本机尚未登记。"),
-            Local?.DeviceKey ?? throw new InvalidOperationException("本机尚未登记。"))
-        : (ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。"),
-            Local?.ControllerKey ?? throw new InvalidOperationException("请先登录控制端账号。"));
 
     private static HttpRequestMessage NewRequest(HttpMethod method, string origin, string route, string key)
     {
@@ -839,7 +809,9 @@ internal sealed class DeskClient
         string? code = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("code", out var c) ? c.GetString() : null;
         string text = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("message", out var m) && m.GetString() is { } msg
             ? msg : fallback;
-        return new DeskApiException(text, (int)response.StatusCode, code);
+        var reason = payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("reason", out var r)
+            && r.ValueKind == JsonValueKind.String ? r.GetString() : null;
+        return new DeskApiException(text, (int)response.StatusCode, code, reason);
     }
 
     /// <summary>JSON request with cancellation, used by the transfer paths (the shared helper has no token).</summary>
@@ -854,22 +826,6 @@ internal sealed class DeskClient
             throw ApiError(response, payload, $"管理服务返回 HTTP {(int)response.StatusCode}。");
         return payload;
     }
-
-    /// <summary>
-    /// Network failures, timeouts and server-side (5xx / 408 / 429) errors are worth retrying; anything the server
-    /// rejected on purpose (403 policy, 404 gone, 413 too large, checksum mismatch) is not.
-    /// </summary>
-    private static bool Transient(Exception error, CancellationToken token) =>
-        !token.IsCancellationRequested && error switch
-        {
-            TransferInterruptedException => false,
-            DeskApiException api => api.StatusCode >= 500 || api.StatusCode is 408 or 429,
-            HttpRequestException or IOException or TimeoutException or OperationCanceledException => true,
-            _ => false
-        };
-
-    private static TimeSpan Backoff(int attempt) =>
-        TimeSpan.FromMilliseconds(Math.Min(30_000, 1000 * Math.Pow(2, Math.Max(0, attempt - 1))) + Random.Shared.Next(0, 400));
 
     internal static async Task<string> HashFile(string path, long size, IProgress<TransferProgress>? progress, CancellationToken token)
     {
@@ -892,246 +848,6 @@ internal sealed class DeskClient
         return Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant();
     }
 
-    /// <summary>
-    /// Large-file upload in 8 MiB chunks (<c>POST/PUT/GET /v1/sessions/:id/uploads</c>). Each chunk is retried with
-    /// exponential backoff; after a network error the server's committed offset is queried and the upload continues
-    /// from there, and a 409 offset mismatch resumes from the offset the server returns. When the retries run out a
-    /// <see cref="TransferInterruptedException"/> is thrown and <paramref name="upload"/> keeps the upload id, so
-    /// calling this again with the same object continues where it stopped.
-    /// </summary>
-    internal async Task<TransferredFile> UploadSessionFileResumable(PendingUpload upload,
-        IProgress<TransferProgress>? progress = null, CancellationToken token = default, bool asHost = false)
-    {
-        var info = new FileInfo(upload.FilePath);
-        if (!info.Exists || info.Length == 0) throw new InvalidDataException("请选择有效的非空文件。");
-        var (origin, key) = Endpoint(asHost);
-        string uploads = $"v1/sessions/{Guid.Parse(upload.Lease):D}/uploads";
-
-        if (upload.Sha256 is not null && (info.Length != upload.Size || info.LastWriteTimeUtc != upload.LastWriteUtc))
-        {
-            // The file changed since the interrupted attempt: the bytes on the server no longer match it.
-            if (upload.UploadId is { } stale)
-            {
-                try { await SendJson(origin, key, HttpMethod.Delete, $"{uploads}/{Guid.Parse(stale):D}", null, token); }
-                catch (Exception error) when (error is DeskApiException or HttpRequestException or IOException
-                    or OperationCanceledException && !token.IsCancellationRequested) { }
-            }
-            upload.UploadId = null;
-            upload.Sha256 = null;
-        }
-        if (upload.Sha256 is null)
-        {
-            progress?.Report(new TransferProgress(0, info.Length, "正在计算 SHA-256 校验值"));
-            upload.Size = info.Length;
-            upload.LastWriteUtc = info.LastWriteTimeUtc;
-            upload.Sha256 = await HashFile(upload.FilePath, info.Length, progress, token);
-        }
-
-        long size = upload.Size;
-        long offset = 0;
-        int chunkLimit = PreferredChunkBytes;
-        int failures = 0;
-        while (true)
-        {
-            try
-            {
-                JsonElement state = upload.UploadId is null
-                    ? await SendJson(origin, key, HttpMethod.Post, uploads, new { name = upload.Name, size, sha256 = upload.Sha256 }, token)
-                    : await SendJson(origin, key, HttpMethod.Get, $"{uploads}/{Guid.Parse(upload.UploadId):D}", null, token);
-                upload.UploadId = state.GetProperty("id").GetString() ?? throw new InvalidDataException("上传任务响应无效。");
-                offset = state.GetProperty("offset").GetInt64();
-                if (state.TryGetProperty("chunkLimit", out var limit) && limit.TryGetInt32(out int serverLimit) && serverLimit > 0)
-                    chunkLimit = serverLimit;
-                break;
-            }
-            catch (Exception error) when (Transient(error, token))
-            {
-                if (++failures >= MaxTransferAttempts) throw Interrupted(upload, error);
-                progress?.Report(new TransferProgress(offset, size, $"网络异常，正在重试（{failures}/{MaxTransferAttempts}）"));
-                await Task.Delay(Backoff(failures), token);
-            }
-        }
-
-        string target = $"{uploads}/{Guid.Parse(upload.UploadId!):D}";
-        int chunkSize = Math.Clamp(Math.Min(chunkLimit, PreferredChunkBytes), 64 * 1024, PreferredChunkBytes);
-        byte[] buffer = new byte[chunkSize];
-        await using var file = new FileStream(upload.FilePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true);
-        if (file.Length != size) throw new InvalidDataException("文件在发送过程中被修改，请重新发送。");
-        failures = 0;
-        int mismatches = 0;
-        while (true)
-        {
-            token.ThrowIfCancellationRequested();
-            if (offset > size) throw new InvalidDataException("服务端续传偏移量超出文件大小，请重新发送。");
-            int length = (int)Math.Min(chunkSize, size - offset);
-            file.Position = offset;
-            await file.ReadExactlyAsync(buffer.AsMemory(0, length), token);
-            long chunkStart = offset;
-            try
-            {
-                using var request = NewRequest(HttpMethod.Put, origin, target, key);
-                request.Headers.TryAddWithoutValidation("X-Desk-Offset", chunkStart.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                request.Content = new ChunkContent(buffer, length, sent =>
-                    progress?.Report(new TransferProgress(chunkStart + sent, size, "正在发送")));
-                using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
-                budget.CancelAfter(TimeSpan.FromMinutes(10));
-                using var response = await StreamHttp.SendAsync(request, budget.Token);
-                var payload = await ReadPayload(response, budget.Token);
-                if (response.StatusCode == HttpStatusCode.Conflict && payload.ValueKind == JsonValueKind.Object &&
-                    payload.TryGetProperty("offset", out var serverOffset) && serverOffset.TryGetInt64(out long resumeAt))
-                {
-                    // Another attempt already committed (part of) this chunk, or an earlier write was cut short.
-                    if (++mismatches > MaxTransferAttempts) throw Interrupted(upload, null);
-                    offset = resumeAt;
-                    continue;
-                }
-                if (!response.IsSuccessStatusCode)
-                {
-                    var error = ApiError(response, payload, $"文件上传失败（HTTP {(int)response.StatusCode}）。");
-                    if (!Transient(error, token)) upload.UploadId = null;
-                    throw error;
-                }
-                failures = 0;
-                mismatches = 0;
-                if (payload.TryGetProperty("complete", out var complete) && complete.GetBoolean())
-                {
-                    progress?.Report(new TransferProgress(size, size, "已完成"));
-                    return payload.Deserialize<TransferredFile>(Json) ?? throw new InvalidDataException("文件上传响应无效。");
-                }
-                offset = payload.GetProperty("offset").GetInt64();
-            }
-            catch (Exception error) when (Transient(error, token))
-            {
-                if (++failures >= MaxTransferAttempts) throw Interrupted(upload, error);
-                progress?.Report(new TransferProgress(chunkStart, size, $"网络中断，正在续传（{failures}/{MaxTransferAttempts}）"));
-                await Task.Delay(Backoff(failures), token);
-                try
-                {
-                    var status = await SendJson(origin, key, HttpMethod.Get, target, null, token);
-                    offset = status.GetProperty("offset").GetInt64();
-                }
-                catch (Exception probe) when (Transient(probe, token))
-                {
-                    // Still offline: retry the same chunk; a 409 will correct the offset once the server is reachable.
-                }
-            }
-        }
-    }
-
-    private static TransferInterruptedException Interrupted(PendingUpload upload, Exception? cause) =>
-        new($"网络多次中断，「{upload.Name}」已暂停发送。网络恢复后可点「继续传输」从断点续传。", cause);
-
-    /// <summary>
-    /// Resumable download: bytes go to <c>&lt;target&gt;.part</c>, a retry asks for <c>Range: bytes=&lt;have&gt;-</c>,
-    /// and the finished file is checked against <c>X-Desk-SHA256</c> before it is renamed into place.
-    /// </summary>
-    internal async Task DownloadSessionFile(string lease, string fileId, string targetPath, bool asHost = false,
-        IProgress<TransferProgress>? progress = null, CancellationToken token = default)
-    {
-        var (origin, key) = Endpoint(asHost);
-        string route = $"v1/sessions/{Guid.Parse(lease):D}/files/{Guid.Parse(fileId):D}";
-        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(targetPath))!);
-        string part = targetPath + ".part";
-        int failures = 0;
-        bool restarted = false;
-        byte[] buffer = new byte[1 << 16];
-        while (true)
-        {
-            token.ThrowIfCancellationRequested();
-            long have = File.Exists(part) ? new FileInfo(part).Length : 0;
-            long received = 0;
-            try
-            {
-                using var request = NewRequest(HttpMethod.Get, origin, route, key);
-                if (have > 0) request.Headers.Range = new RangeHeaderValue(have, null);
-                using var response = await StreamHttp.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, token);
-                if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable)
-                {
-                    // The partial file does not fit the server copy (it changed or is already complete): start over.
-                    File.Delete(part);
-                    if (++failures >= MaxTransferAttempts) throw new InvalidDataException("无法续传下载文件，请重新接收。");
-                    continue;
-                }
-                if (!response.IsSuccessStatusCode)
-                {
-                    throw ApiError(response, await ReadPayload(response, token), $"文件下载失败（HTTP {(int)response.StatusCode}）。");
-                }
-                string? expectedSha = response.Headers.TryGetValues("X-Desk-SHA256", out var values)
-                    ? values.FirstOrDefault()?.Trim().ToLowerInvariant() : null;
-                bool append = response.StatusCode == HttpStatusCode.PartialContent && have > 0;
-                long total;
-                if (append)
-                {
-                    var range = response.Content.Headers.ContentRange;
-                    if (range?.From != have)
-                    {
-                        File.Delete(part);
-                        continue;
-                    }
-                    total = range.Length ?? -1;
-                }
-                else
-                {
-                    have = 0;
-                    total = response.Content.Headers.ContentLength ?? -1;
-                }
-
-                await using (var output = new FileStream(part, append ? FileMode.Append : FileMode.Create, FileAccess.Write,
-                    FileShare.None, 1 << 16, useAsync: true))
-                await using (var input = await response.Content.ReadAsStreamAsync(token))
-                {
-                    long lastReport = 0;
-                    while (true)
-                    {
-                        // The streaming client has no overall timeout; a stalled connection must still fail and resume.
-                        using var idle = CancellationTokenSource.CreateLinkedTokenSource(token);
-                        idle.CancelAfter(TimeSpan.FromSeconds(60));
-                        int read = await input.ReadAsync(buffer, idle.Token);
-                        if (read == 0) break;
-                        await output.WriteAsync(buffer.AsMemory(0, read), token);
-                        received += read;
-                        if (Environment.TickCount64 - lastReport > 250)
-                        {
-                            lastReport = Environment.TickCount64;
-                            progress?.Report(new TransferProgress(have + received, total, "正在接收"));
-                        }
-                    }
-                }
-                long final = have + received;
-                if (total >= 0 && final < total) throw new IOException("下载连接提前中断。");
-                if (!string.IsNullOrEmpty(expectedSha))
-                {
-                    progress?.Report(new TransferProgress(final, total, "正在校验 SHA-256"));
-                    string actualSha;
-                    await using (var verify = new FileStream(part, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, useAsync: true))
-                        actualSha = Convert.ToHexString(await SHA256.HashDataAsync(verify, token)).ToLowerInvariant();
-                    if (actualSha != expectedSha)
-                    {
-                        File.Delete(part);
-                        // A stale .part from another file of the same name can poison the resume once; retry clean.
-                        if (have > 0 && !restarted)
-                        {
-                            restarted = true;
-                            continue;
-                        }
-                        throw new InvalidDataException("下载文件 SHA-256 校验不一致，已拒绝保存。");
-                    }
-                }
-                File.Move(part, targetPath, overwrite: true);
-                progress?.Report(new TransferProgress(final, final, "已完成"));
-                return;
-            }
-            catch (Exception error) when (Transient(error, token))
-            {
-                if (received > 0) failures = 0;
-                if (++failures >= MaxTransferAttempts)
-                    throw new TransferInterruptedException("网络多次中断，已保留已下载部分，重新接收时将从断点续传。", error);
-                progress?.Report(new TransferProgress(have + received, -1, $"网络中断，正在续传（{failures}/{MaxTransferAttempts}）"));
-                await Task.Delay(Backoff(failures), token);
-            }
-        }
-    }
-
     /// <summary>Merges the given host controls into the session (<c>PUT /v1/sessions/:id/controls</c>).</summary>
     internal async Task<SessionControls> SetSessionControls(string lease, bool? privacyScreen = null, bool? blockInput = null,
         bool? lockOnEnd = null)
@@ -1151,19 +867,24 @@ internal sealed class DeskClient
     /// <summary>
     /// Reports the measured mesh path and the running tier; returns the profile the server recommends for that path.
     /// </summary>
-    internal async Task<StreamProfile?> ReportStreamPath(string lease, string path, string? tier, int? latencyMs, string quality)
+    internal async Task ReportStreamPath(string lease, string path, string? tier, int? latencyMs, string quality,
+        CancellationToken token)
     {
         var body = new Dictionary<string, object> { ["path"] = path, ["quality"] = quality };
         if (!string.IsNullOrEmpty(tier)) body["tier"] = tier;
         if (latencyMs is { } ms) body["latencyMs"] = Math.Clamp(ms, 0, 60_000);
-        var payload = await Control(HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/stream", body);
-        return payload.TryGetProperty("profile", out var profile) && profile.ValueKind == JsonValueKind.Object
-            ? profile.Deserialize<StreamProfile>(Json) : null;
+        var (origin, key) = Endpoint(asHost: false);
+        var payload = await SendJson(origin, key, HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/stream", body, token);
+        if (payload.TryGetProperty("path", out var actual) && actual.GetString() != "direct")
+            throw new DeskApiException("未能保持直连，会话已结束。", 409, "DIRECT_REQUIRED");
     }
 
-    internal async Task<StreamLease> PollSession(string lease) =>
-        (await Control(HttpMethod.Get, $"v1/sessions/{Guid.Parse(lease):D}")).Deserialize<StreamLease>(Json)
-            ?? throw new InvalidDataException("无法读取会话确认状态。");
+    internal async Task<StreamLease> PollSession(string lease, CancellationToken token = default)
+    {
+        var (origin, key) = Endpoint(asHost: false);
+        return (await SendJson(origin, key, HttpMethod.Get, $"v1/sessions/{Guid.Parse(lease):D}", null, token))
+            .Deserialize<StreamLease>(Json) ?? throw new InvalidDataException("无法读取会话确认状态。");
+    }
 
     /// <summary>Direct (mesh) transfer client used by the controller side.</summary>
     internal PeerTransferClient Peer { get; } = new();
@@ -1180,18 +901,7 @@ internal sealed class DeskClient
             new { fileId = Guid.Parse(fileId).ToString("D"), name, size, sha256 = sha256.ToLowerInvariant(), stage }, token);
     }
 
-    /// <summary>Controller: an offered file could not be pulled directly; the host sends it through the relay instead.</summary>
-    internal async Task RequestPeerRelay(string lease, string fileId, CancellationToken token = default)
-    {
-        var (origin, key) = Endpoint(asHost: false);
-        await SendJson(origin, key, HttpMethod.Post,
-            $"v1/sessions/{Guid.Parse(lease):D}/p2p-files/{Guid.Parse(fileId):D}/relay", null, token);
-    }
-
-    /// <summary>
-    /// Direct upload to the host, after the 2 s probe. Computes the SHA-256 into <paramref name="upload"/> (the relay
-    /// fallback reuses it). Throws <see cref="PeerTransferException"/> when the relay should be used instead.
-    /// </summary>
+    /// <summary>Upload directly to the authorized peer; the same file ID can resume this transfer.</summary>
     internal async Task<TransferredFile> UploadSessionFilePeer(PendingUpload upload, PeerEndpoint endpoint, string fileId,
         IProgress<TransferProgress>? progress = null, CancellationToken token = default)
     {
@@ -1203,9 +913,11 @@ internal sealed class DeskClient
         {
             upload.Size = info.Length;
             upload.LastWriteUtc = info.LastWriteTimeUtc;
-            upload.UploadId = null;
             upload.Sha256 = await HashFile(upload.FilePath, info.Length, progress, token);
         }
+        // Hashing a large file can take minutes. Recheck before sending the first byte.
+        await Streaming.RequireDirect(endpoint.Address, token: token);
+        token.ThrowIfCancellationRequested();
         string sha = await Peer.Upload(endpoint, fileId, upload.FilePath, upload.Name, upload.Size, upload.Sha256, progress, token);
         return new TransferredFile(fileId, "controller-to-host", upload.Name, upload.Size, sha,
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
@@ -1221,7 +933,7 @@ internal sealed class DeskClient
         await ReadSseStream(origin, $"v1/controller/events?lease={Guid.Parse(lease):D}", key, onConnected: null,
             onFrame: async (eventType, data) =>
             {
-                if (eventType == "ended") return true;
+                if (eventType == "ended") throw new DeskApiException("远端已结束会话。", 409, "SESSION_EXPIRED");
                 if (eventType != "update") return false;
                 ControllerSessionEvent? update;
                 try { update = JsonSerializer.Deserialize<ControllerSessionEvent>(data, Json); }
@@ -1233,17 +945,23 @@ internal sealed class DeskClient
 
     internal async Task WatchHostEvents(
         Func<HostEventEnvelope, Task> onEvent,
+        object source,
         Action<bool>? onStateChanged,
         CancellationToken token)
     {
-        if (!Registered || Local is null) return;
+        var entry = Local;
+        if (entry is not { Registered: true } || HostAccess.Epoch != source) return;
+        string hostKey = entry.DeviceKey, origin = entry.Server;
         await ReadSseStream(
-            Local.Server,
+            origin,
             "v1/host/events",
-            Local.DeviceKey,
+            hostKey,
             onConnected: () => onStateChanged?.Invoke(true),
             onFrame: async (eventType, data) =>
             {
+                if (HostAccess.Epoch != source) return true;
+                if (eventType == "ended")
+                    throw new DeskApiException("本机被控身份已失效或被暂停。", 401, "DEVICE_UNAUTHORIZED");
                 if (eventType is "snapshot" or "update")
                 {
                     var envelope = JsonSerializer.Deserialize<HostEventEnvelope>(data, Json);
@@ -1264,6 +982,10 @@ internal sealed class DeskClient
                 StreamLease? resolved = null;
                 string origin = ControllerOrigin ?? throw new InvalidOperationException("请先登录控制端账号。");
                 string key = Local?.ControllerKey ?? throw new InvalidOperationException("请先登录控制端账号。");
+                // A proxy can buffer the consent event while still passing SSE keepalives.
+                // Reconcile against the authoritative lease before the 45 s active lease expires.
+                using var poll = CancellationTokenSource.CreateLinkedTokenSource(token);
+                poll.CancelAfter(TimeSpan.FromSeconds(8));
                 await ReadSseStream(
                     origin,
                     $"v1/controller/events?lease={normalized}",
@@ -1291,7 +1013,7 @@ internal sealed class DeskClient
                         }
                         return Task.FromResult(false);
                     },
-                    token: token);
+                    token: poll.Token);
                 if (resolved is not null) return resolved;
             }
             catch (DeskApiException) { throw; }
@@ -1303,7 +1025,9 @@ internal sealed class DeskClient
             await Task.Delay(2000, token);
             try
             {
-                var polled = await PollSession(normalized);
+                var (origin, key) = Endpoint(asHost: false);
+                var polled = (await SendJson(origin, key, HttpMethod.Get, $"v1/sessions/{normalized}", null, token))
+                    .Deserialize<StreamLease>(Json) ?? throw new InvalidDataException("会话状态无效。");
                 if (polled.State != "pending") return polled;
             }
             catch (Exception error) when (error is HttpRequestException or InvalidDataException ||
@@ -1396,65 +1120,112 @@ internal sealed class DeskClient
         return Host(HttpMethod.Post, "v1/heartbeat", body);
     }
 
-    internal Task Complete(string lease) => Control(HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/pairing-complete");
-    internal Task Renew(string lease) => Control(Patch, $"v1/sessions/{Guid.Parse(lease):D}");
-    internal Task Release(string lease) => Control(HttpMethod.Delete, $"v1/sessions/{Guid.Parse(lease):D}");
+    internal Task Complete(string lease, CancellationToken token)
+    {
+        var (origin, key) = Endpoint(asHost: false);
+        return SendJson(origin, key, HttpMethod.Post, $"v1/sessions/{Guid.Parse(lease):D}/pairing-complete", null, token);
+    }
+
+    internal Task Renew(string lease, CancellationToken token)
+    {
+        var (origin, key) = Endpoint(asHost: false);
+        return SendJson(origin, key, Patch, $"v1/sessions/{Guid.Parse(lease):D}", null, token);
+    }
+
+    internal Task Release(string lease, CancellationToken token)
+    {
+        var (origin, key) = Endpoint(asHost: false);
+        return SendJson(origin, key, HttpMethod.Delete, $"v1/sessions/{Guid.Parse(lease):D}", null, token);
+    }
 
     internal async Task<UpdateInfo?> CheckVersion()
     {
         var policy = Installation.ReadManagedPolicy();
         string? origin = AnyOrigin;
         if (string.IsNullOrWhiteSpace(origin)) return null;
-        var payload = await SendTo(origin, HttpMethod.Get, $"v1/client/version?platform=windows&version={Uri.EscapeDataString(Installation.Revision)}");
+        Task<JsonElement> Fetch(bool? managedMsi) =>
+            SendTo(origin, HttpMethod.Get, ClientPolicy.VersionRoute(Installation.Revision, managedMsi));
+        JsonElement payload;
+        try { payload = await Fetch(WindowsMaintenance.IsManagedMsi); }
+        // A strict older server may reject the new query field. The downloaded
+        // installer must still pass the local format and publisher checks.
+        catch (DeskApiException error) when (error.StatusCode == 400) { payload = await Fetch(null); }
         var info = payload.Deserialize<UpdateInfo>(Json);
         if (info is null) return null;
         if (policy.DisableAutoUpdate && !info.ForceUpdate) return null;
         if (!string.IsNullOrWhiteSpace(policy.UpdateUrl))
-            info = info with { DownloadUrl = policy.UpdateUrl };
+            info = info with
+            {
+                DownloadUrl = policy.UpdateUrl,
+                UpdateAvailable = ClientPolicy.PolicyUpdateAvailable(Installation.Revision, info.LatestVersion, info.Enabled, info.ForceUpdate)
+            };
         return info;
     }
 
-    internal static async Task DownloadAndLaunchUpdate(string downloadUrl)
+    internal static async Task DownloadAndLaunchUpdate(string downloadUrl, string targetVersion,
+        Action requireIdle, CancellationToken token)
     {
-        var uri = SecureServerOriginAllowed(downloadUrl);
-        if (!uri.AbsolutePath.EndsWith(".msi", StringComparison.OrdinalIgnoreCase))
-        {
-            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
-            return;
-        }
-        string tempDir = Path.Combine(Path.GetTempPath(), $"desk-update-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(tempDir);
-        string msiPath = Path.Combine(tempDir, "DeskRemote-Update.msi");
-        // The shared API client has a 20 s overall timeout and no redirects; installers are large and usually served
-        // from a CDN or release host that redirects. Follow HTTPS redirects only, and fail a stalled read.
-        HttpResponseMessage? response = null;
+        var uri = ClientPolicy.UpdateUri(downloadUrl);
+        bool msi = WindowsMaintenance.IsManagedMsi;
+        var extension = ClientPolicy.UpdateExtension(uri, msi);
+        string tempDir = Directory.CreateTempSubdirectory("desk-update-").FullName;
+        string installer = Path.Combine(tempDir, "DeskRemote-Update" + extension);
+        const long maxLength = 1024L * 1024 * 1024;
         try
         {
+            // The API client has a 20 s timeout. Download the package with separate
+            // header/read deadlines and allow HTTPS-only CDN redirects, without auth.
             Uri current = uri;
             for (int hop = 0; ; hop++)
             {
-                using var headers = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-                response = await StreamHttp.GetAsync(current, HttpCompletionOption.ResponseHeadersRead, headers.Token);
+                using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+                budget.CancelAfter(TimeSpan.FromSeconds(30));
+                using var response = await StreamHttp.GetAsync(current, HttpCompletionOption.ResponseHeadersRead, budget.Token);
                 if ((int)response.StatusCode is >= 300 and < 400 && response.Headers.Location is { } location)
                 {
                     if (hop >= 5) throw new InvalidOperationException("更新下载地址重定向次数过多。");
-                    current = SecureServerOriginAllowed(new Uri(current, location).AbsoluteUri);
-                    response.Dispose();
-                    response = null;
+                    current = ClientPolicy.UpdateUri(new Uri(current, location).AbsoluteUri);
                     continue;
                 }
                 response.EnsureSuccessStatusCode();
+                if (response.Content.Headers.ContentLength is > maxLength or 0)
+                    throw new InvalidDataException("更新包大小异常，已停止安装。");
+                await using var output = new FileStream(installer, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+                await using var input = await response.Content.ReadAsStreamAsync(token);
+                byte[] buffer = new byte[1 << 16];
+                while (true)
+                {
+                    budget.CancelAfter(TimeSpan.FromSeconds(60));
+                    int read = await input.ReadAsync(buffer, budget.Token);
+                    if (read == 0) break;
+                    if (output.Length + read > maxLength) throw new InvalidDataException("更新包过大，已停止安装。");
+                    await output.WriteAsync(buffer.AsMemory(0, read), token);
+                }
                 break;
             }
-            await using var output = File.Create(msiPath);
-            await using var input = await response.Content.ReadAsStreamAsync();
-            byte[] buffer = new byte[1 << 16];
-            while (true)
+
+            // Keep this exact file read-locked through handover. Never fall back to
+            // a browser download when the signature is invalid or the build is unsigned.
+            using var locked = File.Open(installer, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!await Task.Run(() => MachineSecurity.SignedBySamePublisher(installer), token))
+                throw new InvalidOperationException("更新包未通过发布者签名校验，已停止安装。请联系管理员核对安装包。");
+            if (!msi)
             {
-                using var idle = new CancellationTokenSource(TimeSpan.FromSeconds(60));
-                int read = await input.ReadAsync(buffer, idle.Token);
-                if (read == 0) break;
-                await output.WriteAsync(buffer.AsMemory(0, read));
+                var info = FileVersionInfo.GetVersionInfo(installer);
+                var version = new Version(info.FileMajorPart, info.FileMinorPart, info.FileBuildPart);
+                if (!ClientPolicy.ValidUpgradeVersion(Version.Parse(Installation.Revision), version, targetVersion))
+                    throw new InvalidOperationException("更新包与目标版本不符，已停止安装。");
+            }
+            token.ThrowIfCancellationRequested();
+            requireIdle();
+            if (!msi) await WindowsMaintenance.BeginUpgradeAsync(installer);
+            else
+            {
+                using var process = Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "msiexec.exe"))
+                {
+                    UseShellExecute = true,
+                    ArgumentList = { "/i", installer, "/passive", "/norestart" }
+                }) ?? throw new InvalidOperationException("无法启动 Windows Installer。");
             }
         }
         catch
@@ -1462,30 +1233,6 @@ internal sealed class DeskClient
             try { Directory.Delete(tempDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
             throw;
         }
-        finally
-        {
-            response?.Dispose();
-        }
-        // msiexec runs elevated; only hand it a package signed by the same publisher as this build. Anything else
-        // (including every package for unsigned development builds) is offered as a manual download instead.
-        if (!MachineSecurity.SignedBySamePublisher(msiPath))
-        {
-            try { Directory.Delete(tempDir, recursive: true); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-            Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true });
-            throw new InvalidOperationException("更新包未通过发布者签名校验，已改为在浏览器中打开下载页面，请确认来源后手动安装。");
-        }
-        Process.Start(new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "msiexec.exe"))
-        {
-            UseShellExecute = true,
-            ArgumentList = { "/i", msiPath, "/passive" }
-        });
-    }
-
-    private static Uri SecureServerOriginAllowed(string url)
-    {
-        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var uri) || uri.Scheme != "https" || uri.UserInfo.Length != 0)
-            throw new InvalidOperationException("更新下载地址必须使用 HTTPS。");
-        return uri;
     }
 
     /// <summary>
@@ -1516,7 +1263,7 @@ internal sealed class DeskClient
     internal static string Vendor(string component, string binary) =>
         Path.Combine(Installation.Components, component, binary);
 
-    internal static Process Launch(string binary, IEnumerable<string> args, bool capture = false)
+    internal static ProcessStartInfo StartInfo(string binary, IEnumerable<string> args, bool capture = false)
     {
         if (!File.Exists(binary)) throw new FileNotFoundException($"缺少 {Path.GetFileName(binary)}。请重新安装 Desk Remote。");
         var info = new ProcessStartInfo(binary)
@@ -1525,13 +1272,21 @@ internal sealed class DeskClient
             RedirectStandardOutput = capture, RedirectStandardError = capture
         };
         foreach (string arg in args) info.ArgumentList.Add(arg);
-        return Process.Start(info) ?? throw new InvalidOperationException("无法启动连接组件。");
+        return info;
     }
 
-    internal static async Task<(int ExitCode, string Output, string Error)> Run(string binary, IEnumerable<string> args, int seconds = 15)
+    internal static Process Launch(string binary, IEnumerable<string> args, bool capture = false) =>
+        Process.Start(StartInfo(binary, args, capture)) ?? throw new InvalidOperationException("无法启动连接组件。");
+
+    internal static Task<(int ExitCode, string Output, string Error)> Run(string binary, IEnumerable<string> args, int seconds = 15,
+        CancellationToken token = default) => Run(StartInfo(binary, args, capture: true), seconds, token);
+
+    internal static async Task<(int ExitCode, string Output, string Error)> Run(ProcessStartInfo info, int seconds, CancellationToken token)
     {
-        using Process process = Launch(binary, args, capture: true);
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(seconds));
+        token.ThrowIfCancellationRequested();
+        using Process process = Process.Start(info) ?? throw new InvalidOperationException("无法启动连接组件。");
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(seconds));
         var output = process.StandardOutput.ReadToEndAsync(timeout.Token);
         var drainErrors = process.StandardError.ReadToEndAsync(timeout.Token);
         try
@@ -1541,59 +1296,10 @@ internal sealed class DeskClient
         }
         catch (OperationCanceledException)
         {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
-            throw new TimeoutException($"{Path.GetFileName(binary)} 响应超时。");
+            try { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) { }
+            token.ThrowIfCancellationRequested();
+            throw new TimeoutException($"{Path.GetFileName(info.FileName)} 响应超时。");
         }
-    }
-}
-
-internal sealed class DeskApiException(string message, int statusCode, string? code = null) : InvalidOperationException(message)
-{
-    internal int StatusCode { get; } = statusCode;
-    internal string? Code { get; } = code;
-}
-
-/// <summary>A transfer ran out of retries; the partial state is kept so it can be resumed.</summary>
-internal sealed class TransferInterruptedException(string message, Exception? inner = null) : IOException(message, inner);
-
-/// <summary>Uploads one chunk from a shared buffer in 64 KiB writes, reporting bytes sent for progress.</summary>
-internal sealed class ChunkContent : HttpContent
-{
-    private readonly byte[] buffer;
-    private readonly int length;
-    private readonly Action<long> onProgress;
-
-    internal ChunkContent(byte[] buffer, int length, Action<long> onProgress)
-    {
-        this.buffer = buffer;
-        this.length = length;
-        this.onProgress = onProgress;
-        Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-    }
-
-    protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) =>
-        SerializeToStreamAsync(stream, context, CancellationToken.None);
-
-    protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context, CancellationToken cancellationToken)
-    {
-        const int slice = 1 << 16;
-        long lastReport = 0;
-        for (int sent = 0; sent < length;)
-        {
-            int count = Math.Min(slice, length - sent);
-            await stream.WriteAsync(buffer.AsMemory(sent, count), cancellationToken);
-            sent += count;
-            if (Environment.TickCount64 - lastReport > 250 || sent == length)
-            {
-                lastReport = Environment.TickCount64;
-                onProgress(sent);
-            }
-        }
-    }
-
-    protected override bool TryComputeLength(out long length)
-    {
-        length = this.length;
-        return true;
     }
 }

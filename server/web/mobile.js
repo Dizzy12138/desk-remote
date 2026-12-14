@@ -1,7 +1,5 @@
 const byID = id => document.getElementById(id);
 const STORAGE_KEY = 'desk.mobile.controllerKey';
-// The single-request upload endpoint accepts at most 500 MB, and the browser holds the whole file in memory to hash it.
-const MOBILE_UPLOAD_LIMIT = 500 * 1024 * 1024;
 
 let csrfToken = null;
 let controllerKey = sessionStorage.getItem(STORAGE_KEY) || null;
@@ -9,7 +7,6 @@ let devices = [];
 let activeSession = null;
 let renewTimer = null;
 let eventAbort = null;
-let lastClipboardSeq = 0;
 
 function node(tag, text, className) {
   const el = document.createElement(tag);
@@ -48,7 +45,7 @@ async function controllerApi(path, method = 'GET', body, extraHeaders = {}, retr
   if (!controllerKey) throw new Error('移动控制端凭据未就绪，请重新登录');
   const headers = { authorization: `Bearer ${controllerKey}`, ...extraHeaders };
   let payloadBody = body;
-  if (body !== undefined && !(body instanceof ArrayBuffer) && !(body instanceof Blob) && !(body instanceof Uint8Array)) {
+  if (body !== undefined) {
     headers['content-type'] = 'application/json';
     payloadBody = JSON.stringify(body);
   }
@@ -69,17 +66,6 @@ async function controllerApi(path, method = 'GET', body, extraHeaders = {}, retr
     throw err;
   }
   return payload;
-}
-
-function formatBytes(bytes) {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-async function sha256Hex(buffer) {
-  const digest = await crypto.subtle.digest('SHA-256', buffer);
-  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
 
 async function ensureMobileController() {
@@ -149,6 +135,12 @@ function stopSessionWatchers() {
   }
 }
 
+function allowsDirectStream(session) {
+  return session?.state === 'active' && session.address &&
+    session.capabilities?.directOnly === true && session.capabilities.relayAllowed === false &&
+    session.stream?.directOnly === true && session.streamPath !== 'relay';
+}
+
 function renderActiveSession() {
   const card = byID('mobile-session-card');
   if (!activeSession) {
@@ -159,24 +151,27 @@ function renderActiveSession() {
   const isPending = activeSession.state === 'pending';
   byID('session-title').textContent = isPending
     ? `等待被控端确认 · ${activeSession.deviceName || '远端设备'}`
-    : `远控已建立 · ${activeSession.deviceName || '远端设备'}`;
+    : `会话已授权 · ${activeSession.deviceName || '远端设备'}`;
   byID('session-subtitle').textContent = isPending
     ? '请在被控电脑弹窗中点击「允许连接」。'
-    : '控制通道已就绪，可切换显示器、同步剪贴板或收发文件。';
+    : allowsDirectStream(activeSession)
+      ? '仅支持设备直连。网页无法确认直连状态，请在 Moonlight 中检查画面。'
+      : '无法确认仅直连策略，暂时无法启动串流。请检查组网状态并更新客户端。';
 
   const facts = [
     ['会话状态', isPending ? '等待确认' : '已激活'],
     ['私网地址', activeSession.address || '等待授权后下发'],
-    ['配对 PIN', activeSession.pin || '已配对 / 无需 PIN'],
+    ['配对 PIN', activeSession.pin || '暂无'],
   ];
   byID('session-facts').replaceChildren(...facts.flatMap(([dt, dd]) => [node('dt', dt), node('dd', dd)]));
 
   const moonlightLink = byID('session-moonlight-link');
-  if (!isPending && activeSession.address) {
+  if (allowsDirectStream(activeSession)) {
     moonlightLink.href = `moonlight://${activeSession.address}`;
     moonlightLink.hidden = false;
   } else {
     moonlightLink.hidden = true;
+    moonlightLink.removeAttribute('href');
   }
 
   const displays = Array.isArray(activeSession.displays) ? activeSession.displays : [];
@@ -193,75 +188,6 @@ function renderActiveSession() {
   } else {
     displayPanel.hidden = true;
   }
-
-  const caps = activeSession.capabilities || { clipboard: true, fileTransfer: true, maxFileTransferMb: 50 };
-  byID('session-clipboard-panel').hidden = isPending || !caps.clipboard;
-  byID('session-files-panel').hidden = isPending || !caps.fileTransfer;
-  if (!isPending && caps.fileTransfer) {
-    byID('mobile-file-hint').textContent = `组织策略单文件上限 ${caps.maxFileTransferMb} MB，会话结束后中转文件立即销毁。`;
-  }
-}
-
-async function refreshSessionFiles() {
-  if (!activeSession || activeSession.state !== 'active' || !activeSession.capabilities?.fileTransfer) return;
-  const { files } = await controllerApi(`/v1/sessions/${activeSession.lease}/files`);
-  const list = byID('mobile-file-list');
-  if (!files.length) {
-    list.replaceChildren(node('li', '当前会话暂无传输文件。', 'hint'));
-    return;
-  }
-  list.replaceChildren(...files.map(file => {
-    const item = node('li', null, 'mobile-file-item');
-    const info = node('div');
-    info.append(
-      node('div', file.name),
-      node('div', `${file.direction === 'host-to-controller' ? '远端发来' : '我方发送'} · ${formatBytes(file.size)} · SHA-256 ${file.sha256.slice(0, 12)}…`, 'mobile-file-meta'),
-    );
-    const dl = node('button', '下载', 'secondary');
-    dl.type = 'button';
-    dl.addEventListener('click', () => void downloadSessionFile(file));
-    item.append(info, dl);
-    return item;
-  }));
-}
-
-async function downloadSessionFile(file) {
-  if (!activeSession) return;
-  try {
-    const response = await fetch(`/v1/sessions/${activeSession.lease}/files/${file.id}`, {
-      headers: { authorization: `Bearer ${controllerKey}` },
-    });
-    if (!response.ok) throw new Error(`下载失败（${response.status}）`);
-    const blob = await response.blob();
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = file.name;
-    document.body.append(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5_000);
-  } catch (error) {
-    showMessage(error.message);
-  }
-}
-
-async function pullRemoteClipboard(silent = false) {
-  if (!activeSession || activeSession.state !== 'active') return;
-  try {
-    const res = await controllerApi(`/v1/sessions/${activeSession.lease}/clipboard?after=${lastClipboardSeq}`);
-    if (res.unchanged || !res.text) {
-      if (!silent) showMessage('远端剪贴板暂无新内容。');
-      return;
-    }
-    lastClipboardSeq = res.sequence;
-    byID('mobile-clipboard-text').value = res.text;
-    if (!silent || res.direction === 'host-to-controller') {
-      showMessage('已同步远端发来的最新剪贴板文本。');
-    }
-  } catch (error) {
-    if (!silent) showMessage(error.message);
-  }
 }
 
 function endActiveSession(message) {
@@ -277,8 +203,7 @@ async function applySessionState(latest) {
   activeSession = { ...activeSession, ...latest };
   renderActiveSession();
   if (becameActive) {
-    showMessage('对方已允许连接，远控会话已激活。');
-    await refreshSessionFiles().catch(() => {});
+    showMessage('对方已允许连接。');
   }
 }
 
@@ -296,7 +221,6 @@ async function syncSessionState() {
 /**
  * Server-sent events from GET /v1/controller/events (see server/src/routes/events.mjs):
  *   event: session  data: the full session (same shape as GET /v1/sessions/:id)
- *   event: update   data: { type: 'clipboard-updated' | 'file-transferred', direction, ... }
  *   event: ended    data: { lease, code, status, message }  (the stream closes afterwards)
  */
 async function handleSessionEvent(leaseId, name, payload) {
@@ -305,15 +229,6 @@ async function handleSessionEvent(leaseId, name, payload) {
     await applySessionState(payload);
   } else if (name === 'ended') {
     endActiveSession(payload?.message || '远控会话已结束。');
-  } else if (name === 'update') {
-    if (payload?.type === 'clipboard-updated' && payload.direction === 'host-to-controller') {
-      await pullRemoteClipboard(true);
-    } else if (payload?.type === 'file-transferred') {
-      await refreshSessionFiles().catch(() => {});
-      if (payload.direction === 'host-to-controller') {
-        showMessage(`收到远端发来的文件：${payload.name}`);
-      }
-    }
   }
 }
 
@@ -362,12 +277,8 @@ async function watchSessionEvents(leaseId) {
 
 function beginSessionLifecycle(sessionPayload, deviceName) {
   stopSessionWatchers();
-  lastClipboardSeq = 0;
   activeSession = { ...sessionPayload, deviceName };
   renderActiveSession();
-  if (activeSession.state === 'active' && activeSession.capabilities?.fileTransfer) {
-    void refreshSessionFiles();
-  }
   void watchSessionEvents(activeSession.lease);
   renewTimer = setInterval(async () => {
     if (!activeSession) return;
@@ -423,9 +334,18 @@ byID('mobile-code-form').addEventListener('submit', async event => {
 
 // Mobile browsers suspend the page once Moonlight takes the foreground, which stops the 12-second renewal.
 // Ask the server to hold the lease for up to 10 minutes first (docs/session-controls-api.md).
-byID('session-moonlight-link').addEventListener('click', () => {
-  if (!activeSession || activeSession.state !== 'active') return;
-  void controllerApi(`/v1/sessions/${activeSession.lease}`, 'PATCH', { holdSeconds: 600 }).catch(() => {});
+byID('session-moonlight-link').addEventListener('click', async event => {
+  event.preventDefault();
+  if (!allowsDirectStream(activeSession)) return;
+  const { lease, address } = activeSession;
+  try {
+    await controllerApi(`/v1/sessions/${lease}`, 'PATCH', { holdSeconds: 600 });
+    if (activeSession?.lease === lease && activeSession.address === address && allowsDirectStream(activeSession)) {
+      window.location.href = `moonlight://${address}`;
+    }
+  } catch (error) {
+    if (activeSession?.lease === lease) showMessage(error.message);
+  }
 });
 
 // Returning from Moonlight: the suspended page has usually lost its event stream, so resync and reconnect it.
@@ -459,63 +379,6 @@ byID('mobile-display-select').addEventListener('change', async event => {
   }
 });
 
-byID('clipboard-push').addEventListener('click', async () => {
-  if (!activeSession) return;
-  const text = byID('mobile-clipboard-text').value;
-  if (!text) {
-    showMessage('请先输入或粘贴要发送的文本。');
-    return;
-  }
-  try {
-    const res = await controllerApi(`/v1/sessions/${activeSession.lease}/clipboard`, 'POST', { text });
-    lastClipboardSeq = res.sequence;
-    showMessage('已发送到远端剪贴板。');
-  } catch (error) {
-    showMessage(error.message);
-  }
-});
-
-byID('clipboard-pull').addEventListener('click', () => void pullRemoteClipboard(false));
-
-byID('file-upload-btn').addEventListener('click', async () => {
-  if (!activeSession) return;
-  const input = byID('mobile-file-input');
-  const file = input.files?.[0];
-  if (!file) {
-    showMessage('请先选择要发送的文件。');
-    return;
-  }
-  const limitMb = activeSession.capabilities?.maxFileTransferMb ?? 50;
-  if (file.size > limitMb * 1024 * 1024) {
-    showMessage(`文件超过组织策略单文件上限（${limitMb} MB）。`);
-    return;
-  }
-  if (file.size > MOBILE_UPLOAD_LIMIT) {
-    showMessage('移动网页端单个文件最多 500 MB，更大的文件请使用桌面客户端（支持断点续传）。');
-    return;
-  }
-  const btn = byID('file-upload-btn');
-  btn.disabled = true;
-  showMessage('');
-  try {
-    const buffer = await file.arrayBuffer();
-    const digest = await sha256Hex(buffer);
-    await controllerApi(`/v1/sessions/${activeSession.lease}/files`, 'POST', buffer, {
-      'content-type': 'application/octet-stream',
-      'x-desk-file-name': encodeURIComponent(file.name),
-      'x-desk-sha256': digest,
-    });
-    input.value = '';
-    await refreshSessionFiles();
-    showMessage(`文件「${file.name}」已通过 SHA-256 校验并发送成功。`);
-  } catch (error) {
-    showMessage(error.message);
-  } finally {
-    btn.disabled = false;
-  }
-});
-
-byID('file-refresh-btn').addEventListener('click', () => void refreshSessionFiles());
 byID('mobile-refresh-devices').addEventListener('click', () => void loadDevices().catch(e => showMessage(e.message)));
 
 byID('mobile-sign-in').addEventListener('submit', async event => {

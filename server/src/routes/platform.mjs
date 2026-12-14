@@ -284,8 +284,8 @@ export default async function platformRoutes(app) {
           targetType: 'organization', targetId: id, detail: body });
         return { touchedShards: [...new Set([current.network_shard, nextShard])], revoked: leases };
       });
-      for (const shard of touchedShards) await app.desk.publishPolicy(shard);
       await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
+      for (const shard of touchedShards) await app.desk.publishPolicy(shard);
       return { ok: true };
     } catch (error) {
       if (isUniqueViolation(error)) throw issue(409, 'CUSTOM_DOMAIN_CONFLICT', '该自定义域名已绑定其他组织');
@@ -359,8 +359,8 @@ export default async function platformRoutes(app) {
       return { shard: current.network_shard, hostIds, ctrlIds, leases };
     });
 
-    await app.desk.publishPolicy(removed.shard);
     await notifyLeasesRevoked(app.desk.bus, removed.leases, request.log);
+    await app.desk.publishPolicy(removed.shard);
     if (app.desk.network) {
       const shardNet = app.desk.network.forShard(removed.shard);
       if (shardNet.removeNodes) {

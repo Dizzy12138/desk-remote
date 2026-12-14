@@ -198,17 +198,19 @@ internal static class HostService
     private static ServiceControlHandlerEx? pinnedHandler;
     private static CancellationTokenSource? serviceCts;
 
-    internal static bool IsRunning()
+    internal static bool IsRunning() => ServiceStatus(ServiceName) == SERVICE_RUNNING;
+
+    internal static uint ServiceStatus(string name)
     {
         IntPtr scm = OpenSCManagerW(null, null, SC_MANAGER_CONNECT);
-        if (scm == IntPtr.Zero) return false;
+        if (scm == IntPtr.Zero) return 0;
         try
         {
-            IntPtr svc = OpenServiceW(scm, ServiceName, SERVICE_QUERY_STATUS);
-            if (svc == IntPtr.Zero) return false;
+            IntPtr svc = OpenServiceW(scm, name, SERVICE_QUERY_STATUS);
+            if (svc == IntPtr.Zero) return 0;
             try
             {
-                return QueryServiceStatus(svc, out var st) && st.dwCurrentState == SERVICE_RUNNING;
+                return QueryServiceStatus(svc, out var st) ? st.dwCurrentState : 0;
             }
             finally
             {
@@ -342,23 +344,36 @@ internal static class HostService
         MachineSecurity.EnsurePrivateDirectory(DeskClient.MachineData);
         Installation.SecureInstallTicket();
         await Installation.PrepareComponents();
+        if (!Installation.Ready) throw new InvalidDataException("Desk Remote 安装文件不完整，请先在客户端修复。");
         var client = new DeskClient(machineScopeOnly: true);
         var streaming = new Streaming(client, DeskClient.MachineData);
         using var sseCts = CancellationTokenSource.CreateLinkedTokenSource(token);
-        var sse = new WatcherState();
         // Direct (mesh) file port. The service owns the heartbeat, so it also owns port 47900 while it hosts; files
-        // received over it are saved where relayed files go.
+        // are accepted only on an authenticated direct path.
         using var peer = new PeerFileServer(
             receiveDirectory: TransfersDirectory,
             targetPath: DeskClient.AvailableFilePath,
             log: LogService,
+            directPath: Streaming.IsDirect,
             onReceived: async file =>
             {
                 await client.ReportPeerFile(file.Lease, file.FileId, file.Name, file.Size, file.Sha256, "delivered", asHost: true,
                     token: token);
                 LogService($"P2P file received: {file.SavedPath}");
             });
-        sse.Peer = peer;
+        var reconciliation = HostAuthorization.Reconcile(async budget =>
+        {
+            if (!client.Registered) { streaming.StopHost(); return; }
+            long revision = streaming.HostRevision;
+            var local = await client.LocalDeviceStatus(budget);
+            budget.ThrowIfCancellationRequested();
+            if (!streaming.ObserveHost(local.ActiveSession, peer, LogService, revision)) return;
+            if (local.ActiveSession is { } active)
+            {
+                await streaming.SwitchHostDisplay(active.DisplayIndex, active.Lease);
+                await streaming.PollPairing(LogService, budget);
+            }
+        }, streaming.StopHost, LogService, sseCts.Token, signals: client.HostAccess);
         Task? sseTask = null;
         DisplayInfo[]? displays = null;
         uint displaysSession = uint.MaxValue;
@@ -367,15 +382,26 @@ internal static class HostService
         string? codeFor = null;
         long codeAt = 0;
         long nextEnrollAttempt = 0;
+        bool identityWarning = false;
+        int recoveryChecks = 0;
 
         try
         {
             while (!token.IsCancellationRequested)
             {
+                long generation = streaming.HostGeneration;
+                bool recovering = false;
                 try
                 {
                     client.ReloadIdentity();
-                    if (!client.Registered && Environment.TickCount64 >= nextEnrollAttempt &&
+                    // A DPAPI error or a damaged file is not permission to
+                    // create a replacement device in the deployment account.
+                    bool unreadableIdentity = !client.Registered &&
+                        File.Exists(Path.Combine(DeskClient.MachineData, "host-identity.dpapi"));
+                    if (unreadableIdentity && !identityWarning)
+                        LogService("本机登记信息无法读取，已停止自动登记。请管理员恢复原登记信息或核对目录权限。");
+                    identityWarning = unreadableIdentity;
+                    if (!unreadableIdentity && !client.Registered && Environment.TickCount64 >= nextEnrollAttempt &&
                         await Installation.Profile() is { } profile && profile.Mode != "controller")
                     {
                         try
@@ -396,7 +422,7 @@ internal static class HostService
                     {
                         if (sseTask is null || sseTask.IsCompleted)
                         {
-                            sseTask = StartHostEventWatcher(client, streaming, sse, sseCts.Token);
+                            sseTask = StartHostEventWatcher(client, streaming, sseCts.Token);
                         }
 
                         uint activeConsole = WTSGetActiveConsoleSessionId();
@@ -429,13 +455,23 @@ internal static class HostService
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
                         {
+                            // A confirmed profile mismatch or rejected ticket cannot leave the
+                            // previous Sunshine instance serving a different network identity.
+                            if (ex is NetworkServiceException || HostAuthorization.Denied(ex) ||
+                                (address is null && !HostAuthorization.Transient(ex)))
+                            {
+                                streaming.StopHost();
+                                peer.UpdateSession(null, null);
+                                peer.Stop();
+                            }
                             LogService($"Host stream cycle warning: {ex.Message}");
                             issue = address is null ? "network" : "stream";
                         }
 
                         // Session-0 display data would be wrong (one virtual 1024x768 screen) and would cap the stream
                         // profile the server negotiates, so displays are only sent when the console helper read them.
-                        bool p2pFiles = peer.Ensure(address);
+                        recovering = issue is "starting" or "stream";
+                        bool p2pFiles = streaming.EnsureHostFiles(peer, address);
                         await client.Heartbeat(issue, address, unattended: true, displays: displays, encoders: streaming.Encoders,
                             p2pFiles: p2pFiles);
                         if (code is null || codeFor != client.Local?.Id || Environment.TickCount64 - codeAt > 600_000)
@@ -444,17 +480,8 @@ internal static class HostService
                             codeFor = client.Local?.Id;
                             codeAt = Environment.TickCount64;
                         }
-                        if (!sse.Connected && address is not null)
-                        {
-                            await streaming.AcceptPairing();
-                        }
-                        if (!sse.Connected)
-                        {
-                            // Without the event stream the direct-transfer token would go stale: poll the session.
-                            var local = await client.LocalDeviceStatus();
-                            peer.UpdateSession(local.ActiveSession?.Lease, local.ActiveSession?.Transfer);
-                        }
                     }
+                    else streaming.StopHost();
                 }
                 catch (OperationCanceledException) when (token.IsCancellationRequested)
                 {
@@ -462,11 +489,19 @@ internal static class HostService
                 }
                 catch (Exception ex)
                 {
+                    if (HostAuthorization.Denied(ex)) streaming.StopHost();
                     LogService($"Heartbeat cycle error: {ex.Message}");
                 }
 
                 PublishState(client, code);
-                await Task.Delay(TimeSpan.FromSeconds(14), token);
+                if (!recovering) recoveryChecks = 0;
+                int seconds = recovering && recoveryChecks < 23 ? 2 : 14;
+                if (seconds == 2) recoveryChecks++;
+                for (int i = 0; i < seconds; i++)
+                {
+                    await Task.Delay(1000, token);
+                    if (client.Registered && streaming.HostGeneration != generation) break;
+                }
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
@@ -477,16 +512,15 @@ internal static class HostService
         {
             sseCts.Cancel();
             streaming.StopHost();
+            await reconciliation.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+            if (sseTask is not null)
+            {
+                try { await sseTask.WaitAsync(TimeSpan.FromSeconds(3)); }
+                catch (Exception error) when (error is OperationCanceledException or TimeoutException) { }
+            }
+            streaming.StopHost();
             HostServiceState.Delete();
         }
-    }
-
-    private sealed class WatcherState
-    {
-        private volatile bool connected;
-        internal bool Connected { get => connected; set => connected = value; }
-        internal readonly SemaphoreSlim Downloads = new(2, 2);
-        internal PeerFileServer? Peer { get; set; }
     }
 
     /// <summary>Received files are for the person at the console: readable by interactive users only.</summary>
@@ -569,48 +603,24 @@ internal static class HostService
     private static Task StartHostEventWatcher(
         DeskClient client,
         Streaming streaming,
-        WatcherState state,
         CancellationToken token) => Task.Run(async () =>
     {
         int backoff = 1;
         while (!token.IsCancellationRequested)
         {
+            var source = client.HostAccess.Epoch;
             try
             {
                 await client.WatchHostEvents(
-                    onEvent: async envelope =>
+                    onEvent: envelope =>
                     {
+                        token.ThrowIfCancellationRequested();
                         backoff = 1;
-                        var activeSession = envelope.LocalDevice.ActiveSession;
-                        state.Peer?.UpdateSession(activeSession?.Lease, activeSession?.Transfer);
-                        if (envelope.DisplayIndex is int nextDisplay)
-                        {
-                            try { await streaming.SwitchHostDisplay(nextDisplay); }
-                            catch (Exception ex) { LogService($"Display switch failed: {ex.Message}"); }
-                        }
-                        else if (envelope.LocalDevice.ActiveSession?.DisplayIndex is int sessionDisplay)
-                        {
-                            try { await streaming.SwitchHostDisplay(sessionDisplay); }
-                            catch (Exception ex) { LogService($"Display switch failed: {ex.Message}"); }
-                        }
-
-                        if (envelope.PairingJob is { } job)
-                        {
-                            try { await streaming.AcceptPairing(job); }
-                            catch (Exception ex) { LogService($"Pairing failed: {ex.Message}"); }
-                        }
-
-                        if (envelope.Type == "file-transferred" &&
-                            envelope.Direction == "controller-to-host" &&
-                            envelope.FileId is { } fileId &&
-                            (envelope.Lease ?? envelope.LocalDevice.ActiveSession?.Lease) is { } lease)
-                        {
-                            // Downloads run beside the event stream: a large file must not stall consent, display
-                            // and pairing events for its whole duration.
-                            _ = ReceiveFile(client, state, lease, fileId, envelope.Name, token);
-                        }
+                        streaming.HostHint(source, envelope);
+                        return Task.CompletedTask;
                     },
-                    onStateChanged: connected => state.Connected = connected,
+                    source: source,
+                    onStateChanged: null,
                     token: token);
                 backoff = 1;
             }
@@ -620,31 +630,14 @@ internal static class HostService
             }
             catch (Exception ex)
             {
+                if (HostAuthorization.Denied(ex)) streaming.StopHost(source);
                 LogService($"Host event stream error: {ex.Message}");
                 backoff = Math.Min(backoff * 2, 15);
             }
-            state.Connected = false;
             try { await Task.Delay(TimeSpan.FromSeconds(backoff), token); }
             catch (OperationCanceledException) { return; }
         }
     }, token);
-
-    private static async Task ReceiveFile(DeskClient client, WatcherState state, string lease, string fileId, string? name,
-        CancellationToken token)
-    {
-        try
-        {
-            await state.Downloads.WaitAsync(token);
-            try
-            {
-                string target = DeskClient.AvailableFilePath(TransfersDirectory(), name);
-                await client.DownloadSessionFile(lease, fileId, target, asHost: true, token: token);
-            }
-            finally { state.Downloads.Release(); }
-        }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception ex) { LogService($"File receive failed: {ex.Message}"); }
-    }
 
     private static volatile uint sunshineSession = uint.MaxValue;
 

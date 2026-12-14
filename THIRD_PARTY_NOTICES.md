@@ -1,6 +1,6 @@
 # 第三方开源组件清单与许可证声明（SBOM & Open-Source Notices）
 
-本文档记录 Desk Remote 托管服务端与桌面客户端（macOS / Windows）所使用的第三方开源软件清单（SBOM）、许可证类型及合规履行说明。客户端安装包内同步附带 [`scripts/THIRD-PARTY.txt`](scripts/THIRD-PARTY.txt)。
+本文档记录 Desk Remote 托管服务端与桌面客户端（macOS / Windows）使用的第三方组件。安装包通过 [package-notices.py](scripts/package-notices.py) 生成声明，附上 [GPLv3 原文](scripts/licenses/GPL-3.0.txt) 和 [Tailscale 许可原文](scripts/licenses/Tailscale.txt)。正式构建还会验证对应源码归档的下载地址、格式与校验值。归档内容与二进制是否匹配、构建依赖是否齐全及联系邮箱是否可用，仍须发布人员实际核对。配置见[分发检查](docs/direct-only-1.0.1.md)。
 
 ## 1. 客户端随包分发的独立组件
 

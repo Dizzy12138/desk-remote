@@ -30,7 +30,7 @@ spec:
               type: RuntimeDefault
           containers:
             - name: pg-backup
-              image: ghcr.io/dizzy12138/desk-remote-server:1.0.0
+              image: ghcr.io/dizzy12138/desk-remote-server:1.0.1
               imagePullPolicy: IfNotPresent
               command: ["/app/scripts/backup-db.sh"]
               env:
@@ -113,7 +113,7 @@ spec:
                   topologyKey: kubernetes.io/hostname
           containers:
             - name: headscale-backup
-              image: ghcr.io/dizzy12138/desk-remote-server:1.0.0
+              image: ghcr.io/dizzy12138/desk-remote-server:1.0.1
               imagePullPolicy: IfNotPresent
               command: ["/app/scripts/backup-db.sh"]
               env:

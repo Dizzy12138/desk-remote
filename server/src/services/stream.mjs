@@ -1,10 +1,8 @@
 /**
  * Stream profile negotiation.
  *
- * The host reports its displays and which hardware encoders Sunshine found; the controller asks for a quality
- * ("auto" or an explicit tier). The server returns two ready-to-use profiles, one for a direct (peer-to-peer)
- * WireGuard path and one for a relayed (DERP) path, so the controller picks by the path it actually measured and the
- * ladder can be tuned centrally without shipping new clients.
+ * Only direct peer connections are supported. Keep the old relay field non-null
+ * for deployed decoders, but never advertise any usable profile on that path.
  */
 
 export const qualityTiers = Object.freeze(['auto', '2160p60', '1440p60', '1080p60', '1080p30']);
@@ -44,28 +42,26 @@ function sourceSize(displays, displayIndex) {
   return { width: display.width, height: display.height };
 }
 
-function profileFor(tier, source, codec, maxKbps) {
+function profileFor(tier, source, codec) {
   // Never upscale: stream at the source resolution when it is below the tier, keeping the source aspect ratio.
   const height = Math.min(tier.height, source.height);
   const width = even((source.width / source.height) * height);
   const scale = (width * height) / ((tier.height * 16) / 9 * tier.height);
   const nominal = bitrates[codec === 'av1' ? 'av1' : codec][tier.id];
-  const bitrateKbps = Math.min(maxKbps ?? Infinity, Math.max(3_000, Math.round((nominal * Math.min(1.25, scale)) / 500) * 500));
+  const bitrateKbps = Math.max(3_000, Math.round((nominal * Math.min(1.25, scale)) / 500) * 500);
   return { tier: tier.id, width, height: even(height), fps: tier.fps, codec, bitrateKbps };
 }
 
 /**
- * Picks the highest tier allowed by the request, the source display and (for relays) the relay cap, then builds a
+ * Picks the highest tier allowed by the request and the source display, then builds a
  * descending ladder the client can step down when it measures frame drops or packet loss.
  * @param options.displays      host display inventory (`[{ index, width, height, primary }]`)
  * @param options.displayIndex  display being streamed
  * @param options.media         host media capabilities (`{ encoders: ['h264','hevc','av1'], maxFps }`)
  * @param options.quality       requested tier or 'auto'
- * @param options.relayMaxTier  highest tier offered over a DERP relay (bandwidth is shared and metered)
- * @param options.relayMaxKbps  bitrate cap over a relay
  */
 export function negotiateStream({
-  displays = [], displayIndex = 0, media = null, quality = 'auto', relayMaxTier = '1080p60', relayMaxKbps = 12_000,
+  displays = [], displayIndex = 0, media = null, quality = 'auto',
 } = {}) {
   const source = sourceSize(displays, displayIndex);
   const codec = bestCodec(media?.encoders);
@@ -74,17 +70,14 @@ export function negotiateStream({
   // 4K only makes sense from a 4K-class source; otherwise start at the tier closest to the source height.
   const sourceIndex = tiers.findIndex(tier => tier.height <= source.height + 8);
   const directStart = Math.max(startIndex, sourceIndex === -1 ? tiers.length - 1 : sourceIndex);
-  const relayStart = Math.max(directStart, tiers.findIndex(tier => tier.id === relayMaxTier));
-
-  const ladder = (start, maxKbps) => tiers.slice(start).map(tier => profileFor(tier, source, codec, maxKbps));
-  const direct = ladder(directStart, null);
-  const relay = ladder(relayStart, relayMaxKbps);
+  const direct = tiers.slice(directStart).map(tier => profileFor(tier, source, codec));
   return {
     quality: requested ?? 'auto',
     codec,
     source,
     direct: direct[0],
-    relay: relay[0],
-    ladder: { direct, relay },
+    directOnly: true,
+    relay: { disabled: true, tier: 'disabled', width: 0, height: 0, fps: 0, bitrateKbps: 0, codec },
+    ladder: { direct, relay: [] },
   };
 }

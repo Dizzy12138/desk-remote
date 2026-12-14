@@ -3,9 +3,9 @@ import Foundation
 import Darwin
 #endif
 
-// Peer-to-peer session files over the mesh (docs/session-controls-api.md, 点对点文件传输（优先）与服务端中转（兜底）).
+// Peer-to-peer session files over the mesh. File data is never sent to the coordination service.
 // This file holds the models and the pure logic shared by the host listener (desk-agent) and the controllers;
-// the URLSession client and the fallback orchestration live in PeerFileClient.swift.
+// the direct-only URLSession client lives in PeerFileClient.swift.
 
 // MARK: - Models
 
@@ -101,14 +101,14 @@ public enum DeskPeerError: LocalizedError, Equatable, Sendable {
 public enum DeskPeerTransferPlan {
     /// The only port the server accepts in `p2pFilePort`.
     public static let port = 47900
-    /// Controllers probe `GET /v1/p2p/ping` for at most this long before going straight to the relay.
+    /// Controllers probe `GET /v1/p2p/ping` for at most this long before giving up.
     public static let pingTimeout: Duration = .seconds(2)
-    /// Waits before the 1st and 2nd retry of an interrupted direct transfer; after that the relay takes over.
+    /// Waits before the 1st and 2nd retry of an interrupted direct transfer; after that the transfer stops.
     public static let retryDelays: [Duration] = [.seconds(1), .seconds(3)]
     /// Largest request head the host accepts.
     public static let maxHeadBytes = 16 * 1024
 
-    /// The delay before retrying after `failures` failed attempts (1-based), or nil when the relay should take over.
+    /// The delay before retrying after `failures` failed attempts (1-based), or nil when retries are exhausted.
     public static func retryDelay(afterFailure failures: Int) -> Duration? {
         guard failures >= 1, failures <= retryDelays.count else { return nil }
         return retryDelays[failures - 1]
@@ -160,16 +160,16 @@ public enum DeskPeerTransferPlan {
 
     public enum Route: Equatable, Sendable {
         case peer
-        case relay
+        case unavailable
     }
 
-    /// Fallback decision before a transfer: direct only with a usable endpoint that answered the ping.
+    /// Availability check before a transfer: direct only with a usable endpoint that answered the ping.
     public static func route(endpoint: DeskPeerEndpoint?, pingSucceeded: Bool) -> Route {
-        isUsable(endpoint) && pingSucceeded ? .peer : .relay
+        isUsable(endpoint) && pingSucceeded ? .peer : .unavailable
     }
 
     /// Host side: offer a file for direct download only while the session has a transfer token and the listener
-    /// is bound; otherwise upload it through the relay straight away.
+    /// is bound; otherwise do not offer the file.
     public static func hostShouldOffer(transfer: DeskHostTransfer?, listening: Bool) -> Bool {
         guard let transfer else { return false }
         return listening && !transfer.token.isEmpty
@@ -500,8 +500,8 @@ public struct DeskChunkedDecoder: Sendable {
 
 // MARK: - Controller bookkeeping (one notification per file)
 
-/// Tracks offers and relayed files on the controller so a file whose direct download failed and that then arrives
-/// through the relay (`file-transferred` with a new id) is handled, and announced, only once.
+/// Deduplicates offers. Legacy mobile event classification remains source compatible, but no relay
+/// request or server download can be issued by this library.
 public struct DeskOfferLedger: Sendable {
     public enum TransferredKind: Equatable, Sendable {
         /// A relayed file nobody offered directly.

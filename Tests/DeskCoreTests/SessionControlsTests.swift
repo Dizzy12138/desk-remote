@@ -130,6 +130,6 @@ import Testing
     let relay = DeskStreamProfile(tier: "1080p60", width: 1920, height: 1080, fps: 60, codec: "hevc", bitrateKbps: 12_000)
     #expect(StreamQuality.auto.capped(fourK, direct: true) == fourK)
     #expect(StreamQuality.high.capped(fourK, direct: true).height == 1440)
-    #expect(StreamQuality.standard.capped(fourK, direct: false).bitrateKbps == 12_000)
-    #expect(StreamQuality.high.capped(relay, direct: false) == relay)
+    #expect(StreamQuality.standard.capped(fourK, direct: false) == .disabled)
+    #expect(StreamQuality.high.capped(relay, direct: false) == .disabled)
 }

@@ -1,10 +1,9 @@
-import { normalizeControls } from './experience.mjs';
 import { bearer, controllerContext, hostContext } from '../auth.mjs';
 import { audit } from '../audit.mjs';
 import { one, transaction } from '../db.mjs';
-import { issue } from '../errors.mjs';
+import { Errors, issue } from '../errors.mjs';
 import { deviceStatus, deviceStatusDetail, hostHealthReasons, networkTag } from '../services/devices.mjs';
-import { decideHostSession, disconnectHostSession, endSessions } from '../services/sessions.mjs';
+import { decideHostSession, disconnectHostSession, endSessions, inactiveControls, notifyLeasesRevoked } from '../services/sessions.mjs';
 import { durations, generatedPassword, hash, privateIPv4, uuidPattern, validSemver } from '../util.mjs';
 
 const admissionLock = 'desk-admission:';
@@ -90,10 +89,10 @@ export default async function hostRoutes(app) {
     };
   });
 
-  app.get('/v1/local-device', { schema: { tags: ['host'], summary: 'Own device code, health and incoming session status' } },
+  app.get('/v1/local-device', { schema: { tags: ['host'], summary: 'Own device code, health and session status, including activeSession.controllerAddress (verified mesh IP or null)' } },
     async request => {
       const host = await hostContext(app, request);
-      return loadLocalDeviceSnapshot(app, host);
+      return (await loadHostBundle(app, host, request)).localDevice;
     });
 
   app.post('/v1/host/sessions/:id/decision', {
@@ -159,6 +158,7 @@ export default async function hostRoutes(app) {
     const job = await one(db, `
       SELECT p.lease, p.pin, p.source, p.expires FROM pairing_jobs p JOIN leases l ON l.id = p.lease
       WHERE p.device_id = $1 AND p.expires > $2 AND l.state = 'active' AND l.expires > $2
+        AND l.stream_path IS DISTINCT FROM 'relay'
     `, [id, now()]);
     return { job: job ?? null };
   });
@@ -248,22 +248,25 @@ export default async function hostRoutes(app) {
   });
 }
 
-/** Builds the `/v1/local-device` payload (shared with SSE `/v1/host/events`). */
-export async function loadLocalDeviceSnapshot(app, host) {
+/** One database snapshot: a delayed SSE read must never pair one lease's PIN with another's address or token. */
+export async function loadHostBundle(app, host, request) {
   const { db, now } = app.desk;
   const timestamp = now();
   const device = await one(db, `
-    SELECT access_code AS code, last_seen AS "lastSeen", address, ready, health_reason AS "healthReason"
-    FROM devices WHERE id = $1
-  `, [host.id]);
-  const lease = await one(db, `
-    SELECT l.id, l.state, l.method, l.controller_name AS "controllerName", l.controller_org_id AS "controllerOrgId",
+    SELECT d.access_code AS code, d.last_seen AS "lastSeen", d.address, d.ready, d.health_reason AS "healthReason",
+           l.id, l.state, l.method, l.controller_name AS "controllerName", l.controller_org_id AS "controllerOrgId",
            l.controller_org_name AS "controllerOrgName", l.expires, l.started_at AS "startedAt",
-           l.display_index AS "displayIndex", l.controls, l.transfer_token AS "transferToken",
-           o.allow_file_transfer AS "allowFileTransfer", o.max_file_transfer_mb AS "maxFileTransferMb"
-    FROM leases l JOIN devices d ON d.id = l.device_id JOIN organizations o ON o.id = d.org_id
-    WHERE l.device_id = $1 AND l.expires > $2
-  `, [host.id, timestamp]);
+           l.display_index AS "displayIndex", l.transfer_token AS "transferToken",
+           l.source_address AS "controllerAddress",
+           o.allow_file_transfer AS "allowFileTransfer", o.max_file_transfer_mb AS "maxFileTransferMb",
+           p.pin AS "pairingPin", p.source AS "pairingSource", p.expires AS "pairingExpires"
+    FROM devices d JOIN organizations o ON o.id = d.org_id
+    LEFT JOIN leases l ON l.device_id = d.id AND l.expires > $2 AND l.stream_path IS DISTINCT FROM 'relay'
+    LEFT JOIN pairing_jobs p ON l.state = 'active' AND p.lease = l.id AND p.device_id = d.id AND p.expires > $2
+    WHERE d.id = $1 AND d.credential = $3 AND NOT d.disabled AND NOT o.disabled
+  `, [host.id, timestamp, hash(bearer(request))]);
+  if (!device) throw Errors.deviceUnauthorized();
+  const lease = device.id ? device : null;
   const status = deviceStatus(device, timestamp);
   const summary = lease && {
     lease: lease.id,
@@ -272,14 +275,16 @@ export async function loadLocalDeviceSnapshot(app, host) {
     external: Boolean(lease.controllerOrgId && lease.controllerOrgId !== host.orgId),
     method: lease.method,
   };
-  return {
+  const localDevice = {
     code: device.code,
     statusDetail: deviceStatusDetail(device, status),
     healthReason: status === 'unavailable' ? device.healthReason : null,
     pendingSession: lease?.state === 'pending' ? { ...summary, expires: lease.expires } : null,
     activeSession: lease?.state === 'active'
       ? {
-        ...summary, startedAt: lease.startedAt, displayIndex: lease.displayIndex ?? 0, controls: normalizeControls(lease.controls),
+        controllerAddress: lease.controllerAddress, directOnly: true,
+        ...summary, startedAt: lease.startedAt, expires: lease.expires,
+        displayIndex: lease.displayIndex ?? 0, controls: inactiveControls,
         // Peer-to-peer file transfer: the controller presents this token to the host's mesh file port.
         transfer: lease.transferToken && lease.allowFileTransfer
           ? { token: lease.transferToken, maxFileTransferMb: lease.maxFileTransferMb }
@@ -287,27 +292,37 @@ export async function loadLocalDeviceSnapshot(app, host) {
       }
       : null,
   };
+  const pairingJob = device.pairingPin
+    ? { lease: device.id, pin: device.pairingPin, source: device.pairingSource, expires: device.pairingExpires }
+    : null;
+  return { localDevice, pairingJob };
 }
 
 /** Saves a device's client-side connection password verifier (double SHA-256) and revokes temporary sessions using the old one. */
 export async function saveClientConnectionPassword(app, request, deviceID, orgId, clientPasswordHash, actor) {
   const { db, now, bus } = app.desk;
   const storedVerifier = hash(clientPasswordHash);
-  const { removedIds, shard } = await transaction(db, async client => {
+  const { revoked, shard } = await transaction(db, async client => {
     const org = await one(client, 'SELECT network_shard FROM organizations WHERE id = $1', [orgId]);
     const changed = await client.query('UPDATE devices SET connection_password = $1 WHERE id = $2 AND org_id = $3',
       [storedVerifier, deviceID, orgId]);
     if (!changed.rowCount) throw issue(404, 'DEVICE_NOT_FOUND', '设备不存在');
-    const removed = (await client.query('DELETE FROM leases WHERE device_id = $1 AND temporary RETURNING id', [deviceID])).rows;
+    const removed = (await client.query('DELETE FROM leases WHERE device_id = $1 AND temporary RETURNING id, device_id', [deviceID])).rows;
     await endSessions(client, now(), 'password-rotated');
     await audit(client, now(), { ...actor, ip: request.ip, action: 'device.connection-password.set',
       targetType: 'device', targetId: deviceID, detail: { revokedSessions: removed.length } });
-    return { removedIds: removed.map(row => row.id), shard: org?.network_shard ?? 'default' };
+    return { revoked: removed, shard: org?.network_shard ?? 'default' };
   });
-  if (removedIds.length) {
-    await app.desk.publishPolicy(shard);
-    await bus?.emit(`host:${deviceID}`, { type: 'session-revoked' });
-    for (const id of removedIds) await bus?.emit(`lease:${id}`, { type: 'revoked' });
+  if (revoked.length) {
+    await notifyLeasesRevoked(bus, revoked, request.log);
+    try {
+      await app.desk.publishPolicy(shard);
+    } catch (error) {
+      // The verifier and lease removal are committed. Returning a write failure
+      // here causes desktop clients to retain a password that no longer works.
+      request.log.warn({ err: error, shard }, 'password rotated, awaiting scheduled mesh policy refresh');
+      return { ok: true, policySyncPending: true };
+    }
   }
   return { ok: true };
 }

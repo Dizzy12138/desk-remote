@@ -5,6 +5,8 @@ node_modules/
 
 Sources/DeskWindows/bin/
 Sources/DeskWindows/obj/
+scripts/interop/stream-host/bin/
+scripts/interop/stream-host/obj/
 mobile/android/.gradle/
 mobile/android/**/build/
 mobile/android/local.properties

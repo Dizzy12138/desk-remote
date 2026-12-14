@@ -46,19 +46,24 @@ export default async function publicRoutes(app) {
     } catch {
       busOk = false;
     }
-    const ok = dbOk && busOk;
+    const synced = app.desk.publishPolicy.isReady();
+    const ok = dbOk && busOk && synced;
     return {
       ok,
       status: ok ? 'operational' : 'degraded',
-      version: '1.0.0',
+      version: app.desk.version,
       productName: app.desk.productName,
       region: app.desk.region,
       allowSelfSignup: app.desk.allowSelfSignup,
+      capabilities: {
+        directOnly: true, relayAllowed: false, leaseScopedAccess: true,
+        fileRelay: false, clipboardRelay: false, windowsPackages: ['exe', 'msi'],
+      },
       components: {
         api: 'operational',
         database: dbOk ? 'operational' : 'degraded',
         clusterBus: busOk ? 'operational' : 'degraded',
-        managedNetwork: app.desk.network ? 'operational' : 'disabled',
+        managedNetwork: !app.desk.network ? 'disabled' : synced ? 'operational' : 'degraded',
       },
       compliance: app.desk.compliance,
       checkedAt: now(),

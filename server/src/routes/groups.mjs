@@ -115,8 +115,8 @@ export default async function groupRoutes(app) {
           targetType: kind.grantKind, targetId: id, detail: { name, members: ids?.length } });
         return stale;
       });
-      await app.desk.publishPolicy();
       await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
+      await app.desk.publishPolicy();
       return { ok: true };
     });
 
@@ -134,8 +134,8 @@ export default async function groupRoutes(app) {
           targetType: kind.grantKind, targetId: id, detail: { name: group.name } });
         return stale;
       });
-      await app.desk.publishPolicy();
       await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
+      await app.desk.publishPolicy();
       return { ok: true };
     });
   }
@@ -203,8 +203,8 @@ export default async function groupRoutes(app) {
         detail: { subjectType: grant.subject_type, subjectID: grant.subject_id, targetType: grant.target_type, targetID: grant.target_id } });
       return stale;
     });
-    await app.desk.publishPolicy();
     await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
+    await app.desk.publishPolicy();
     return { ok: true };
   });
 }

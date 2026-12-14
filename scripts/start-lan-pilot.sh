@@ -64,12 +64,8 @@ const config = {
   noise: { private_key_path: join(directory, 'noise.key') },
   prefixes: { v4: '100.64.0.0/10' },
   derp: {
-    urls: [],
-    server: {
-      enabled: true, region_id: 999, region_code: 'desk-lan', region_name: 'Desk Remote LAN',
-      verify_clients: true, automatically_add_embedded_derp_region: true, ipv4: ip,
-      stun_listen_addr: `${ip}:3478`, private_key_path: join(directory, 'derp.key'),
-    },
+    urls: [], paths: [join(directory, 'map.yaml')], auto_update_enabled: false,
+    server: { enabled: false },
   },
   database: { type: 'sqlite', sqlite: { path: join(directory, 'mesh.sqlite'), write_ahead_log: true } },
   policy: { mode: 'database' },
@@ -78,14 +74,30 @@ const config = {
   unix_socket: join(directory, 'mesh.sock'),
   unix_socket_permission: '0600',
 };
+writeFileSync(join(directory, 'map.yaml'), `regions:
+  999:
+    regionid: 999
+    regioncode: desk-lan
+    regionname: Desk Remote LAN
+    nodes:
+      - name: desk-lan-1
+        regionid: 999
+        hostname: "${ip}"
+        ipv4: "${ip}"
+        stunonly: true
+        stunport: 3478
+`);
 writeFileSync(join(directory, 'headscale.json'), JSON.stringify(config));
 JS
 
 "$headscale" -c "$root/headscale.json" serve > "$root/headscale.log" 2>&1 &
 mesh_pid=$!
+DESK_STUN_BIND="$lan_ip" DESK_STUN_PORT=3478 node server/stun.mjs > "$root/stun.log" 2>&1 &
+stun_pid=$!
 api_pid=
 cleanup() {
     if [[ -n "$api_pid" ]]; then kill "$api_pid" 2>/dev/null || true; fi
+    kill "$stun_pid" 2>/dev/null || true
     kill "$mesh_pid" 2>/dev/null || true
 }
 trap cleanup EXIT
@@ -97,6 +109,7 @@ for _ in {1..30}; do
     sleep 1
 done
 curl -fsS --cacert "$root/Desk Remote 试点 CA.cer" "$mesh_url/health" >/dev/null
+kill -0 "$stun_pid"
 if [[ ! -s "$root/headscale.key" ]]; then
     "$headscale" -c "$root/headscale.json" apikeys create --expiration 30d > "$root/headscale.key"
 fi

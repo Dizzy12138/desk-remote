@@ -1,9 +1,19 @@
 import { controllerContext, hostContext } from '../auth.mjs';
-import { one } from '../db.mjs';
+import { isDeepStrictEqual } from 'node:util';
 import { DeskError } from '../errors.mjs';
 import { inspectControllerSession } from '../services/sessions.mjs';
 import { uuidPattern } from '../util.mjs';
-import { loadLocalDeviceSnapshot } from './host.mjs';
+import { loadHostBundle } from './host.mjs';
+
+// A rolling upgrade can briefly share a Redis bus with an older replica.
+// Never ask a client to retrieve, send or retry data through that replica.
+const retiredEvents = new Set(['clipboard-updated', 'file-transferred', 'file-relay-requested', 'lock-requested']);
+function retiredEvent(event) {
+  if (retiredEvents.has(event.type)) return true;
+  // Old replicas might send an enable command. Only deliver explicit full resets.
+  return event.type === 'controls-changed' &&
+    ['privacyScreen', 'blockInput', 'lockOnEnd'].some(key => event.controls?.[key] !== false);
+}
 
 function openSse(request, reply, openStreams) {
   request.raw.socket?.setTimeout?.(0);
@@ -60,7 +70,7 @@ function openSse(request, reply, openStreams) {
  * Events are fanned out across all API pods through `app.desk.bus` (Redis Pub/Sub in multi-pod k3s).
  */
 export default async function eventRoutes(app) {
-  const { db, now, bus, metrics } = app.desk;
+  const { bus, metrics } = app.desk;
   // Open streams on this pod, ended on shutdown so a rolling update does not wait for every client to time out and
   // clients reconnect to a pod that is still serving.
   const openStreams = new Set();
@@ -68,52 +78,69 @@ export default async function eventRoutes(app) {
     for (const stream of [...openStreams]) stream.end();
   });
 
-  /** True while the device may still use its stream (not deleted, paused, or in a paused organization). */
-  async function hostStillValid(host) {
-    return Boolean(await one(db, `
-      SELECT 1 FROM devices d JOIN organizations o ON o.id = d.org_id WHERE d.id = $1 AND NOT d.disabled AND NOT o.disabled
-    `, [host.id]));
-  }
-
-  async function hostBundle(host) {
-    const localDevice = await loadLocalDeviceSnapshot(app, host);
-    const job = await one(db, `
-      SELECT p.lease, p.pin, p.source, p.expires FROM pairing_jobs p JOIN leases l ON l.id = p.lease
-      WHERE p.device_id = $1 AND p.expires > $2 AND l.state = 'active' AND l.expires > $2
-    `, [host.id, now()]);
-    return { localDevice, pairingJob: job ?? null };
+  // Subscribe before reading the initial snapshot and serialize subsequent
+  // reads: a disconnect in that window must not be lost or overtaken by an
+  // earlier active snapshot. Redis is best effort, so the existing keepalive
+  // timer also reconciles state when a publication was missed entirely.
+  async function watch(request, reply, { kind, topic, read, initialEvent, update, ended }) {
+    let stream;
+    let closed = false;
+    let current;
+    const ready = Promise.withResolvers();
+    let queue = ready.promise;
+    const receive = (event = {}) => {
+      if (closed || retiredEvent(event)) return;
+      queue = queue.then(async () => {
+        if (closed) return;
+        try {
+          const next = await read();
+          if (closed || (event.type === 'resync' && isDeepStrictEqual(next, current))) return;
+          current = next;
+          update(stream, event, next);
+        } catch (error) {
+          // Only a definite answer ends the stream. Retry transient errors
+          // on the next event or keepalive.
+          if (closed || !(error instanceof DeskError) || error.status >= 500) return;
+          stream.send('ended', ended(event, error));
+          stream.end();
+        }
+      });
+    };
+    const unsubscribe = bus.subscribe(topic, receive);
+    try {
+      current = await read();
+      stream = openSse(request, reply, openStreams);
+      metrics.trackSse(kind, 1);
+      stream.send(initialEvent, current);
+      const heartbeat = setInterval(() => {
+        stream.keepAlive();
+        receive({ type: 'resync' });
+      }, 20_000);
+      heartbeat.unref();
+      stream.onClose(() => {
+        closed = true;
+        clearInterval(heartbeat);
+        unsubscribe();
+        metrics.trackSse(kind, -1);
+      });
+    } catch (error) {
+      closed = true;
+      unsubscribe();
+      throw error;
+    } finally {
+      ready.resolve();
+    }
   }
 
   app.get('/v1/host/events', {
     schema: { tags: ['host'], summary: 'Real-time SSE push stream for host pairing, consent and disconnect events' },
   }, async (request, reply) => {
     const host = await hostContext(app, request);
-    const initial = await hostBundle(host);
-    const stream = openSse(request, reply, openStreams);
-    metrics.trackSse('host', 1);
-    stream.send('snapshot', initial);
-
-    const unsubscribe = bus.subscribe(`host:${host.id}`, async (event = {}) => {
-      try {
-        if (event.type === 'device-deleted' || event.type === 'device-disabled' || !await hostStillValid(host)) {
-          stream.send('ended', { type: event.type ?? 'device-unavailable', code: 'DEVICE_UNAUTHORIZED', status: 401,
-            message: '设备凭据无效或已暂停' });
-          stream.end();
-          return;
-        }
-        const snapshot = await hostBundle(host);
-        stream.send('update', { ...event, type: event.type ?? 'changed', ...snapshot });
-      } catch {
-        // Ignore transient read errors; periodic fallback or next event will resync.
-      }
-    });
-    const heartbeat = setInterval(() => stream.keepAlive(), 20_000);
-    heartbeat.unref();
-
-    stream.onClose(() => {
-      clearInterval(heartbeat);
-      unsubscribe();
-      metrics.trackSse('host', -1);
+    await watch(request, reply, {
+      kind: 'host', topic: `host:${host.id}`, initialEvent: 'snapshot',
+      read: () => loadHostBundle(app, host, request),
+      update: (stream, event, snapshot) => stream.send('update', { ...event, type: event.type ?? 'changed', ...snapshot }),
+      ended: (event, error) => ({ type: event.type ?? 'device-unavailable', ...error.toJSON(), status: error.status }),
     });
   });
 
@@ -127,41 +154,18 @@ export default async function eventRoutes(app) {
       },
     },
   }, async (request, reply) => {
-    const controller = await controllerContext(app, request);
     const leaseId = request.query.lease;
-    const initial = await inspectControllerSession(app, { controllerId: controller.id, leaseId });
-    const stream = openSse(request, reply, openStreams);
-    metrics.trackSse('controller', 1);
-    stream.send('session', initial);
-
-    const unsubscribe = bus.subscribe(`lease:${leaseId}`, async (event = {}) => {
-      if (['clipboard-updated', 'file-transferred', 'file-offered', 'file-delivered'].includes(event.type)) {
-        stream.send('update', event);
-        return;
-      }
-      try {
-        const current = await inspectControllerSession(app, { controllerId: controller.id, leaseId });
-        stream.send('session', current);
-      } catch (error) {
-        // Only a definite answer about the lease ends the stream; a transient failure (database hiccup) does not.
-        if (!(error instanceof DeskError) || error.status >= 500) return;
-        stream.send('ended', {
-          lease: leaseId,
-          code: error.code ?? 'SESSION_EXPIRED',
-          status: error.status ?? 409,
-          message: error.message ?? '会话已结束',
-        });
-        // The lease is gone for good; keeping the stream open would hold the subscription until the client gives up.
-        stream.end();
-      }
-    });
-    const heartbeat = setInterval(() => stream.keepAlive(), 20_000);
-    heartbeat.unref();
-
-    stream.onClose(() => {
-      clearInterval(heartbeat);
-      unsubscribe();
-      metrics.trackSse('controller', -1);
+    await watch(request, reply, {
+      kind: 'controller', topic: `lease:${leaseId}`, initialEvent: 'session',
+      async read() {
+        const controller = await controllerContext(app, request);
+        return inspectControllerSession(app, { controllerId: controller.id, leaseId });
+      },
+      update(stream, event, snapshot) {
+        if (['file-offered', 'file-delivered'].includes(event.type)) stream.send('update', event);
+        else stream.send('session', snapshot);
+      },
+      ended: (_event, error) => ({ lease: leaseId, ...error.toJSON(), status: error.status }),
     });
   });
 }

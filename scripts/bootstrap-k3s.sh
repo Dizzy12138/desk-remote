@@ -36,7 +36,6 @@ SKIP_SYSCTL=0
 SKIP_K3S_INSTALL=0
 DRY_RUN=0
 RENDER_ARGS=()
-IMAGE_TAG="ghcr.io/dizzy12138/desk-remote-server:1.0.0"
 
 usage() {
   cat <<'EOF'
@@ -45,17 +44,18 @@ usage() {
 核心选项:
   --region <cn|global>          部署区域（cn 自动启用国内 k3s 镜像源，数据落盘本机）
   --domain <host>               控制面与后台主域名（例如 cn.deskremote.cn）
-  --tls-cert <fullchain.pem>    涵盖 <domain> / mesh.<domain> / derp.<domain> 的 TLS 证书链路径
+  --tls-cert <fullchain.pem>    涵盖 <domain> / mesh.<domain> 的 TLS 证书链路径
   --tls-key <privkey.pem>       TLS 私钥路径
   --tls-secret <name>           Ingress TLS Secret 名称（默认 desk-<region>-tls；证书会写入该 Secret）
   --config-dir <dir>            生成的 Kustomize 配置输出目录（默认 local/k3s-<region>）
   --local-image                 在本机直接用 server/Dockerfile 构建镜像并导入 k3s containerd
+  --stun-port <端口>             公网 UDP 端口，须映射到运行 desk-stun 的节点 UDP 3478，-1 禁用
   --skip-sysctl                 跳过 Linux 内核网络/文件句柄参数调优
   --skip-k3s-install            已安装好 k3s/Kubernetes 时跳过 k3s 安装步骤
   --dry-run                     仅渲染配置并输出将要执行的步骤，不改动宿主机或集群
 
 透传给 render-k3s-config.mjs 的参数:
-  --mesh-domain / --derp-domain / --extra-derp / --base-domain / --replicas / --image
+  --mesh-domain / --stun-domain / --extra-stun / --base-domain / --replicas / --image
   --icp / --psb / --mail-from / --mail-webhook-url / --mail-webhook-token
   --s3-endpoint / --s3-uri / --s3-access-key / --s3-secret-key / --backup-age-recipient
   （对象存储密钥等敏感值也可通过环境变量 DESK_S3_ACCESS_KEY / DESK_S3_SECRET_KEY / DESK_MAIL_WEBHOOK_TOKEN 传入，
@@ -129,12 +129,7 @@ while [[ $# -gt 0 ]]; do
       RENDER_ARGS+=("$1")
       shift
       ;;
-    --image)
-      IMAGE_TAG="$2"
-      RENDER_ARGS+=("$1" "$2")
-      shift 2
-      ;;
-    --mesh-domain|--derp-domain|--extra-derp|--https-port|--stun-port|--derp-ipv4|--base-domain|--replicas|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--backup-age-recipient|--allow-self-signup)
+    --image|--mesh-domain|--stun-domain|--extra-stun|--stun-ipv4|--derp-domain|--extra-derp|--https-port|--stun-port|--derp-ipv4|--base-domain|--replicas|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--backup-age-recipient|--allow-self-signup)
       RENDER_ARGS+=("$1" "$2")
       shift 2
       ;;
@@ -165,7 +160,16 @@ run_cmd() {
 }
 
 echo "==> [1/7] 渲染 ${REGION} 区 k3s Kustomize 清单与安全密钥 -> ${CONFIG_DIR}"
-node "$REPO_ROOT/scripts/render-k3s-config.mjs" "${RENDER_ARGS[@]}" --output "$CONFIG_DIR"
+RENDER_RESULT="$(node "$REPO_ROOT/scripts/render-k3s-config.mjs" "${RENDER_ARGS[@]}" --output "$CONFIG_DIR")"
+printf '%s\n' "$RENDER_RESULT"
+# Use the renderer's final decision, including environment overrides, saved registry
+# settings and legacy default-tag upgrades. Do not source the secret-bearing env file.
+IMAGE_TAG="$(node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).image' <<<"$RENDER_RESULT")"
+STUN_PORT="$(node -p 'JSON.parse(require("node:fs").readFileSync(0,"utf8")).stunPort' <<<"$RENDER_RESULT")"
+if [[ "$LOCAL_IMAGE" -eq 1 && "$IMAGE_TAG" == *@* ]]; then
+  echo "错误: --local-image 需要可构建的 --image 仓库:标签，不能使用已有的摘要。" >&2
+  exit 1
+fi
 
 # Validate rendered kustomization syntax when kubectl is present
 if command -v kubectl >/dev/null 2>&1; then
@@ -200,8 +204,8 @@ vm.overcommit_memory = 1
     # Multi-NIC bare-metal servers often have Netplan source-routing rules (e.g. pref 200 from <host-ip> lookup 200)
     # that lack cni0 routes, causing k3s apiserver replies to Pod CIDR 10.42.0.0/16 to egress out the physical gateway.
     if command -v ip >/dev/null 2>&1; then
-      ip rule show | grep -q 'to 10.42.0.0/16 lookup main' || ip rule add pref 100 to 10.42.0.0/16 lookup main
-      ip rule show | grep -q 'to 10.43.0.0/16 lookup main' || ip rule add pref 101 to 10.43.0.0/16 lookup main
+      grep -q 'to 10.42.0.0/16 lookup main' <<<"$(ip rule show)" || ip rule add pref 100 to 10.42.0.0/16 lookup main
+      grep -q 'to 10.43.0.0/16 lookup main' <<<"$(ip rule show)" || ip rule add pref 101 to 10.43.0.0/16 lookup main
     fi
   fi
 else
@@ -246,7 +250,7 @@ service-node-port-range: \"${K3S_NODE_PORT_RANGE}\"
       K3S_INSTALLER_DIR="$(mktemp -d)"
       trap 'rm -rf "$K3S_INSTALLER_DIR"' EXIT
       curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -o "$K3S_INSTALLER_DIR/k3s-install.sh" "$K3S_INSTALLER_URL"
-      if ! head -n 1 "$K3S_INSTALLER_DIR/k3s-install.sh" | grep -q '^#!/bin/sh'; then
+      if ! grep -q '^#!/bin/sh' <<<"$(head -n 1 "$K3S_INSTALLER_DIR/k3s-install.sh")"; then
         echo "错误: 下载的 k3s 安装脚本格式异常（${K3S_INSTALLER_URL}）" >&2
         exit 1
       fi
@@ -255,7 +259,7 @@ service-node-port-range: \"${K3S_NODE_PORT_RANGE}\"
   fi
 else
   echo "==> [3/7] 已跳过 k3s 安装。"
-  echo "    提示: DERP STUN 使用 NodePort 3478，请确认 kube-apiserver 的 --service-node-port-range 包含 3478（例如 ${K3S_NODE_PORT_RANGE}）。"
+  echo "    提示: STUN 使用 NodePort 3478，请确认 kube-apiserver 的 --service-node-port-range 包含 3478（例如 ${K3S_NODE_PORT_RANGE}）。"
 fi
 
 # A standalone kubectl does not read the k3s admin kubeconfig by itself (under sudo it would look for
@@ -275,17 +279,30 @@ if [[ "$LOCAL_IMAGE" -eq 1 ]]; then
     echo "[dry-run] docker save $IMAGE_TAG | k3s ctr -n k8s.io images import -"
   else
     docker save "$IMAGE_TAG" | k3s ctr -n k8s.io images import -
-    # imagePullPolicy is IfNotPresent: rolling the pods is what makes a rebuilt image with the same tag take effect.
-    if "${KUBECTL[@]}" -n desk-remote get deployment/desk-api >/dev/null 2>&1; then
-      "${KUBECTL[@]}" -n desk-remote rollout restart deployment/desk-api
-    fi
   fi
 else
   echo "==> [4/7] 使用远端容器镜像（如需本机源码构建导入可加 --local-image）。"
 fi
 
-echo "==> [5/7] 创建命名空间、TLS 证书并部署 PostgreSQL / Redis / Headscale / DERP / API"
+echo "==> [5/7] 创建命名空间、TLS 证书并部署 PostgreSQL / Redis / Headscale / STUN / API"
 run_cmd "${KUBECTL[@]}" apply -f "$REPO_ROOT/deploy/k8s/base/namespace.yaml"
+
+# Old controllers publish permanent ACLs every 30 seconds. Even a healthy
+# rolling deployment would let old replicas overwrite a new lease withdrawal.
+# Require an explicit maintenance window for the first transition only.
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] 确认不存在旧版常驻授权的 desk-api 副本，拒绝与租约策略混跑。"
+else
+  prior_spec="$("${KUBECTL[@]}" -n desk-remote get deployment desk-api --ignore-not-found \
+    -o 'jsonpath={.spec.replicas}{"/"}{.spec.template.metadata.labels.desk\.remote/session-policy}')"
+  prior_pods="$("${KUBECTL[@]}" -n desk-remote get pods \
+    -l 'app.kubernetes.io/name=desk-api,desk.remote/session-policy!=leases-v1' \
+    --field-selector='status.phase!=Succeeded,status.phase!=Failed' -o name)"
+  if [[ -n "$prior_pods" || ( -n "$prior_spec" && "$prior_spec" != 0/* && "$prior_spec" != */leases-v1 ) ]]; then
+    echo "错误: 旧版 desk-api 可重写长期网络授权。请先备份，在维护窗口停用旧副本并等待退出，再重新部署。详见 docs/desktop-rollout.md。" >&2
+    exit 1
+  fi
+fi
 
 TLS_SECRET_NAME="${TLS_SECRET:-desk-${REGION}-tls}"
 if [[ -n "$TLS_CERT" && -n "$TLS_KEY" ]]; then
@@ -299,17 +316,70 @@ else
   echo "    提示: 未传入 --tls-cert / --tls-key；请确认集群中已存在 Secret/${TLS_SECRET_NAME} 或由 cert-manager 自动签发。"
 fi
 
+# An apply does not prune obsolete workloads. Stop the previous relay before
+# switching maps. Keep its state and credentials untouched for rollback.
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] 检查 desk-derp，若存在则缩容至 0。无法确认旧中继已停止时中止部署。"
+else
+  if ! legacy_relay="$("${KUBECTL[@]}" -n desk-remote get deployment desk-derp --ignore-not-found -o name)"; then
+    echo "错误: 无法查询旧版 desk-derp 状态，已停止部署。" >&2
+    exit 1
+  fi
+  if [[ -n "$legacy_relay" ]]; then
+    "${KUBECTL[@]}" -n desk-remote scale deployment/desk-derp --replicas=0
+    "${KUBECTL[@]}" -n desk-remote rollout status deployment/desk-derp --timeout=180s
+  fi
+  # Deployment rollout status can succeed while old pods are still terminating.
+  # Also catch orphaned relay pods left by a previous manual cleanup.
+  legacy_pods="$("${KUBECTL[@]}" -n desk-remote get pods -l app.kubernetes.io/name=desk-derp -o name)"
+  if [[ -n "$legacy_pods" ]]; then
+    "${KUBECTL[@]}" -n desk-remote wait --for=delete pod -l app.kubernetes.io/name=desk-derp --timeout=180s
+  fi
+fi
 run_cmd "${KUBECTL[@]}" apply -k "$CONFIG_DIR"
+# IfNotPresent will not restart unchanged tags after a local import. Restart only
+# after apply so a node cannot restart the obsolete API with its previous spec.
+if [[ "$LOCAL_IMAGE" -eq 1 ]]; then
+  run_cmd "${KUBECTL[@]}" -n desk-remote rollout restart deployment/desk-api
+  if [[ "$STUN_PORT" -ne -1 ]]; then
+    run_cmd "${KUBECTL[@]}" -n desk-remote rollout restart deployment/desk-stun
+  fi
+fi
+if [[ "$STUN_PORT" -ne -1 ]]; then
+  run_cmd "${KUBECTL[@]}" -n desk-remote rollout status deployment/desk-stun --timeout=180s
+else
+  echo "    已禁用 STUN，desk-stun 副本数为 0。"
+fi
 
-echo "==> [6/7] 自动初始化 Headscale API 密钥与自建鉴权 DERP 节点入网"
+echo "==> [6/7] 自动初始化 Headscale API 密钥，仅使用 STUN 探测公网地址"
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] kubectl -n desk-remote rollout status statefulset/desk-postgres statefulset/desk-redis statefulset/desk-headscale --timeout=180s"
   echo "[dry-run] 自动签发 Headscale API Key 写入 Secret/desk-secrets 并重启 deployment/desk-api"
-  echo "[dry-run] 签发可复用 tag:desk-derp 预授权密钥写入 desk-secrets (DERP_TS_AUTHKEY)，校验 deployment/desk-derp 的 tailscaled 边车已登录 Headscale（失败即中止）"
 else
   "${KUBECTL[@]}" -n desk-remote rollout status statefulset/desk-postgres --timeout=180s
   "${KUBECTL[@]}" -n desk-remote rollout status statefulset/desk-redis --timeout=180s
   "${KUBECTL[@]}" -n desk-remote rollout status statefulset/desk-headscale --timeout=180s
+
+  # Required by the API for authenticated device enrollment.
+  hs() { "${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale "$@"; }
+  infra_user_id() {
+    hs users list -o json | node -e '
+      let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", () => {
+        const list = JSON.parse(s || "[]");
+        const u = list.find(x => x.name === "desk-infra");
+        if (u && u.id !== undefined) process.stdout.write(String(u.id));
+      });
+    '
+  }
+  INFRA_USER_ID="$(infra_user_id)"
+  if [[ -z "$INFRA_USER_ID" ]]; then
+    hs users create desk-infra >/dev/null
+    INFRA_USER_ID="$(infra_user_id)"
+  fi
+  if [[ -z "$INFRA_USER_ID" ]]; then
+    echo "错误: 无法在 Headscale 中创建系统用户 desk-infra。" >&2
+    exit 1
+  fi
 
   # Auto-mint Headscale API key on first bootstrap if still set to placeholder
   if grep -q "PENDING_HEADSCALE_BOOTSTRAP" "$CONFIG_DIR/credentials.env"; then
@@ -322,83 +392,25 @@ else
     fi
   fi
 
-  # DERP verify-clients sidecar: joins Headscale as system user 'desk-infra' with a reusable tagged pre-auth key kept
-  # in desk-secrets (DERP_TS_AUTHKEY, persisted in credentials.env). Its node state lives in
-  # Secret/desk-derp-tailscale-state, so the key is minted only once and pod restarts re-use the existing login.
-  hs() { "${KUBECTL[@]}" -n desk-remote exec statefulset/desk-headscale -- headscale "$@"; }
-  infra_user_id() {
-    hs users list -o json | node -e '
-      let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", () => {
-        const list = JSON.parse(s || "[]");
-        const u = list.find(x => x.name === "desk-infra");
-        if (u && u.id !== undefined) process.stdout.write(String(u.id));
-      });
-    '
-  }
-  derp_backend_state() {
-    "${KUBECTL[@]}" -n desk-remote exec deployment/desk-derp -c tailscaled -- \
-      tailscale --socket=/var/run/tailscale/tailscaled.sock status --json 2>/dev/null | node -e '
-        let s = ""; process.stdin.on("data", d => s += d); process.stdin.on("end", () => {
-          try { process.stdout.write(String(JSON.parse(s).BackendState || "")); } catch { /* not ready */ }
-        });
-      ' || true
-  }
-
-  INFRA_USER_ID="$(infra_user_id)"
-  if [[ -z "$INFRA_USER_ID" ]]; then
-    hs users create desk-infra >/dev/null
-    INFRA_USER_ID="$(infra_user_id)"
-  fi
-  if [[ -z "$INFRA_USER_ID" ]]; then
-    echo "错误: 无法在 Headscale 中创建系统用户 desk-infra。" >&2
-    exit 1
-  fi
-
-  DERP_AUTHKEY="$(sed -n 's/^DERP_TS_AUTHKEY=//p' "$CONFIG_DIR/credentials.env" | head -n 1 | tr -d "'\"")"
-  if [[ -z "$DERP_AUTHKEY" ]]; then
-    # Headscale <= 0.25 accepts the user name, newer releases the numeric ID.
-    DERP_AUTHKEY="$(hs preauthkeys create --user desk-infra --reusable --expiration 8760h --tags tag:desk-derp 2>/dev/null | tail -n 1 | tr -d '\r\n ' || true)"
-    if [[ -z "$DERP_AUTHKEY" ]]; then
-      DERP_AUTHKEY="$(hs preauthkeys create --user "$INFRA_USER_ID" --reusable --expiration 8760h --tags tag:desk-derp | tail -n 1 | tr -d '\r\n ')"
-    fi
-    if [[ -z "$DERP_AUTHKEY" ]]; then
-      echo "错误: 无法为 DERP 鉴权边车签发 Headscale 预授权密钥。" >&2
-      exit 1
-    fi
-    DESK_DERP_TS_AUTHKEY="$DERP_AUTHKEY" node "$REPO_ROOT/scripts/render-k3s-config.mjs" "${RENDER_ARGS[@]}" --output "$CONFIG_DIR" >/dev/null
-    "${KUBECTL[@]}" apply -f "$CONFIG_DIR/desk-secrets.yaml"
-    "${KUBECTL[@]}" -n desk-remote rollout restart deployment/desk-derp
-    echo "    已签发 DERP 边车可复用预授权密钥（tag:desk-derp，有效期 365 天）并写入 desk-secrets / credentials.env。"
-  fi
-  "${KUBECTL[@]}" -n desk-remote rollout status deployment/desk-derp --timeout=180s
-
-  DERP_STATE=""
-  for _ in $(seq 1 24); do
-    DERP_STATE="$(derp_backend_state)"
-    [[ "$DERP_STATE" == "Running" ]] && break
-    sleep 5
-  done
-  if [[ "$DERP_STATE" != "Running" ]]; then
-    echo "    DERP 边车未自动登录（状态: ${DERP_STATE:-未知}），尝试显式登录..."
-    # No error suppression: a failed login aborts the bootstrap (set -e).
-    "${KUBECTL[@]}" -n desk-remote exec deployment/desk-derp -c tailscaled -- \
-      tailscale --socket=/var/run/tailscale/tailscaled.sock up --reset \
-      --login-server="http://desk-headscale.desk-remote.svc.cluster.local:8080" \
-      --authkey="$DERP_AUTHKEY" --hostname="desk-derp" --accept-dns=false --timeout=60s
-    DERP_STATE="$(derp_backend_state)"
-  fi
-  if [[ "$DERP_STATE" != "Running" ]]; then
-    echo "错误: DERP -verify-clients 边车未能加入 Headscale（状态: ${DERP_STATE:-未知}）；请检查 kubectl -n desk-remote logs deployment/desk-derp -c tailscaled" >&2
-    exit 1
-  fi
-  echo "    自建 DERP (-verify-clients) 节点已完成组网鉴权绑定。"
 fi
 
 echo "==> [7/7] 等待 desk-api 多副本滚动就绪并输出验收信息"
 if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "[dry-run] kubectl -n desk-remote rollout status deployment/desk-api --timeout=180s"
+  echo "[dry-run] 核验所有 desk-api 副本均来自支持直连策略的镜像"
 else
   "${KUBECTL[@]}" -n desk-remote rollout status deployment/desk-api --timeout=180s
+  # A custom registry may have reused a tag. Test every running replica,
+  # including its policy publisher and the retired unauthenticated routes.
+  api_pods="$("${KUBECTL[@]}" -n desk-remote get pods -l app.kubernetes.io/name=desk-api --field-selector=status.phase=Running -o name)"
+  if [[ -z "$api_pods" ]]; then
+    echo "错误: 未找到可验证的 desk-api 副本。" >&2
+    exit 1
+  fi
+  while IFS= read -r pod; do
+    "${KUBECTL[@]}" -n desk-remote exec -i "$pod" -c api -- node --input-type=module - \
+      --url http://127.0.0.1:8787 --service-only < "$REPO_ROOT/server/scripts/check-desktop.mjs"
+  done <<<"$api_pods"
   "${KUBECTL[@]}" -n desk-remote get pods -o wide
 fi
 

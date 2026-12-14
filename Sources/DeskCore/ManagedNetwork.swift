@@ -15,7 +15,7 @@ public enum MacTools {
     }
 
     public static func run(_ executable: URL, _ arguments: [String], timeout: Int = 20,
-                           environment: [String: String] = [:]) async throws -> (status: Int32, data: Data) {
+                           environment: [String: String] = [:], workingDirectory: URL? = nil, includeErrorOutput: Bool = false) async throws -> (status: Int32, data: Data) {
         let directory = FileManager.default.temporaryDirectory.appending(path: "desk-tool-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
@@ -28,16 +28,35 @@ public enum MacTools {
         defer { try? handle.close() }
         let process = Process()
         process.executableURL = executable
+        if let workingDirectory { process.currentDirectoryURL = workingDirectory }
         process.arguments = arguments
         process.environment = cleanEnvironment.merging(environment) { _, replacement in replacement }
         process.standardOutput = handle
-        process.standardError = FileHandle.nullDevice
+        process.standardError = includeErrorOutput ? handle : FileHandle.nullDevice
+        try Task.checkCancellation()
+        // Install before launch so even an immediate CLI exit wakes the probe.
+        let (exit, signal) = AsyncStream<Void>.makeStream()
+        process.terminationHandler = { _ in signal.finish() }
         try process.run()
-        defer { if process.isRunning { process.terminate() } }
-        let deadline = ContinuousClock.now + .seconds(timeout)
-        while process.isRunning && ContinuousClock.now < deadline {
-            try await Task.sleep(for: .milliseconds(150))
+        defer {
+            if process.isRunning {
+                process.terminate()
+                Task {
+                    try? await Task.sleep(for: .seconds(2))
+                    if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+                }
+            }
         }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask { for await _ in exit {} }
+            group.addTask {
+                try await Task.sleep(for: .seconds(timeout))
+                throw DeskError.response("连接组件响应超时。")
+            }
+            defer { group.cancelAll() }
+            try await group.next()
+        }
+        try Task.checkCancellation()
         guard !process.isRunning else { throw DeskError.response("连接组件响应超时。") }
         let reader = try FileHandle(forReadingFrom: output)
         defer { try? reader.close() }
@@ -53,26 +72,52 @@ public enum ManagedNetwork {
     public static let executable = URL(fileURLWithPath: "/Library/PrivilegedHelperTools/local.deskremote.tailscale")
     public static let socketArgument = "--socket=/Library/Application Support/DeskRemoteNetwork/socket/tailscaled.sock"
 
-    public static func connect(api: DeskAPI, role: NetworkRole) async throws -> String {
-        guard FileManager.default.isExecutableFile(atPath: executable.path) else {
-            throw DeskError.response("组网服务尚未安装，请运行 Desk Remote 通用安装包。")
+    /// Require the direct-only build on both ends of the private control socket. An updated CLI alone
+    /// cannot guarantee that an older running daemon will reject relay traffic.
+    static func supportsDirectOnly(_ data: Data) -> Bool {
+        struct Version: Decodable { let long: String; let daemonLong: String }
+        guard let version = try? JSONDecoder().decode(Version.self, from: data) else { return false }
+        return version.long.hasSuffix("-deskremote-direct-only") && version.daemonLong == version.long
+    }
+
+    public static func requireDirectComponents() async throws {
+        guard FileManager.default.isExecutableFile(atPath: executable.path),
+              let (status, data) = try? await cli(executable, ["version", "--daemon", "--json"]), status == 0,
+              supportsDirectOnly(data) else {
+            throw DeskError.response("未检测到新版仅直连组网组件，或后台服务未就绪。请重新运行最新的 Desk Remote 通用安装包。")
         }
+    }
+
+    public static func connect(api: DeskAPI, role: NetworkRole) async throws -> String {
+        try await requireDirectComponents()
         let identity = try await api.networkIdentity(role: role)
+        guard origin(identity.server) != nil, !identity.tag.isEmpty else { throw DeskError.invalidServer }
         guard let status = try await readStatus(executable) else {
             throw DeskError.response("Desk Remote 组网服务未响应，请确认已安装新版通用包。")
         }
         if let address = readyAddress(status, tag: identity.tag) { return address }
-        if status.node?.tags.contains(identity.tag) == true, status.backend == "Stopped" {
+        let tags = status.node?.tags ?? []
+        switch admission(backend: status.backend, tags: tags, expected: identity.tag) {
+        case .restore:
             _ = try await cli(executable, ["up", "--login-server=\(identity.server)", "--accept-dns=false",
                                            "--accept-routes=false", "--timeout=15s"], timeout: 18)
             if let address = readyAddress(try await readStatus(executable), tag: identity.tag) { return address }
             throw DeskError.response("无法恢复此设备的组网，请确认 Desk Remote 组网服务正在运行。")
-        }
-        if status.node?.tags.isEmpty == false || status.backend == "Running" {
+        case .reject:
             throw DeskError.response("Desk Remote 组网服务已连接其他设备身份，请确认当前部署。")
+        case .wait:
+            throw DeskError.response("组网服务正在等待就绪，请稍后重试。")
+        case .reauthorize:
+            // Some expired nodes retain the tag. Never move one to another server or
+            // discard its identity. An existing live mapping must still be refused by the API.
+            let prefs = try await cli(executable, ["debug", "prefs"])
+            guard prefs.0 == 0, sameOrigin(prefs.1, expected: identity.server) else {
+                throw DeskError.response("无法核对旧节点的组网服务地址，已保留本机身份。请检查当前部署。")
+            }
+        case .enroll: break
         }
         let ticket = try await api.networkTicket(role: role)
-        guard ticket.server == identity.server, URL(string: ticket.server)?.scheme == "https" else {
+        guard ticket.server == identity.server, !ticket.key.isEmpty else {
             throw DeskError.response("无法验证入网服务地址。")
         }
         let folder = FileManager.default.temporaryDirectory.appending(path: "desk-enrollment-\(UUID().uuidString)")
@@ -90,14 +135,51 @@ public enum ManagedNetwork {
         throw DeskError.response("组网尚未完成，请检查协调服务是否可达、试点证书是否受信任。")
     }
 
-    /// Measures the path to `address`: `tailscale ping` keeps trying until NAT traversal yields a direct path (or
-    /// gives up), so the last pong says whether the stream will flow peer-to-peer or through a DERP relay.
-    public static func probePath(to address: String) async -> DeskNetworkPath {
-        guard isTailnetIPv4(address), FileManager.default.isExecutableFile(atPath: executable.path),
-              let (_, data) = try? await cli(executable, ["ping", "--c", "8", "--timeout", "2s", address], timeout: 20) else {
-            return DeskNetworkPath(direct: false, relay: nil, latencyMs: nil)
+    enum Admission { case restore, reauthorize, enroll, wait, reject }
+
+    static func admission(backend: String, tags: [String], expected: String) -> Admission {
+        guard !expected.isEmpty, tags.allSatisfy({ $0 == expected }) else { return .reject }
+        if backend == "NeedsLogin" { return tags.isEmpty ? .enroll : .reauthorize }
+        if backend == "Stopped" { return tags.isEmpty ? .enroll : .restore }
+        if backend == "Running" && tags.isEmpty { return .reject }
+        if backend == "NoState" && tags.isEmpty { return .enroll }
+        return .wait
+    }
+
+    private static func origin(_ server: String) -> String? {
+        guard let url = try? DeskAPI(server: server).baseURL, url.scheme == "https",
+              let host = url.host, (1...65535).contains(url.port ?? 443) else { return nil }
+        return "\(host.lowercased()):\(url.port ?? 443)"
+    }
+
+    static func sameOrigin(_ data: Data, expected: String) -> Bool {
+        struct Prefs: Decodable { let ControlURL: String }
+        guard let prefs = try? JSONDecoder().decode(Prefs.self, from: data),
+              let required = origin(expected) else { return false }
+        return origin(prefs.ControlURL) == required
+    }
+
+    /// During setup allow NAT traversal to converge. Subsequent probes accept just one fresh pong.
+    public static func probePath(to address: String, establishing: Bool = false) async -> DeskNetworkPath {
+        let count = establishing ? "5" : "1"
+        let unknown = DeskNetworkPath(direct: false, relay: nil, latencyMs: nil)
+        guard isTailnetIPv4(address), (try? await requireDirectComponents()) != nil else { return unknown }
+        for attempt in 0...6 {
+            guard let result = try? await MacTools.run(executable,
+                [socketArgument, "ping", "--c", count, "--timeout", "2s", address],
+                timeout: establishing ? 12 : 4, includeErrorOutput: true) else { return unknown }
+            let text = String(decoding: result.data, as: UTF8.self)
+            if !awaitingPeer(establishing: establishing, attempt: attempt, status: result.status, output: text) {
+                return DeskNetworkPath.parse(text, target: address, exitStatus: result.status)
+            }
+            do { try await Task.sleep(for: .milliseconds(400)) } catch { return unknown }
         }
-        return DeskNetworkPath.parse(String(decoding: data, as: UTF8.self))
+        return unknown
+    }
+
+    static func awaitingPeer(establishing: Bool, attempt: Int, status: Int32, output: String) -> Bool {
+        establishing && attempt < 6 && status != 0 &&
+            output.trimmingCharacters(in: .whitespacesAndNewlines) == "no matching peer"
     }
 
     private static func cli(_ executable: URL, _ args: [String], timeout: Int = 6) async throws -> (Int32, Data) {
@@ -111,7 +193,8 @@ public enum ManagedNetwork {
     }
 
     private static func readyAddress(_ status: Status?, tag: String) -> String? {
-        guard let status, status.backend == "Running", let node = status.node, node.tags.contains(tag) else { return nil }
+        guard let status, status.backend == "Running", let node = status.node,
+              !node.tags.isEmpty, node.tags.allSatisfy({ $0 == tag }) else { return nil }
         return node.addresses.first(where: isTailnetIPv4)
     }
 

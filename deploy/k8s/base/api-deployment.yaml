@@ -22,6 +22,7 @@ spec:
       labels:
         app.kubernetes.io/name: desk-api
         app.kubernetes.io/part-of: desk-remote
+        desk.remote/session-policy: leases-v1
       annotations:
         prometheus.io/scrape: "true"
         prometheus.io/path: "/metrics"
@@ -44,7 +45,7 @@ spec:
               app.kubernetes.io/name: desk-api
       initContainers:
         - name: migrate
-          image: ghcr.io/dizzy12138/desk-remote-server:1.0.0
+          image: ghcr.io/dizzy12138/desk-remote-server:1.0.1
           imagePullPolicy: IfNotPresent
           args: ["node", "server.mjs", "migrate"]
           envFrom:
@@ -57,7 +58,7 @@ spec:
               drop: ["ALL"]
       containers:
         - name: api
-          image: ghcr.io/dizzy12138/desk-remote-server:1.0.0
+          image: ghcr.io/dizzy12138/desk-remote-server:1.0.1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -71,23 +72,9 @@ spec:
               value: "true"
             - name: DESK_POLICY_DEBOUNCE_MS
               value: "50"
-            - name: DESK_FILE_SPOOL_DIR
-              value: "/spool"
-            # The spool is pod-local: each replica records its own address on spooled files, and a request that
-            # lands on another replica is streamed to this one (authenticated with a key derived from DESK_DATA_KEY,
-            # or DESK_INTERNAL_KEY when set).
-            - name: POD_IP
-              valueFrom:
-                fieldRef:
-                  fieldPath: status.podIP
-            - name: DESK_SPOOL_NODE
-              value: "$(POD_IP):8787"
           envFrom:
             - secretRef:
                 name: desk-secrets
-          volumeMounts:
-            - name: file-spool
-              mountPath: /spool
           resources:
             requests:
               cpu: 200m
@@ -118,10 +105,6 @@ spec:
             preStop:
               exec:
                 command: ["sh", "-c", "sleep 3"]
-      volumes:
-        - name: file-spool
-          emptyDir:
-            sizeLimit: 2Gi
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

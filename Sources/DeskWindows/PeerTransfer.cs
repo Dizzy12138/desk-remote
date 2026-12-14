@@ -9,13 +9,13 @@ using System.Text.Json;
 
 namespace DeskWindows;
 
-// Peer-to-peer session file transfer over the mesh (docs/session-controls-api.md, "点对点文件传输（优先）与服务端中转（兜底）").
+// Peer-to-peer file transfer only. The coordination service never carries file bodies.
 // This file has no Windows dependencies so the protocol code can be unit tested on any platform.
 
 /// <summary>Progress of a file transfer: bytes done of total and the current stage text.</summary>
 internal readonly record struct TransferProgress(long Done, long Total, string Stage);
 
-/// <summary>The host's mesh file port as the controller gets it with the session (<c>p2p</c>); null = relay only.</summary>
+/// <summary>The host's mesh file port as the controller gets it with the session (<c>p2p</c>); null = no transfer.</summary>
 internal sealed record PeerEndpoint(string Address, int Port, string Token);
 
 /// <summary>Host snapshot <c>activeSession.transfer</c>: the per-session token and the organization's size limit.</summary>
@@ -29,7 +29,7 @@ internal sealed record PeerOffer(string Lease, string FileId, string Path, strin
 
 /// <summary>
 /// The direct path failed for good (not reachable, retries exhausted, or the peer refused the request): the caller
-/// falls back to the server relay.
+/// reports the failure without uploading any bytes to the server.
 /// </summary>
 internal sealed class PeerTransferException(string message, int statusCode = 0, Exception? inner = null)
     : InvalidOperationException(message, inner)
@@ -306,12 +306,12 @@ internal sealed class HttpBodyStream : Stream
 /// Host side: a minimal HTTP/1.1 server on the mesh address, TCP port 47900 (raw <see cref="TcpListener"/>, so it needs
 /// no HTTP.sys URL reservation and runs the same under LocalSystem and in the signed-in user's tray app). One request
 /// per connection. Uploads land in <c>&lt;receive dir&gt;\.desk-partial\&lt;lease&gt;.&lt;fileId&gt;.part</c> so an
-/// interrupted transfer can resume (also across a restart of this process) and are moved next to relayed files once
+/// interrupted transfer can resume (also across a restart of this process) and are moved to the final destination once
 /// their SHA-256 matches.
 /// </summary>
 internal sealed class PeerFileServer : IDisposable
 {
-    private sealed record SessionState(string Lease, SessionTransfer? Transfer);
+    private sealed record SessionState(string Lease, SessionTransfer? Transfer, string? Address);
 
     private sealed class Incoming(string lease, long size, string sha256)
     {
@@ -332,6 +332,7 @@ internal sealed class PeerFileServer : IDisposable
     private readonly Func<PeerReceivedFile, Task> onReceived;
     private readonly int port;
     private readonly bool meshOnly;
+    private readonly Func<string, Task<bool>>? directPath;
     private readonly object gate = new();
     private readonly SemaphoreSlim connections = new(MaxConnections, MaxConnections);
     private readonly ConcurrentDictionary<string, PeerOffer> offers = new(StringComparer.Ordinal);
@@ -339,21 +340,25 @@ internal sealed class PeerFileServer : IDisposable
     // Uploads finished in this session: a retry whose response was lost gets "complete" instead of a second copy.
     private readonly ConcurrentDictionary<string, (string Lease, long Size, string Sha256)> completed = new(StringComparer.Ordinal);
     private readonly object sessionGate = new();
+    // Includes the idle period. A socket accepted before approval cannot be
+    // promoted to a later lease by finishing its HTTP headers after approval.
+    private CancellationTokenSource sessionLifetime = new();
     private bool sessionSeen;
     private TcpListener? listener;
     private CancellationTokenSource? acceptCts;
     private string? boundAddress;
     private string? lastBindError;
     private volatile SessionState? session;
-    private bool disposed;
+    private volatile bool disposed;
 
-    /// <param name="receiveDirectory">Where received files are saved (same place as relayed files); created by the caller.</param>
+    /// <param name="receiveDirectory">Where received files are saved; created by the caller.</param>
     /// <param name="targetPath">Picks a free file name in a directory (<c>DeskClient.AvailableFilePath</c>).</param>
     /// <param name="onReceived">Called after a verified file was saved, to report <c>delivered</c> and notify the user.</param>
     /// <param name="port">Listening port; tests pass 0 for an ephemeral one.</param>
     /// <param name="meshOnly">Refuse connections from outside the mesh ranges; tests on loopback turn it off.</param>
     internal PeerFileServer(Func<string> receiveDirectory, Func<string, string?, string> targetPath, Action<string> log,
-        Func<PeerReceivedFile, Task> onReceived, int port = PeerProtocol.Port, bool meshOnly = true)
+        Func<PeerReceivedFile, Task> onReceived, int port = PeerProtocol.Port, bool meshOnly = true,
+        Func<string, Task<bool>>? directPath = null)
     {
         this.receiveDirectory = receiveDirectory;
         this.targetPath = targetPath;
@@ -361,6 +366,7 @@ internal sealed class PeerFileServer : IDisposable
         this.onReceived = onReceived;
         this.port = port;
         this.meshOnly = meshOnly;
+        this.directPath = directPath;
     }
 
     internal bool Listening
@@ -437,29 +443,44 @@ internal sealed class PeerFileServer : IDisposable
     /// Current session from the host snapshot. When the session ends or changes, offers are withdrawn, uploads in
     /// progress are cancelled and unfinished <c>.part</c> files of other sessions are deleted.
     /// </summary>
-    internal void UpdateSession(string? lease, SessionTransfer? transfer)
+    internal void UpdateSession(string? lease, SessionTransfer? transfer, string? controllerAddress = null)
     {
         lock (sessionGate)
         {
+            if (disposed) return;
             var previous = session;
-            session = lease is null ? null : new SessionState(lease, transfer);
-            // The first snapshot after start also removes leftovers of sessions that ended while this process was down.
-            if (sessionSeen && previous?.Lease == lease) return;
+            if (lease is null) controllerAddress = null;
+            // A mesh session with no verified source address must never authorize file bodies.
+            if (lease is null || (meshOnly && (!IPAddress.TryParse(controllerAddress, out var address) ||
+                !PeerProtocol.IsMeshAddress(address)))) transfer = null;
+            if (sessionSeen && previous?.Lease == lease && previous?.Transfer == transfer &&
+                previous?.Address == controllerAddress) return;
+            session = lease is null ? null : new SessionState(lease, transfer, controllerAddress);
+            // Any policy change or address/token rotation cancels both GET and PUT requests already in flight.
+            CancelQuietly(sessionLifetime);
+            sessionLifetime.Dispose();
+            sessionLifetime = new CancellationTokenSource();
             sessionSeen = true;
-            Cleanup(lease);
+            Cleanup(previous?.Lease == lease ? null : lease);
         }
     }
 
     internal string? ActiveLease => session?.Lease;
+    internal int ActiveConnections { get { lock (sessionGate) return MaxConnections - connections.CurrentCount; } }
 
     /// <summary>True when the current session allows direct transfer and the port is open (the host may offer files).</summary>
     internal bool CanOffer(string lease) => Listening && session is { Transfer: not null } current && current.Lease == lease;
 
     internal PeerOffer Offer(string lease, string path, string name, long size, string sha256, DateTime lastWriteUtc)
     {
-        var offer = new PeerOffer(lease, Guid.NewGuid().ToString("D"), path, name, size, sha256.ToLowerInvariant(), lastWriteUtc);
-        offers[offer.FileId] = offer;
-        return offer;
+        lock (sessionGate)
+        {
+            if (disposed || session is not { Transfer: not null } current || current.Lease != lease)
+                throw new InvalidOperationException("会话已结束或不允许文件传输。");
+            var offer = new PeerOffer(lease, Guid.NewGuid().ToString("D"), path, name, size, sha256.ToLowerInvariant(), lastWriteUtc);
+            offers[offer.FileId] = offer;
+            return offer;
+        }
     }
 
     internal void Withdraw(string fileId) => offers.TryRemove(fileId, out _);
@@ -548,19 +569,47 @@ internal sealed class PeerFileServer : IDisposable
                 try { await Task.Delay(500, token); } catch (OperationCanceledException) { return; }
                 continue;
             }
-            if (!connections.Wait(0))
+            CancellationTokenSource lifetime;
+            SessionState? accepted;
+            lock (sessionGate)
             {
-                connection.Dispose();
-                continue;
+                if (disposed || token.IsCancellationRequested)
+                {
+                    connection.Dispose();
+                    return;
+                }
+                if (!connections.Wait(0))
+                {
+                    connection.Dispose();
+                    continue;
+                }
+                accepted = session;
+                lifetime = CancellationTokenSource.CreateLinkedTokenSource(token, sessionLifetime.Token);
             }
+            var socket = connection.Client;
+            // Discard queued response bytes as well as cancelling pending reads.
+            // A normal FIN can keep sending data when the route becomes reachable again.
+            void Abort()
+            {
+                try { socket.LingerState = new LingerOption(true, 0); }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+                try { socket.Close(0); }
+                catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
+            }
+            var abort = lifetime.Token.Register(Abort);
             _ = Task.Run(async () =>
             {
-                try { await HandleConnection(connection, token); }
+                try { await HandleConnection(connection, accepted, lifetime.Token); }
                 catch (Exception error) when (error is IOException or SocketException or OperationCanceledException
                     or ObjectDisposedException or InvalidDataException) { }
                 catch (Exception error) { log($"P2P request failed: {error.GetType().Name}: {error.Message}"); }
                 finally
                 {
+                    // WriteAsync may complete cancellation before the abort callback is dispatched.
+                    // Even if Dispose unregisters it, never fall back to a graceful FIN on revocation.
+                    abort.Dispose();
+                    if (lifetime.IsCancellationRequested) Abort();
+                    lifetime.Dispose();
                     connection.Dispose();
                     connections.Release();
                 }
@@ -568,12 +617,15 @@ internal sealed class PeerFileServer : IDisposable
         }
     }
 
-    private async Task HandleConnection(TcpClient connection, CancellationToken token)
+    private async Task HandleConnection(TcpClient connection, SessionState? accepted, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
         if (connection.Client.RemoteEndPoint is not IPEndPoint remote || (meshOnly && !PeerProtocol.IsMeshAddress(remote.Address)))
             return;
         connection.NoDelay = true;
-        await using var network = connection.GetStream();
+        // TcpClient.GetStream owns its socket. A cancelled write must not dispose it
+        // gracefully before the session owner has had a chance to discard the send queue.
+        await using var network = new NetworkStream(connection.Client, ownsSocket: false);
         // Reads go through the buffer; responses are written to the socket stream directly (a BufferedStream cannot
         // switch to writing while unread request bytes sit in its buffer).
         await using var reader = new BufferedStream(network, 1 << 16);
@@ -594,12 +646,14 @@ internal sealed class PeerFileServer : IDisposable
             await exchange.Json(400, new { code = "BAD_REQUEST" }, token);
             return;
         }
-        await Dispatch(request, exchange, token);
+        token.ThrowIfCancellationRequested();
+        if (!ReferenceEquals(session, accepted)) return;
+        await Dispatch(request, exchange, remote.Address.ToString(), accepted, token);
     }
 
-    private async Task Dispatch(PeerProtocol.Request request, Exchange exchange, CancellationToken token)
+    private async Task Dispatch(PeerProtocol.Request request, Exchange exchange, string address, SessionState? current,
+        CancellationToken token)
     {
-        var current = session;
         if (current?.Transfer is not { } transfer)
         {
             await exchange.Json(403, new { code = "P2P_UNAVAILABLE", message = "当前没有允许直连传输的会话" }, token);
@@ -610,6 +664,15 @@ internal sealed class PeerFileServer : IDisposable
             await exchange.Json(401, new { code = "P2P_TOKEN_INVALID", message = "直连凭据无效" }, token);
             return;
         }
+        // Authenticate before probing. Revocation during the probe must invalidate the request.
+        if ((current.Address is not null && current.Address != address) ||
+            (meshOnly && directPath is null) || (directPath is not null && !await directPath(address)) ||
+            !ReferenceEquals(session, current))
+        {
+            await exchange.Json(403, new { code = "DIRECT_REQUIRED", message = "无法确认直连或会话已变更" }, token);
+            return;
+        }
+        token.ThrowIfCancellationRequested();
         if (request.Path == PeerProtocol.PingPath)
         {
             if (request.Method is "GET" or "HEAD") await exchange.Json(200, new { ok = true }, token, headOnly: request.Method == "HEAD");
@@ -687,8 +750,13 @@ internal sealed class PeerFileServer : IDisposable
             return;
         }
 
-        var state = incoming.AddOrUpdate(fileId, _ => new Incoming(lease, size, sha!),
-            (_, existing) => existing.Lease == lease ? existing : new Incoming(lease, size, sha!));
+        Incoming state;
+        lock (sessionGate)
+        {
+            token.ThrowIfCancellationRequested();
+            state = incoming.AddOrUpdate(fileId, _ => new Incoming(lease, size, sha!),
+                (_, existing) => existing.Lease == lease ? existing : new Incoming(lease, size, sha!));
+        }
         // A retry after a dropped connection can arrive while the old handler still waits for bytes: take over.
         CancelQuietly(state.Active);
         if (!await state.Gate.WaitAsync(TimeSpan.FromSeconds(10), token))
@@ -732,8 +800,14 @@ internal sealed class PeerFileServer : IDisposable
             byte[] buffer = new byte[1 << 16];
             try
             {
-                await using var output = new FileStream(part, FileMode.OpenOrCreate, FileAccess.Write,
-                    FileShare.Read | FileShare.Delete, 1 << 16, useAsync: true);
+                FileStream staging;
+                lock (sessionGate)
+                {
+                    transferCts.Token.ThrowIfCancellationRequested();
+                    staging = new FileStream(part, FileMode.OpenOrCreate, FileAccess.Write,
+                        FileShare.Read | FileShare.Delete, 1 << 16, useAsync: true);
+                }
+                await using var output = staging;
                 output.Position = received;
                 output.SetLength(received);
                 while (true)
@@ -771,17 +845,29 @@ internal sealed class PeerFileServer : IDisposable
             }
             exchange.BodyFinished = true;
 
-            string actual = await PeerProtocol.HashFileAsync(part, token);
+            string actual = await PeerProtocol.HashFileAsync(part, transferCts.Token);
+            string saved;
+            lock (sessionGate)
+            {
+                // Never publish a file or remove another session's state after revocation.
+                transferCts.Token.ThrowIfCancellationRequested();
+                if (actual != sha)
+                {
+                    TryDelete(part);
+                    saved = string.Empty;
+                }
+                else
+                {
+                    saved = MoveIntoPlace(part, name);
+                    completed[fileId] = (lease, size, actual);
+                }
+                incoming.TryRemove(fileId, out _);
+            }
             if (actual != sha)
             {
-                TryDelete(part);
-                incoming.TryRemove(fileId, out _);
                 await exchange.Json(422, new { code = "SHA256_MISMATCH", message = "文件 SHA-256 校验不一致" }, token);
                 return;
             }
-            string saved = MoveIntoPlace(part, name);
-            incoming.TryRemove(fileId, out _);
-            completed[fileId] = (lease, size, actual);
             await exchange.Json(200, new { complete = true, sha256 = actual }, token);
             _ = NotifyReceived(new PeerReceivedFile(lease, fileId, Path.GetFileName(saved), size, actual, saved));
         }
@@ -888,6 +974,12 @@ internal sealed class PeerFileServer : IDisposable
             disposed = true;
             StopCore();
         }
+        lock (sessionGate)
+        {
+            CancelQuietly(sessionLifetime);
+            sessionLifetime.Dispose();
+            session = null;
+        }
         foreach (var state in incoming.Values) CancelQuietly(state.Active);
     }
 
@@ -973,7 +1065,7 @@ internal sealed class PeerFileServer : IDisposable
 /// <summary>
 /// Controller side of the direct path: probe, resumable upload (HEAD for the offset, PUT from there) and resumable
 /// download (Range into a <c>.part</c> file, SHA-256 verified before the rename). Anything that cannot be finished
-/// within the retry budget throws <see cref="PeerTransferException"/> so the caller can use the relay instead.
+/// within the retry budget throws <see cref="PeerTransferException"/> so the caller can offer a manual retry.
 /// </summary>
 internal sealed class PeerTransferClient
 {
@@ -1013,7 +1105,7 @@ internal sealed class PeerTransferClient
         !token.IsCancellationRequested && error is HttpRequestException or IOException or TimeoutException
             or OperationCanceledException or SocketException;
 
-    /// <summary><c>GET /v1/p2p/ping</c> with a 2 s budget; false means "use the relay".</summary>
+    /// <summary><c>GET /v1/p2p/ping</c> with a 2 s budget; false means the transfer must stop.</summary>
     internal async Task<bool> Ping(PeerEndpoint endpoint, CancellationToken token)
     {
         try

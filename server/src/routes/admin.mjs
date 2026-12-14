@@ -48,9 +48,9 @@ export default async function adminRoutes(app) {
     const org = await one(db, `
       SELECT id, name, slug, plan, device_limit AS "deviceLimit", allow_external_assistance AS "allowExternalAssistance",
              require_totp AS "requireTotp", require_host_consent AS "requireHostConsent",
-             allow_clipboard AS "allowClipboard", allow_file_transfer AS "allowFileTransfer",
-             max_file_transfer_mb AS "maxFileTransferMb", allow_privacy_screen AS "allowPrivacyScreen",
-             allow_remote_lock AS "allowRemoteLock",
+             FALSE AS "allowClipboard", allow_file_transfer AS "allowFileTransfer",
+             max_file_transfer_mb AS "maxFileTransferMb", FALSE AS "allowPrivacyScreen",
+             FALSE AS "allowRemoteLock",
              (SELECT COUNT(*)::int FROM devices WHERE org_id = $1) AS "deviceCount"
       FROM organizations WHERE id = $1
     `, [context.orgId]);
@@ -68,11 +68,11 @@ export default async function adminRoutes(app) {
           allowExternalAssistance: { type: 'boolean' },
           requireTotp: { type: 'boolean' },
           requireHostConsent: { type: 'boolean' },
-          allowClipboard: { type: 'boolean' },
+          allowClipboard: { type: 'boolean', deprecated: true, description: 'Clipboard relay is disabled. Only false is supported.' },
           allowFileTransfer: { type: 'boolean' },
           maxFileTransferMb: { type: 'integer', minimum: 1, maximum: 102_400 },
-          allowPrivacyScreen: { type: 'boolean' },
-          allowRemoteLock: { type: 'boolean' },
+          allowPrivacyScreen: { type: 'boolean', deprecated: true, description: 'Unavailable. Only false is supported.' },
+          allowRemoteLock: { type: 'boolean', deprecated: true, description: 'Unavailable. Only false is supported.' },
         },
       },
     },
@@ -82,6 +82,9 @@ export default async function adminRoutes(app) {
       name, allowExternalAssistance, requireTotp, requireHostConsent,
       allowClipboard, allowFileTransfer, maxFileTransferMb, allowPrivacyScreen, allowRemoteLock,
     } = request.body;
+    if (allowPrivacyScreen) throw issue(403, 'PRIVACY_SCREEN_DISABLED', '当前版本暂不支持隐私屏和屏蔽本地键鼠');
+    if (allowRemoteLock) throw issue(403, 'REMOTE_LOCK_DISABLED', '当前版本暂不支持远程锁屏或断开后锁屏');
+    if (allowClipboard) throw issue(410, 'RELAY_DISABLED', '服务器不支持剪贴板中转');
     if (name !== undefined && !validName(name)) throw issue(400, 'INVALID_REQUEST', '请输入有效的组织名称');
     await transaction(db, async client => {
       await client.query(`
@@ -277,8 +280,8 @@ export default async function adminRoutes(app) {
         targetType: 'controller', targetId: id, detail: { disabled, deviceIDs: unique } });
       return [...dropped, ...stale];
     });
-    await app.desk.publishPolicy();
     await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
+    await app.desk.publishPolicy();
     return { ok: true };
   });
 
@@ -300,8 +303,8 @@ export default async function adminRoutes(app) {
       const standalone = await client.query('SELECT 1 FROM deployment_devices WHERE device_id = $1', [id]).then(result => !result.rowCount);
       return { removed: standalone, leases: affected, shard: org?.network_shard ?? 'default' };
     });
-    await app.desk.publishPolicy(shard);
     await notifyLeasesRevoked(app.desk.bus, leases, request.log);
+    await app.desk.publishPolicy(shard);
     // A deployed machine shares its network node with its host identity, which remains.
     if (removed && app.desk.network) await removeNetworkNodes(app, shard, nodeTag('controller', id));
     return { ok: true };
@@ -335,11 +338,11 @@ export default async function adminRoutes(app) {
         targetType: 'device', targetId: id, detail: { disabled } });
       return { leases: affected, shard: org?.network_shard ?? 'default' };
     });
-    await app.desk.publishPolicy(shard);
     if (disabled) {
       await app.desk.bus?.emit(`host:${id}`, { type: 'device-disabled' });
       for (const lease of leases) await app.desk.bus?.emit(`lease:${lease.id}`, { type: 'revoked' });
     }
+    await app.desk.publishPolicy(shard);
     return { ok: true };
   });
 
@@ -367,12 +370,12 @@ export default async function adminRoutes(app) {
         targetType: 'device', targetId: id, detail: { name: device.name, deployedController: Boolean(deployed) } });
       return { leases: affected, shard: org?.network_shard ?? 'default' };
     });
-    await app.desk.publishPolicy(shard);
     await app.desk.bus?.emit(`host:${id}`, { type: 'device-deleted' });
     await notifyLeasesRevoked(app.desk.bus, leases.filter(lease => lease.device_id !== id), request.log);
     for (const lease of leases.filter(item => item.device_id === id)) {
       await app.desk.bus?.emit(`lease:${lease.id}`, { type: 'revoked' });
     }
+    await app.desk.publishPolicy(shard);
     if (app.desk.network) await removeNetworkNodes(app, shard, nodeTag('host', id));
     return { ok: true };
   });

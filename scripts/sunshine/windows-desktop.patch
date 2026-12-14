@@ -1,0 +1,81 @@
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -288,7 +288,11 @@
+   }
+ 
+ #ifdef _WIN32
+-  config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
++  // Desk desktop sessions explicitly disable controller input. Do not
++  // initialize optional gamepad driver selection for those sessions.
++  if (config::input.controller) {
++    config::select_all_gamepad_drivers_if_licensed(lvh::get_license_status().license.licensed());
++  }
+ #endif
+ 
+   // Adding guard here first as it also performs recovery after crash,
+@@ -458,6 +462,18 @@
+     BOOST_LOG(warning) << "No gamepad input is available"sv;
+   }
+ 
++#ifdef _WIN32
++  // Establish the DXGI generation BEFORE the real probe. IsCurrent() must
++  // catch hotplug/driver changes during or after it. Keep the upstream
++  // first-session retry during boot, in services and on remote desktops.
++  DWORD desk_session = 0;
++  if (!config::input.controller && GetTickCount64() >= 120000 && !GetSystemMetrics(SM_REMOTESESSION) &&
++      GetSystemMetrics(SM_CMONITORS) == 1 && ProcessIdToSessionId(GetCurrentProcessId(), &desk_session) &&
++      desk_session != 0 && desk_session == WTSGetActiveConsoleSessionId()) {
++    (void) platf::needs_encoder_reenumeration();
++  }
++#endif
++
+   if (video::probe_encoders()) {
+     BOOST_LOG(error) << "Video failed to find working encoder"sv;
+   }
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -3179,11 +3179,11 @@
+       auto test_yuv444 = [&](auto &flag_map, auto video_format) {
+         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 1, video_format, 0, 1, 0};
+ 
+-        reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
+-        if (!disp) {
++        if (!flag_map[encoder_t::PASSED]) {
+           return;
+         }
+-        if (!flag_map[encoder_t::PASSED]) {
++        reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
++        if (!disp) {
+           return;
+         }
+ 
+@@ -3199,11 +3199,11 @@
+       auto test_yuv420_hdr = [&](auto &flag_map, auto video_format) {
+         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 0, 0};
+ 
+-        reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
+-        if (!disp) {
++        if (!flag_map[encoder_t::PASSED]) {
+           return;
+         }
+-        if (!flag_map[encoder_t::PASSED]) {
++        reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
++        if (!disp) {
+           return;
+         }
+ 
+@@ -3219,11 +3219,11 @@
+       auto test_yuv444_hdr = [&](auto &flag_map, auto video_format) {
+         const config_t config = {1920, 1080, 60, 6000, 1000, 1, 0, 3, video_format, 1, 1, 0};
+ 
+-        reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
+-        if (!disp) {
++        if (!flag_map[encoder_t::PASSED]) {
+           return;
+         }
+-        if (!flag_map[encoder_t::PASSED]) {
++        reset_display(disp, encoder.platform_formats->dev_type, output_name, config);
++        if (!disp) {
+           return;
+         }
+ 

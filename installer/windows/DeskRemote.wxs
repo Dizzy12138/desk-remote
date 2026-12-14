@@ -9,6 +9,7 @@
     Compressed="yes">
 
     <MajorUpgrade
+      AllowSameVersionUpgrades="yes"
       DowngradeErrorMessage="已安装更新版本的 Desk Remote，无法降级安装。"
       Schedule="afterInstallInitialize" />
 
@@ -21,9 +22,61 @@
     <Property Id="SERVER" Secure="yes" />
     <!-- Hidden keeps the ticket out of verbose MSI logs; the service deletes the stored value after enrolling. -->
     <Property Id="TICKET" Secure="yes" Hidden="yes" />
-    <Property Id="MODE" Value="deploy" Secure="yes" />
+    <Property Id="MODE" Secure="yes" />
     <Property Id="UPDATEURL" Secure="yes" />
-    <Property Id="DISABLEAUTOUPDATE" Value="0" Secure="yes" />
+    <Property Id="DISABLEAUTOUPDATE" Secure="yes" />
+    <Property Id="UNATTENDED" Value="0" Secure="yes" />
+    <Property Id="EXE_INSTALL" Secure="yes">
+      <RegistrySearch Id="FindExe" Root="HKLM" Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\DeskRemote"
+                      Name="InstallLocation" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="OLD_NETWORK" Secure="yes">
+      <RegistrySearch Id="FindNetwork" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\DeskRemoteNetwork"
+                      Name="ImagePath" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="OLD_HOST" Secure="yes">
+      <RegistrySearch Id="FindHost" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\DeskRemoteHost"
+                      Name="ImagePath" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="OLD_HOST_START" Secure="yes">
+      <RegistrySearch Id="FindHostStart" Root="HKLM" Key="SYSTEM\CurrentControlSet\Services\DeskRemoteHost"
+                      Name="Start" Type="raw" Bitness="always64" />
+    </Property>
+
+    <!-- Read policy before MajorUpgrade removes the previous registry
+         component. Explicit installer properties win. Never carry tickets
+         over, or bind a newly supplied ticket to an old server by default. -->
+    <Property Id="OLD_SERVER" Secure="yes">
+      <RegistrySearch Id="FindPreviousServer" Root="HKLM" Key="SOFTWARE\DeskRemote"
+                      Name="Server" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="OLD_MODE" Secure="yes">
+      <RegistrySearch Id="FindPreviousMode" Root="HKLM" Key="SOFTWARE\DeskRemote"
+                      Name="Mode" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="OLD_UPDATE_URL" Secure="yes">
+      <RegistrySearch Id="FindPreviousUpdateUrl" Root="HKLM" Key="SOFTWARE\DeskRemote"
+                      Name="UpdateUrl" Type="raw" Bitness="always64" />
+    </Property>
+    <Property Id="OLD_DISABLE_UPDATE" Secure="yes">
+      <RegistrySearch Id="FindPreviousUpdatePolicy" Root="HKLM" Key="SOFTWARE\DeskRemote"
+                      Name="DisableAutoUpdate" Type="raw" Bitness="always64" />
+    </Property>
+    <SetProperty Id="SERVER" Value="[OLD_SERVER]" After="AppSearch" Sequence="execute"
+                 Condition="NOT SERVER AND NOT TICKET AND OLD_SERVER" />
+    <SetProperty Id="MODE" Action="RestorePreviousMode" Value="[OLD_MODE]" After="AppSearch" Sequence="execute"
+                 Condition="NOT MODE AND NOT TICKET AND OLD_MODE" />
+    <SetProperty Id="MODE" Action="DefaultDeploymentMode" Value="deploy" After="RestorePreviousMode" Sequence="execute"
+                 Condition="NOT MODE" />
+    <SetProperty Id="UPDATEURL" Value="[OLD_UPDATE_URL]" After="AppSearch" Sequence="execute"
+                 Condition="NOT UPDATEURL AND OLD_UPDATE_URL" />
+    <SetProperty Id="DISABLEAUTOUPDATE" Action="RestoreUpdatePolicy" Value="1" After="AppSearch" Sequence="execute"
+                 Condition="NOT DISABLEAUTOUPDATE AND OLD_DISABLE_UPDATE=&quot;#1&quot;" />
+    <SetProperty Id="DISABLEAUTOUPDATE" Action="DefaultUpdatePolicy" Value="0" After="RestoreUpdatePolicy" Sequence="execute"
+                 Condition="NOT DISABLEAUTOUPDATE" />
+    <Launch Condition="Installed OR NOT EXE_INSTALL" Message="请先卸载 Desk Remote 标准版后再使用企业 MSI。设备身份会保留。" />
+    <Launch Condition="Installed OR NOT TICKET OR SERVER" Message="指定部署票据时必须同时指定 HTTPS 服务地址。" />
+    <Launch Condition="NOT TICKET OR NOT (MODE~=&quot;controller&quot;)" Message="控制端请使用个人登录或登记链接，不要将控制端票据写入全机配置。" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Desk Remote">
@@ -58,36 +111,11 @@
           <RegistryValue Key="shell\open\command" Type="string" Value="&quot;[INSTALLFOLDER]Desk Remote.exe&quot; &quot;%1&quot;" />
         </RegistryKey>
 
-        <!-- Auto-launch tray client at user sign-in -->
-        <RegistryValue
-          Root="HKLM"
-          Key="SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
-          Name="DeskRemote"
-          Type="string"
-          Value="&quot;[INSTALLFOLDER]Desk Remote.exe&quot;" />
-
-        <!-- Boot-time LocalSystem unattended host service (supports pre-login, lock screen, and UAC prompts) -->
-        <ServiceInstall
-          Id="InstallUnattendedHostService"
-          Name="DeskRemoteHost"
-          DisplayName="Desk Remote Unattended Host"
-          Description="Provides unattended remote desktop access across Windows login, lock screen, and UAC secure desktop."
-          Arguments="--host-service"
-          Type="ownProcess"
-          Start="auto"
-          Account="LocalSystem"
-          ErrorControl="normal" />
-        <ServiceControl
-          Id="ControlUnattendedHostService"
-          Name="DeskRemoteHost"
-          Start="install"
-          Stop="both"
-          Remove="uninstall"
-          Wait="yes" />
+        <!-- Enabling unattended access is a separate, explicit action. -->
       </Component>
 
       <Component Id="ThirdPartyNotices" Bitness="always64">
-        <File Id="ThirdPartyTxt" Source="$(var.RepoRoot)\scripts\THIRD-PARTY.txt" KeyPath="yes" />
+        <File Id="ThirdPartyTxt" Source="$(var.NetworkDir)\THIRD-PARTY.txt" KeyPath="yes" />
       </Component>
 
       <Component Id="EnterpriseEnrollmentRegistry" Bitness="always64">
@@ -120,9 +148,7 @@
         <File Id="WintunDll" Source="$(var.NetworkDir)\wintun.dll" />
         <File Id="TailscaleLicense" Source="$(var.NetworkDir)\LICENSE" />
         <File Id="WintunLicense" Source="$(var.NetworkDir)\WINTUN-LICENSE.txt" />
-        <!-- Stop the running daemon before its binaries are replaced (upgrade/repair) or removed. Registration and
-             removal of the service itself stay with tailscaled (custom actions below). -->
-        <ServiceControl Id="StopNetworkService" Name="DeskRemoteNetwork" Stop="both" Wait="yes" />
+        <!-- Service ownership is checked by the native maintenance entry point. -->
       </Component>
     </ComponentGroup>
 
@@ -131,30 +157,34 @@
       <Files Directory="MOONLIGHTFOLDER" Include="$(var.StageDir)\Moonlight\**" />
     </ComponentGroup>
 
-    <!-- Configure DeskRemoteNetwork daemon. Registration is skipped when the service already exists (repair, major
-         upgrade): tailscaled refuses to install-system-daemon over an existing service, which would fail and roll back
-         the whole upgrade. Braces are escaped as [\{] [\}] because ExeCommand is an MSI Formatted string, where a
-         {...} group containing a [PROPERTY] would otherwise lose its braces. -->
-    <!-- Configure DeskRemoteNetwork daemon and tailnet-scoped (100.64.0.0/10) firewall rules at MSI install time -->
-    <CustomAction
-      Id="ConfigureNetworkAndFirewall"
-      Directory="INSTALLFOLDER"
-      Execute="deferred"
-      Impersonate="no"
-      Return="check"
-      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;if (-not (Get-Service DeskRemoteNetwork -ErrorAction SilentlyContinue)) [\{] &amp; '[NETWORKFOLDER]tailscaled.exe' install-system-daemon; if ($LASTEXITCODE -ne 0) [\{] exit $LASTEXITCODE [\}] [\}]; Start-Service NetSetupSvc -ErrorAction SilentlyContinue; Start-Service DeskRemoteNetwork; $p='[SUNSHINEFOLDER]sunshine.exe'; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP' -ErrorAction SilentlyContinue; New-NetFirewallRule -Name 'DeskRemote.Stream.TCP' -DisplayName 'Desk Remote Streaming TCP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort 47984,47989,48010 | Out-Null; New-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -DisplayName 'Desk Remote Streaming UDP' -Program $p -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 | Out-Null; Remove-NetFirewallRule -Name 'DeskRemote.Files.TCP' -ErrorAction SilentlyContinue; New-NetFirewallRule -Name 'DeskRemote.Files.TCP' -DisplayName 'Desk Remote File Transfer' -Program '[INSTALLFOLDER]Desk Remote.exe' -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort 47900 | Out-Null&quot;" />
-
-    <CustomAction
-      Id="CleanupNetworkAndFirewall"
-      Directory="INSTALLFOLDER"
-      Execute="deferred"
-      Impersonate="no"
-      Return="ignore"
-      ExeCommand="powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command &quot;Stop-Service DeskRemoteNetwork -Force -ErrorAction SilentlyContinue; &amp; '[NETWORKFOLDER]tailscaled.exe' uninstall-system-daemon; Remove-NetFirewallRule -Name 'DeskRemote.Stream.TCP','DeskRemote.Stream.UDP','DeskRemote.Files.TCP' -ErrorAction SilentlyContinue&quot;" />
+    <!-- Use only the installed, signed executable. There is no interpreter or
+         shell expansion of public MSI properties, URLs or ticket material. -->
+    <CustomAction Id="StopOwnedServices" FileRef="DeskRemoteExe" Execute="deferred"
+                  Impersonate="no" Return="check" ExeCommand="--desk-msi-stop" />
+    <CustomAction Id="ConfigureNetworkAndFirewall" FileRef="DeskRemoteExe" Execute="deferred"
+                  Impersonate="no" Return="check" ExeCommand="--desk-msi-configure" />
+    <CustomAction Id="EnableManagedHost" FileRef="DeskRemoteExe" Execute="deferred"
+                  Impersonate="no" Return="check" ExeCommand="--desk-msi-host" />
+    <CustomAction Id="RollbackNewServices" FileRef="DeskRemoteExe" Execute="rollback"
+                  Impersonate="no" Return="ignore" ExeCommand="--desk-msi-cleanup" />
+    <CustomAction Id="CleanupNetworkAndFirewall" FileRef="DeskRemoteExe" Execute="deferred"
+                  Impersonate="no" Return="check" ExeCommand="--desk-msi-cleanup" />
+    <CustomAction Id="CleanupCurrentUserOptIn" FileRef="DeskRemoteExe" Execute="deferred"
+                  Impersonate="yes" Return="ignore" ExeCommand="--desk-msi-user-cleanup" />
 
     <InstallExecuteSequence>
-      <Custom Action="ConfigureNetworkAndFirewall" After="InstallFiles" Condition="NOT Installed OR REINSTALL" />
-      <Custom Action="CleanupNetworkAndFirewall" Before="RemoveFiles" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="StopOwnedServices" Before="RemoveFiles"
+              Condition="Installed AND (REINSTALL OR UPGRADINGPRODUCTCODE)" />
+      <Custom Action="RollbackNewServices" After="WriteRegistryValues"
+              Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT OLD_NETWORK AND NOT OLD_HOST" />
+      <Custom Action="ConfigureNetworkAndFirewall" After="RollbackNewServices"
+              Condition="NOT (REMOVE=&quot;ALL&quot;) AND (NOT Installed OR REINSTALL)" />
+      <Custom Action="EnableManagedHost" After="ConfigureNetworkAndFirewall"
+              Condition="NOT (REMOVE=&quot;ALL&quot;) AND NOT (MODE~=&quot;controller&quot;) AND (UNATTENDED=&quot;1&quot; OR TICKET OR (OLD_HOST AND OLD_HOST_START=&quot;#2&quot;))" />
+      <Custom Action="CleanupNetworkAndFirewall" Before="RemoveFiles"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CleanupCurrentUserOptIn" Before="CleanupNetworkAndFirewall"
+              Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     </InstallExecuteSequence>
 
     <Feature Id="Complete" Title="Desk Remote" Level="1">

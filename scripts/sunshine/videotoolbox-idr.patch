@@ -1,0 +1,61 @@
+--- a/src/video.cpp
++++ b/src/video.cpp
+@@ -8,6 +8,7 @@
+ #include <atomic>
+ #include <bitset>
+ #include <list>
++#include <set>
+ #include <thread>
+ #include <utility>
+ 
+@@ -528,6 +529,7 @@
+       request_idr_frame();
+     }
+ 
++    std::set<int64_t> pending_idrs;  ///< Requested keyframes awaiting asynchronous output, indexed by presentation time.
+     avcodec_ctx_t avcodec_ctx;  ///< FFmpeg codec context owned by the encode session.
+     std::unique_ptr<platf::avcodec_encode_device_t> device;  ///< Platform device used by the FFmpeg hardware encoder.
+ 
+@@ -1839,6 +1841,14 @@
+       BOOST_LOG(error) << "Could not send a frame for encoding: "sv << av_make_error_string(err_str, AV_ERROR_MAX_STRING_SIZE, ret);
+ 
+       return -1;
++    }
++
++    if (frame->flags & AV_FRAME_FLAG_KEY) {
++      session.pending_idrs.insert(frame_nr);
++      if (session.pending_idrs.size() > 64) {
++        BOOST_LOG(error) << "IDR request produced no timed packet for frame "sv << *session.pending_idrs.begin();
++        session.pending_idrs.erase(session.pending_idrs.begin());
++      }
+     }
+ 
+     while (ret >= 0) {
+@@ -1853,12 +1863,24 @@
+       }
+ 
+       if (av_packet->flags & AV_PKT_FLAG_KEY) {
+-        BOOST_LOG(debug) << "Frame "sv << frame_nr << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
++        BOOST_LOG(debug) << "Frame "sv << av_packet->pts << ": IDR Keyframe (AV_FRAME_FLAG_KEY)"sv;
+       }
+ 
+-      if ((frame->flags & AV_FRAME_FLAG_KEY) && !(av_packet->flags & AV_PKT_FLAG_KEY)) {
+-        BOOST_LOG(error) << "Encoder did not produce IDR frame when requested!"sv;
++      // VideoToolbox can return earlier frames after a new IDR request.
++      // Sunshine disables B-frames, so output PTS advances in submission order.
++      auto &pending = session.pending_idrs;
++      if (av_packet->pts == AV_NOPTS_VALUE && !pending.empty()) {
++        BOOST_LOG(warning) << "Missing encoder timestamp while awaiting IDR"sv;
+       }
++      while (!pending.empty() && *pending.begin() <= av_packet->pts) {
++        const auto requested = *pending.begin();
++        pending.erase(pending.begin());
++        if (requested != av_packet->pts || !(av_packet->flags & AV_PKT_FLAG_KEY)) {
++          BOOST_LOG(error) << "Encoder did not produce IDR frame when requested! PTS "sv << requested;
++        } else {
++          BOOST_LOG(debug) << "Confirmed requested IDR at PTS "sv << requested;
++        }
++      }
+ 
+       if (session.inject) {
+         if (session.inject == 1) {

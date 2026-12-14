@@ -73,6 +73,123 @@ public sealed class PeerFileServerTests : IDisposable
 
     private string PartialFolder => Path.Combine(receive, ".desk-partial");
 
+    private static async Task AssertClosed(NetworkStream stream)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        try { Assert.Equal(0, await stream.ReadAsync(new byte[1], timeout.Token)); }
+        catch (IOException) when (!timeout.IsCancellationRequested) { } // abortive socket close
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HeadersCannotBeCompletedUnderAnotherGrant(bool initiallyActive)
+    {
+        if (initiallyActive) StartSession();
+        using var raw = new TcpClient();
+        await raw.ConnectAsync(IPAddress.Loopback, server.LocalPort);
+        var stream = raw.GetStream();
+        await stream.WriteAsync("GET /v1/p2p/ping HTTP/1.1\r\nHost: x\r\n"u8.ToArray());
+        await WaitFor(() => server.ActiveConnections == 1);
+        server.UpdateSession(Guid.NewGuid().ToString("D"), new SessionTransfer("new-token", 10));
+        await AssertClosed(stream);
+        await WaitFor(() => server.ActiveConnections == 0);
+        Assert.True(await client.Ping(Endpoint("new-token"), CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("new-lease")]
+    [InlineData("rotated-key")]
+    [InlineData("disabled")]
+    [InlineData("revoked")]
+    [InlineData("stopped")]
+    public async Task RevocationClosesPartialBodyBeforeAnotherGrant(string action)
+    {
+        StartSession();
+        using var raw = new TcpClient();
+        await raw.ConnectAsync(IPAddress.Loopback, server.LocalPort);
+        var stream = raw.GetStream();
+        string file = Guid.NewGuid().ToString("D");
+        string headers = $"PUT /v1/p2p/files/{file} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {Token}\r\n" +
+            $"X-Desk-File-Name: pending.bin\r\nX-Desk-File-Size: 200000\r\nX-Desk-File-Sha256: {new string('a', 64)}\r\n" +
+            "X-Desk-Offset: 0\r\nContent-Length: 200000\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(headers));
+        await stream.WriteAsync(new byte[70000]);
+        await WaitFor(() => Directory.Exists(PartialFolder) && Directory.EnumerateFiles(PartialFolder, "*.part").Any());
+        StartSession(); // identical heartbeat must preserve the live connection
+        Assert.Equal(1, server.ActiveConnections);
+        switch (action)
+        {
+            case "new-lease": server.UpdateSession(Guid.NewGuid().ToString("D"), new SessionTransfer(Token, 10)); break;
+            case "rotated-key": server.UpdateSession(Lease, new SessionTransfer("different", 10)); break;
+            case "disabled": server.UpdateSession(Lease, null); break;
+            case "revoked": server.UpdateSession(null, null); break;
+            case "stopped": server.Stop(); break;
+        }
+        await AssertClosed(stream);
+        await WaitFor(() => server.ActiveConnections == 0);
+        server.UpdateSession(null, null);
+        Assert.Empty(received);
+        Assert.False(File.Exists(Path.Combine(receive, "pending.bin")));
+        Assert.Empty(Directory.EnumerateFiles(PartialFolder, "*.part"));
+        Assert.Throws<InvalidOperationException>(() =>
+            server.Offer(Lease, "old", "old", 1, new string('a', 64), DateTime.UtcNow));
+    }
+
+    [Fact]
+    public async Task NewGrantCannotResumeAnOldDownloadOnTheSameSocket()
+    {
+        StartSession();
+        const int size = 8 * 1024 * 1024;
+        string source = WriteFile("queued.bin", size, out var sha);
+        var offer = server.Offer(Lease, source, "queued.bin", size, sha, File.GetLastWriteTimeUtc(source));
+        using var raw = new TcpClient { ReceiveBufferSize = 4096 };
+        await raw.ConnectAsync(IPAddress.Loopback, server.LocalPort);
+        var stream = raw.GetStream();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var request = $"GET /v1/p2p/files/{offer.FileId} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {Token}\r\n\r\n";
+        await stream.WriteAsync(Encoding.ASCII.GetBytes(request), timeout.Token);
+        var header = await PeerProtocol.ReadHeadAsync(stream, timeout.Token);
+        Assert.StartsWith("HTTP/1.1 200", header);
+        Assert.Equal(1, server.ActiveConnections);
+        server.UpdateSession(Guid.NewGuid().ToString("D"), new SessionTransfer("replacement", 10));
+        await WaitFor(() => server.ActiveConnections == 0);
+        Assert.False(server.TryGetOffer(offer.FileId, out _));
+        // Keep the grant-revocation deadline independent from draining the kernel's receive queue.
+        // The tiny receive window above deliberately created backpressure before revocation.
+        timeout.Token.ThrowIfCancellationRequested();
+        using var drainDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        // An abortive close can lose its first RST against a full TCP receive window.
+        // After draining queued data, actively retry the old request on this exact socket.
+        // Require EOF/reset within the deadline even when the first RST was not delivered.
+        using var retry = CancellationTokenSource.CreateLinkedTokenSource(drainDeadline.Token);
+        async Task AttemptReuse()
+        {
+            try
+            {
+                await Task.Delay(300, retry.Token);
+                await stream.WriteAsync(Encoding.ASCII.GetBytes(request), retry.Token);
+            }
+            catch (OperationCanceledException) when (retry.IsCancellationRequested) { }
+            catch (IOException) when (!drainDeadline.IsCancellationRequested) { }
+        }
+        var reuse = AttemptReuse();
+        int drained = 0;
+        var buffer = new byte[65536];
+        // Bytes already delivered to the receiver's kernel cannot be recalled.
+        try
+        {
+            int count;
+            while ((count = await stream.ReadAsync(buffer, drainDeadline.Token)) > 0) drained += count;
+        }
+        catch (IOException) when (!drainDeadline.IsCancellationRequested) { }
+        finally { retry.Cancel(); await reuse; }
+        Assert.InRange(drained, 0, size - 1);
+        using var ping = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.False(await client.Ping(Endpoint(), ping.Token));
+        Assert.True(await client.Ping(Endpoint("replacement"), ping.Token));
+    }
+
     [Fact]
     public async Task RefusesWithoutSessionOrWithAWrongToken()
     {

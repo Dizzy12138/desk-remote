@@ -12,6 +12,12 @@
     <RootNamespace>DeskWindows.Tests</RootNamespace>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../HostAuthorization.cs" Link="HostAuthorization.cs" />
+    <Compile Include="../InstallationFiles.cs" Link="InstallationFiles.cs" />
+    <Compile Include="../StreamLifecycle.cs" Link="StreamLifecycle.cs" />
+    <Compile Include="../StreamAdaptation.cs" Link="StreamAdaptation.cs" />
+    <Compile Include="../PairingRetry.cs" Link="PairingRetry.cs" />
+    <Compile Include="../DirectPolicy.cs" Link="DirectPolicy.cs" />
     <Compile Include="../PeerTransfer.cs" Link="PeerTransfer.cs" />
   </ItemGroup>
   <ItemGroup>

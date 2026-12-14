@@ -31,14 +31,6 @@ spec:
       ports:
         - protocol: TCP
           port: 8787
-    # Replica-to-replica forwarding of session file spool requests.
-    - from:
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: desk-api
-      ports:
-        - protocol: TCP
-          port: 8787
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -102,7 +94,7 @@ spec:
           port: 8080
         - protocol: TCP
           port: 9090
-    # Public Tailscale control endpoints via the ingress controller, and the DERP verify-clients sidecar login.
+    # Public Tailscale control endpoints via the ingress controller.
     - from:
         - namespaceSelector:
             matchLabels:
@@ -110,9 +102,6 @@ spec:
           podSelector:
             matchLabels:
               app.kubernetes.io/name: traefik
-        - podSelector:
-            matchLabels:
-              app.kubernetes.io/name: desk-derp
       ports:
         - protocol: TCP
           port: 8080
@@ -120,25 +109,14 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: desk-derp-ingress
+  name: desk-stun-ingress
   namespace: desk-remote
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: desk-derp
+      app.kubernetes.io/name: desk-stun
   policyTypes: ["Ingress"]
   ingress:
-    # DERP over HTTPS is terminated by the ingress controller.
-    - from:
-        - namespaceSelector:
-            matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              app.kubernetes.io/name: traefik
-      ports:
-        - protocol: TCP
-          port: 8443
     # STUN from anywhere (NodePort desk-derp-stun with externalTrafficPolicy: Local keeps client source IPs).
     - ports:
         - protocol: UDP

@@ -1,12 +1,12 @@
 # Desk Remote
 
-独立 Web 后台管理被控 Mac 和多个控制端。Mac 可本地生成设备 ID 并提交注册，控制端登录后只看到分配给自己的 Mac。设计和正式发布验收见 [设计稿](mac-remote-design.md)。
+## 1.0.1 桌面端内测
 
-## 1.0 开发预览
+每个平台只需一份 Desk Remote。Mac 安装 PKG，Windows 安装标准 EXE。控制其他电脑时登录账号，接收连接时选择绑定本机。可从已授权列表连接，或输入对方的 9 位设备码和密码。首次上线前需要让协调服务与 Headscale 支持直连策略，再同步升级两端。
 
-[1.0 产品与技术设计](desk-remote-1.0-design.md)对应的首批功能在 0.6.0 中提供。Mac 和 Windows 首页可以按设备码连接并生成临时协助密码。临时密码有效十分钟，成功创建会话后不能再次使用。已有设备和长期连接密码可继续使用。
+视频、键鼠输入和文件只走两台设备之间的加密直连。服务端负责身份验证、设备映射、授权、配对、状态、连接信令和审计。STUN 只返回请求来源的公网地址和端口。无法打通 UDP 或会话中失去直连时，应用停止连接并提示重试。无 DERP、第三方设备中转、文件中转或服务器剪贴板。隐私屏、屏蔽本地键鼠与远程锁屏在双机验收前关闭。
 
-预览客户端需配合当前源码的管理后台，才能显示详细设备健康状态和生成临时协助密码。Windows 已登记且允许被控时，关闭主窗口会隐藏到通知区域，从托盘菜单可以重新打开或退出。
+[桌面安装、签名和发布验收](docs/desktop-release-1.0.1.md) · [1.0.1 部署和回归清单](docs/direct-only-1.0.1.md) · [桌面设计与验收目标](desk-remote-1.0-design.md) · [接口说明](docs/session-controls-api.md)
 
 ## 启动管理后台
 
@@ -48,8 +48,10 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 | `DESK_PUBLIC_URL` | 对外访问地址，如 `https://desk.example.cn`，用于生成单点登录回调地址与设备登记链接 |
 | `DESK_OIDC_ALLOW_PRIVATE` | 设为 `true` 允许内网身份提供方（仅私有化部署；托管环境要求公网 HTTPS，防止 SSRF） |
 | `DESK_UPDATE_ENABLED` | 是否开启客户端自动更新提示与更新源（默认 `true`，私有化可设 `false`） |
-| `DESK_CLIENT_LATEST_VERSION` / `DESK_CLIENT_MIN_VERSION` | 最新客户端版本与最低兼容版本（默认 `1.0.0` / `0.6.0`；低于最低版本返回 `426 UPGRADE_REQUIRED`） |
-| `DESK_MACOS_DOWNLOAD_URL` / `DESK_WINDOWS_DOWNLOAD_URL` | macOS `.pkg` 与 Windows `.msi` 下载地址；配置后服务端自动提供 Sparkle 2.x 更新源 `/v1/client/appcast.xml` |
+| `DESK_CLIENT_LATEST_VERSION` / `DESK_CLIENT_MIN_VERSION` | 最新桌面客户端版本与最低兼容版本，默认取服务端版本与 `0.6.0`。建议独立指定桌面版本。最低版本不能高于最新版本 |
+| `DESK_MACOS_DOWNLOAD_URL` | macOS `.pkg` 的 HTTPS 地址，配置后服务端提供 Sparkle 更新源 `/v1/client/appcast.xml` |
+| `DESK_WINDOWS_EXE_DOWNLOAD_URL` / `DESK_WINDOWS_MSI_DOWNLOAD_URL` | 单文件安装与企业安装各自的 HTTPS 更新地址，路径分别以 `.exe` 和 `.msi` 结尾 |
+| `DESK_WINDOWS_DOWNLOAD_URL` | 兼容未声明安装格式的旧客户端。新版仅在未配置专用地址且旧地址格式匹配时使用它 |
 | `DESK_SPARKLE_EDDSA_SIGNATURE` / `DESK_MACOS_DOWNLOAD_LENGTH` | 可选，Sparkle 更新包的 EdDSA 签名与字节长度 |
 | `REDIS_URL` / `DESK_REDIS_PREFIX` | 可选，多 Pod 部署时的 Redis 连接串与键前缀（用于跨实例 SSE 实时推送、全集群限流与短缓存；未设置时自动回退进程内内存总线） |
 | `DESK_HEADSCALE_SHARDS` | 可选，多 Headscale 分片 JSON 映射（例如 `'{"default":{"url":"https://mesh1...","apiKey":"..."},"vip":{...}}'`）；单分片部署可继续用 `DESK_HEADSCALE_URL` + `DESK_HEADSCALE_API_KEY` |
@@ -60,7 +62,6 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 | `DESK_BASE_DOMAIN` | 托管主域名（如 `deskremote.cn`），用于自动识别 `<slug>.deskremote.cn` 组织子域及校验自定义域名 |
 | `DESK_BILLING_WEBHOOK_SECRET` | 计费系统回调 `POST /v1/platform/billing/webhooks` 的 HMAC-SHA256 签名密钥 |
 | `DESK_REGION` / `DESK_ICP_NUMBER` / `DESK_PSB_NUMBER` | 区域标识（`cn` / `global`）及中国大陆区页脚自动展示的 ICP 备案号、公安联网备案号 |
-| `DESK_FILE_SPOOL_DIR` | 可选，活跃远控会话文件传输的临时中转目录（会话断开或超时时立即自动销毁） |
 
 > 0.7.0 起服务端改用 PostgreSQL，旧版 `local/desk.sqlite` 数据不会自动迁移，试点设备需重新登记。
 
@@ -83,12 +84,12 @@ curl -sX POST https://desk.example.org/v1/platform/organizations \
 - **平台运营台、账单导出与计费 Webhook**：用 `DESK_ADMIN_KEY` 登录 `/admin#platform` 可可视化调整各组织套餐、配额、到期日、Headscale 分片并一键导出月度账单 CSV（`GET /v1/platform/billing/export`）；租户可在「活动记录」一键导出会话与审计 CSV（防公式注入转义）；外部计费系统通过 HMAC-SHA256 签名的幂等接口 `POST /v1/platform/billing/webhooks` 自动同步续费、升降级与停用。
 - **专属域名、状态页与合规文档**：支持 `<slug>.<DESK_BASE_DOMAIN>` 子域与客户自定义域名自动识别组织与 SSO 入口；公开状态页 `/status` 实时展示当前区域组件健康度与备案信息。开源许可证清单见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)，中国大陆区 ICP / 跨境边界与等保 2.0 技术控制项映射见 [`docs/compliance-cn-icp-mlps.md`](docs/compliance-cn-icp-mlps.md)。
 
-### 无人值守服务、多显示器切换、剪贴板/文件传输 DLP 与移动工作台（H6 · 1.0）
+### 远控、切屏与文件直连
 
-- **Windows 开机无人值守服务（`DeskRemoteHost`）**：MSI 安装包默认安装 `LocalSystem` 系统服务 `DeskRemoteHost`（`Desk Remote.exe --host-service`，单文件 EXE 也可在界面一键启用）。开机未登录前自动接入组网并在当前物理/控制台会话（`winsta0\default`）内拉起画面采集，完整支持**登录界面、锁屏界面与 UAC 权限提升弹窗**远控；用户登录后的托盘程序自动切换为连接确认、一键断开与控制端界面。
+- **Windows 开机无人值守服务**。MSI 默认安装 `DeskRemoteHost` 系统服务，单文件 EXE 可在界面启用。登录前采集、锁屏界面和 UAC 弹窗的远控效果仍需 Windows 真机验收。
 - **多显示器识别与会话内实时切屏**：macOS 与 Windows 被控端自动上报显示器列表（分辨率、主副屏标识），控制端（桌面与移动端）可在会话进行中随时通过 `PATCH /v1/sessions/:id/display` 实时切换远端屏幕。
-- **双向剪贴板同步与 SHA-256 安全文件传输（DLP 策略管控）**：仅限当前活跃会话的参与双方读写剪贴板（`GET/POST /v1/sessions/:id/clipboard`）与流式收发文件（`GET/POST /v1/sessions/:id/files`，强制文件名安全净化、端到端 SHA-256 校验与 `session.file-transfer` 审计留痕，会话结束立即清理中转文件）。组织管理员可在「组织设置」独立开关 `allowClipboard`、`allowFileTransfer` 并配置单文件上限 `maxFileTransferMb`（1–102400 MB，大文件走断点续传）。
-- **移动端远控工作台（`/mobile` PWA）**：手机与平板浏览器打开 `/mobile`（可添加到主屏幕），使用成员账号登录后自动签发个人移动控制端身份（`POST /v1/me/mobile-controller`），支持授权设备直连、9 位设备码连接、远端切屏、双向剪贴板、文件上传下载及一键唤起 Moonlight 画面。
+- **文件直连**。组织允许且会话有效时，两端通过被控设备的组网地址和 TCP 47900 传输文件并校验 SHA-256。未验证对端时终止传输，服务端只记录传输元数据。
+- **移动端工作台**。移动端仍需外部软件，须单独验证兼容性。服务器已关闭剪贴板和文件内容转发。
 
 ### 人员、角色与登录
 
@@ -129,7 +130,7 @@ export DESK_HEADSCALE_URL='https://mesh.example.org'
 export DESK_HEADSCALE_API_KEY="$(cat /path/to/headscale-api.key)"
 ```
 
-Desk Remote 会在该实例发布根据设备分配生成的网络访问规则，现有规则会被覆盖。两端自动申请一次性入网凭据，使用 Tailscale 建立加密连接。网络允许时直连，无法直连时使用 Headscale 配置的 DERP。两台电脑都只需出站连接。建议沿用 Headscale 的默认 Tailscale IPv4 地址段。
+Desk Remote 会在专属 Headscale 实例发布设备访问规则。两端自动申请一次性入网凭据，使用内置网络组件建立加密直连。请使用 1.0.1 的 STUN 地址映射配置，保留默认 IPv4 组网网段，不启用公共或私有 DERP。
 
 ### 多 Pod 高可用、Headscale 分片、监控与异地备份（k3s `cn` / `global`）
 
@@ -138,7 +139,7 @@ Desk Remote 会在该实例发布根据设备分配生成的网络访问规则�
 - **k3s 多 Pod 零停机部署与实机一键引导（`cn` 境内跨境机房物理机 / `global` 海外云主机）**：
   详见实机上线手册 [`docs/production-golive-cn-global.md`](docs/production-golive-cn-global.md)。
   ```sh
-  # 1) 一键生成高强度随机密钥、Headscale 数据库策略与自建 DERP 配置并引导 k3s（cn 区自动启用国内 k3s 镜像源）：
+  # 1) 一键生成高强度随机密钥、Headscale 数据库策略与仅 STUN 地址探测配置并引导 k3s（cn 区自动启用国内 k3s 镜像源）：
   sudo scripts/bootstrap-k3s.sh \
     --region cn \
     --domain cn.deskremote.cn \
@@ -152,11 +153,11 @@ Desk Remote 会在该实例发布根据设备分配生成的网络访问规则�
 
   # （也可仅生成 0600 权限的 Kustomize 生产清单与凭据：node scripts/render-k3s-config.mjs --region cn --domain cn.deskremote.cn）
 
-  # 2) 上线冒烟与多租户高并发压测验收（在隔离临时组织内压测心跳/SSE/切屏/剪贴板/文件传输，结束后自动清理）：
+  # 2) 上线冒烟与多租户高并发压测验收（在隔离临时组织内压测心跳/SSE/切屏/P2P 文件信令，结束后自动清理）：
   set -a && source local/k3s-cn/credentials.env && set +a
   node scripts/loadtest-hosted.mjs --url "$DESK_PUBLIC_URL" --admin-key "$DESK_ADMIN_KEY" --metrics-token "$DESK_METRICS_TOKEN" --devices 100 --sessions 30
   ```
-  包含自建鉴权 DERP（`-verify-clients`）、`RollingUpdate (maxUnavailable: 0)`、`PodDisruptionBudget`、`/healthz` 与 `/readyz`（同时校验 PostgreSQL 与 Redis），Pod Security（`baseline` 强制 / `restricted` 告警）、默认拒绝入站的 `NetworkPolicy`，以及可选的 Kustomize Component `deploy/k8s/components/monitoring`（`PrometheusRule` 告警规则，需集群已安装 Prometheus Operator CRD；告警依赖的 `GET /metrics` 抓取任务需自行在 Prometheus 中配置并携带 `DESK_METRICS_TOKEN`，本仓库不附带抓取配置）。
+  包含独立 STUN 地址探测、`RollingUpdate (maxUnavailable: 0)`、`PodDisruptionBudget`、`/healthz` 与 `/readyz`（同时校验 PostgreSQL 与 Redis），Pod Security（`baseline` 强制 / `restricted` 告警）、默认拒绝入站的 `NetworkPolicy`，以及可选的 Kustomize Component `deploy/k8s/components/monitoring`（`PrometheusRule` 告警规则，需集群已安装 Prometheus Operator CRD；告警依赖的 `GET /metrics` 抓取任务需自行在 Prometheus 中配置并携带 `DESK_METRICS_TOKEN`，本仓库不附带抓取配置）。
 - **加密异地备份与恢复演练**：
   ```sh
   # 生成压缩 + age 公钥加密 + SHA-256 校验的 PostgreSQL 备份（配置 DESK_BACKUP_S3_URI 时自动上传 S3 兼容对象存储；
@@ -170,9 +171,11 @@ Desk Remote 会在该实例发布根据设备分配生成的网络访问规则�
 
 ## 构建通用签名安装包与运行时登记（推荐）
 
-每个平台只构建并签名一份**不含任何服务器地址或票据**的通用安装包，安装后通过**一键登记链接、MDM / MSI 属性或 JSON 文件**注入登记信息，不会破坏公证与数字签名。部署票据默认仅授予被控身份（`hostOnly: true`），控制端按人员账号登录绑定。
+通用包带有默认协调服务地址，不含部署票据。安装后可以通过一键登记链接、MDM、MSI 属性或 JSON 文件指定部署。试点预授权包禁止用于正式分发。
 
 ### 1. 构建与签名
+
+先按[直连部署说明](docs/direct-only-1.0.1.md)构建两个平台的网络组件。正式打包前还要设置 `DESK_SOURCE_CONTACT` 和每个串流组件的源码下载地址与 SHA-256。内测构建设置 `DESK_BUILD_MODE=test`。
 
 **macOS 通用安装包（Developer ID 签名 + Apple 公证）：**
 
@@ -185,25 +188,44 @@ DESK_PKG_OUTPUT="$PWD/local/Desk Remote.pkg" \
 scripts/package-mac.sh
 ```
 
-（本地开发省略上述签名变量时自动使用临时 ad-hoc 签名。）
+缺少开发者签名或公证配置时正式打包会停止。内部测试可显式设置 `DESK_BUILD_MODE=test`，产物带有 TEST 字样。
 
-**Windows 通用安装包（EV 代码签名 + WiX v5 MSI）：**
+**Windows 标准版 EXE 与可选企业版 MSI**
 
 ```sh
-DESK_CERT_SHA1='<EV 证书指纹>' \
-DESK_BUILD_MSI=1 \
+DESK_CERT_SHA1='<证书指纹>' \
+DESK_BUILD_MSI=0 \
 scripts/build-windows.sh
 ```
 
-产出通用单文件 `Desk Remote 0.7.0 Windows x64.exe` 与安装到 `Program Files\Desk Remote` 的企业安装包 `DeskRemote-0.7.0-x64.msi`（安装时自动配置 `DeskRemoteNetwork` 系统服务与组网防火墙规则，普通员工启动无需管理员弹窗）。
+默认只生成标准版单文件 EXE。由 Windows 管理员确认后，安装到 Program Files 并配置专属网络服务。已有标准版可通过“已安装的应用”修复或卸载。仅在需要企业分发时设置 DESK_BUILD_MSI=1，另生成 WiX v5 企业 MSI。不要混用两个安装渠道。
 
-### 2. 三种运行时登记方式
+#### 发布桌面更新
 
-1. **一键登记链接 / 二维码（≤ 3 步）**：在管理后台「设备管理 → 生成登记链接」生成 `deskremote://enroll?server=...&ticket=...&mode=deploy` 链接发给员工；安装客户端后点击链接（或粘贴到客户端），自动完成被控登记。
+先将完成验签的安装包上传到自己的下载站，再在 API 服务或 K3s 渲染环境设置下列变量。示例域名和版本请替换成实际值。普通 Windows 用户沿用 EXE，企业用户沿用 MSI。未分发的格式可省略。
+
+```sh
+export DESK_CLIENT_LATEST_VERSION=1.0.1
+export DESK_MACOS_DOWNLOAD_URL=https://downloads.example.org/DeskRemote-1.0.1.pkg
+export DESK_WINDOWS_EXE_DOWNLOAD_URL=https://downloads.example.org/DeskRemote-1.0.1-x64.exe
+export DESK_WINDOWS_MSI_DOWNLOAD_URL=https://downloads.example.org/DeskRemote-1.0.1-x64.msi
+```
+
+K3s 重复渲染时会沿用保存的更新配置。要移除某个渠道的地址，将相应变量显式设为空字符串再渲染。应用清单后，配置摘要变化会触发 API 滚动更新。直接运行 Node 时需重启 API。
+
+在相同的旧版号下分别查询 `GET /v1/client/version?platform=windows&version=1.0.0&package=exe`、`package=msi` 和 `GET /v1/client/version?platform=macos&version=1.0.0`，核对返回的 `latestVersion`、`downloadUrl`，并实测三种升级路径。旧版 Windows 省略 `package` 时优先返回兼容地址，缺省依次使用 EXE 和 MSI 地址。企业策略 `UpdateUrl` 可单独覆盖更新地址。
+
+新版 Windows 缺少匹配的更新包时不会提示可选升级。关闭更新提示或缺少地址都不会取消最低版本限制。请在所有受支持渠道均已提供可用安装包或企业分发路径后，再提高 `DESK_CLIENT_MIN_VERSION`，以免用户被要求升级却无法取得安装包。
+
+### 2. 日常登录与企业登记
+
+普通用户在接收端点“登录并绑定”，按需允许接收连接。仅控制其他设备可直接登录，无需下载登记文件。以下方式用于受管设备。
+
+1. **一键登记链接 / 二维码（≤ 3 步）**：在管理后台「设备管理 → 生成登记链接」生成 `deskremote://enroll?server=...&ticket=...&mode=deploy` 链接发给员工；安装客户端后点击链接（或粘贴到 Mac 的企业登记窗口），核对管理服务和权限后确认登记。
 2. **企业批量静默部署**：
    - **Windows MSI / 组策略**：
      ```powershell
-     msiexec /i DeskRemote-0.7.0-x64.msi SERVER="https://desk.example.cn" TICKET="<批量票据>" MODE="deploy" /qn
+     msiexec /i DeskRemote-1.0.1-x64.msi SERVER="https://desk.example.cn" TICKET="<批量票据>" MODE="deploy" /qn
      ```
      或写入注册表 `HKLM\SOFTWARE\Policies\DeskRemote`（`Server`、`Ticket`、`Mode`、`UpdateUrl`、`DisableAutoUpdate`）。
    - **macOS MDM**：下发配置描述文件 `com.deskremote`（写入 `/Library/Managed Preferences/com.deskremote.plist` 的 `Server`、`Ticket`、`Mode`、`UpdateURL`、`DisableAutoUpdate`），安装 `.pkg` 时自动完成登记。
@@ -211,55 +233,30 @@ scripts/build-windows.sh
 
 （旧版把单次部署票据打进包内的试点脚本 `scripts/build-preauthorized-mac.sh` 仍保留兼容，正式分发请改用 `scripts/package-mac.sh`。）
 
-普通客户端也保留申请注册和配置导入：
-
-1. 在被控 Mac 打开 `Desk Remote.app`，点「注册本机」。应用使用预设或已保存的管理地址立即提交申请，设备身份由 Mac 生成并保存，申请有效期十分钟。地址错误时可在「高级设置」修改，随后点「重试注册」。
-2. 网页后台会带入审批码。管理员登录后点「查看注册申请」，核对设备名称和 ID，再点「批准注册」。客户端会自动完成注册并设置登录后启动心跳。管理员与被控 Mac 分开时，可把审批码交给管理员在自己的网页后台批准。
-3. Web 后台刷新后可见设备 ID、注册时间、最近心跳和私网地址。如果设备还没加入 Tailscale，会显示「等待组网」。已加入时代理自动读取其 IPv4 地址，地址变化随心跳更新，设备 ID 保持不变。
-
-也可以由管理员在 Web 后台下载一次性配置，然后在 Mac 上点「导入注册配置」。每份配置有效期一小时，可绑定一台 Mac。文件导入支持命令行，局域网试点可显式提供私网 IPv4：
-
-```sh
-# 自动检测 Tailscale 地址
-scripts/install-agent.sh "/path/to/Desk Enrollment.json"
-
-# 可选，仅局域网且不用 Tailscale 时指定可达地址
-DESK_ADDRESS=192.168.1.30 scripts/install-agent.sh "/path/to/Desk Enrollment.json"
-```
+Mac 的“企业登记”入口还可以在高级选项里向指定服务提交登记申请，复制审批码给管理员，或导入管理员提供的 JSON 文件。审批通过后会自动启用登录代理。网页后台可查看设备登记及心跳。组网状态显示异常时，在客户端打开帮助与诊断检查内置组件。无需单独打开、安装或登录 Tailscale。
 
 ### 分发免填写的客户端
 
-本机试点的默认地址是 `http://127.0.0.1:8787`。分发给其他 Mac 时，由管理员在构建客户端时预设设备能访问的 HTTPS 地址，再复制生成的应用：
+Mac 和 Windows 通用客户端均内置 `https://183.195.251.174:44205`。私有部署请在首次登记前配置自己的地址。`http://127.0.0.1:8787` 只适用于本机开发。下例为 Mac 内部试点预设 HTTPS 地址。
 
 ```sh
-DESK_DEFAULT_SERVER='https://desk.example.org' scripts/build-mac.sh
+DESK_DEFAULT_SERVER='https://desk.example.org' DESK_BUILD_MODE=test scripts/package-mac.sh
+DESK_DEFAULT_SERVER='https://desk.example.org' DESK_BUILD_MODE=test scripts/build-windows.sh
 ```
 
 需要被控 Mac 首次打开应用就提交申请时，可再设 `DESK_ENROLL_ON_LAUNCH=1`。该开关适用于分发给被控 Mac 的构建。双击打开应用后即可发起请求，网页批准后启动心跳。部署包只包含服务地址，无需携带管理员密钥。
 
 ## 分配控制端
 
-通用包自动创建本机对应的控制端记录。网页后台为这条记录选择允许连接的 Mac。使用同一份安装包的 Mac 可以发起连接，也可以接受已授权的连接。首次接收远控时按系统提示授予录屏和辅助功能权限。
-
-以下流程适用于旧版或未预置安装票据的客户端。
-
-**从客户端开始。** 在 Desk Remote 的「连接设置」里填管理地址，点「创建控制端密钥」。应用会打开网页后台并带入八位审批码。管理员登录后点「查看申请」，核对终端名称并批准。客户端会检测到批准，自动连接，并把密钥保存在该 Mac 的本地文件 `~/Library/Application Support/DeskRemote/controller.json` 中（仅本人可读写，不使用钥匙串）。申请有效期十分钟。
-
-**从网页后台开始。** 点「创建控制端」，再点「下载控制端配置」。在指定的控制端应用里点「导入控制端配置」，选择下载的文件即可连接。该文件包含控制端密钥，只交给对应的操作者。也可以手动输入已有密钥。
-
-两条流程都会在后台产生同样的控制端记录。在该控制端名称下勾选需要访问的 Mac，点击「保存」。设备分配会随客户端刷新生效，密钥也可在后台独立暂停。管理员密钥用于网页审批，控制端应用保存自己的密钥。
-
-旧试点版的 `DESK_OPERATOR_KEY` 已由后台签发的独立控制端密钥替代。已有设备注册记录保留，可直接分配给新建的控制端。
+控制账号和管理后台的管理员凭据相互独立。用户通过手机号或邮箱登录，或由管理员向控制端提供相应的登记链接。授权列表只显示服务端分配给当前控制端的设备。退出控制账号后，已登记的接收端仍可按原设置接受连接。若希望停止接收，请先关闭本机接收开关。
 
 ## 按设备码连接
 
-每台 Mac 显示固定的 9 位设备码，设备码在同一个协调服务内唯一。打开被控 Mac 的「连接密码」，或在网页后台点对应设备的「查看」，可生成并复制新密码。密码只在生成时显示，重新生成会替换旧密码，并撤销旧密码会话的网络授权。
-
-控制端点「按设备码连接」，填写设备码和密码。使用此入口的控制端仍需登记到同一部署。协调服务为这次连接发放临时的网络权限，结束或超时后撤回。这条流程需要启用 Headscale。
+设备码在同一协调服务内唯一。控制端登录后，输入对方的 9 位设备码以及本机连接密码或临时协助密码。接收端本地设置长期密码，网页后台不能查看或生成。新密码会撤销旧密码建立的临时授权。临时协助密码在 10 分钟内只可使用一次。跨组织连接需接收方确认。
 
 ## 一台 Mac 和一台 Windows 的双机测试
 
-Windows 支持 Windows 10/11 x64。打开 Desk Remote 的单文件 EXE 即可发起和接收连接，首次启动时会配置内置组网和串流组件。当前 Windows 试用版在用户登录且窗口保持运行时提供被控服务。从设备列表或用 9 位码和连接密码可连接另一端。
+Windows 10/11 x64 双击 EXE 后确认安装。日常从开始菜单启动，关闭窗口后可从托盘恢复。当前用户登录后启动与开机无人值守是独立设置。Mac 需要 Apple 芯片和 macOS 14 及以上。通过应用程序目录打开 Desk Remote，管理员安装时确认系统授权，接收端按提示授予录屏和辅助功能权限。
 
 ### 同一局域网
 
@@ -271,11 +268,11 @@ scripts/start-lan-pilot.sh
 
 如果网卡为其他名称，把 Mac 的局域网 IP 作为第一个参数。脚本使用 `DATABASE_URL`（默认本机 Docker PostgreSQL）和原管理员密钥，保持 `127.0.0.1:8787` 供已登记的 Mac 使用，并提供 `https://<Mac 局域网 IP>:8843/admin` 给另一台机器。保持终端运行。若系统询问，允许 Headscale 和 Node 接收局域网连接。
 
-1. 安装 Mac 0.5.4 或更新版通用安装包。后台组网和串流组件都在包内。预置了当前局域网试点证书的版本只在 Desk Remote 后台服务内信任该证书。首次接收远控时允许录屏和辅助功能权限。
-2. 将 Windows 0.5.4 或更新版单文件 EXE 传到另一台电脑并双击。首次按 Desk Remote 引导确认系统授权，程序会安装自己的 Windows 后台组网服务、配置仅组网地址可访问的串流端口，并沿用本机已登记的身份或按内置配置登记。
+1. 安装 Mac 1.0.1 或更新版通用安装包。后台组网和串流组件都在包内。通用安装包没有内置试点证书，管理服务需要受信任的 HTTPS 地址。首次接收远控时允许录屏和辅助功能权限。
+2. 将 Windows 1.0.1 或更新版单文件 EXE 传到另一台电脑并双击。首次按 Desk Remote 引导确认系统授权，程序会安装自己的 Windows 后台组网服务、配置仅组网地址可访问的串流端口，并沿用本机已登记的身份或按内置配置登记。
 3. 先在任一被控端生成连接密码，另一端用其 9 位码连接，再交换方向。第一次建议选 1080p 60 FPS，双向通过后再切换到 4K 60 FPS。
 
-通用 Windows 构建可在 HTTPS 管理后台下载并导入跨平台登记配置，也可在构建时通过 `DESK_WINDOWS_PROFILE` 预置。运行 `DESK_DOTNET=/path/to/dotnet scripts/build-windows.sh` 生成单文件 EXE。构建脚本读取 `local/windows-vendor` 中经过 SHA-256 校验的 Sunshine、Moonlight，以及由 `scripts/build-desktop-network.sh windows` 生成的独立后台组网文件和 Wintun 驱动。局域网试点分别通过 `DESK_NETWORK_CA` 给后台组网服务预置 CA，以及通过 `DESK_WINDOWS_CA` 给 Windows 客户端预置同一 CA。跨国测试使用正式对两台电脑可达的 HTTPS 后台及 Headscale，局域网 IP 会随网络变化。旧试点如果曾把 CA 加入系统证书库，可在试点结束后手动移除。
+Windows 正式包只允许在运行时配置登记。局域网试点可在测试模式使用 `DESK_WINDOWS_PROFILE`。构建前先按[直连部署说明](docs/direct-only-1.0.1.md)生成内置网络组件。
 
 ## 构建和测试
 
@@ -285,7 +282,7 @@ scripts/start-lan-pilot.sh
 scripts/build-mac.sh
 ```
 
-构建产物为 `local/Desk Remote.app` 和 `local/desk-agent`。启用自动组网后，代理配置并启动 Sunshine，控制端调用 Moonlight 配对和播放。旧版试点环境仍可沿用已配置的 Tailscale、Sunshine 和预配对 Moonlight。
+构建产物为 `local/Desk Remote.app` 和 `local/desk-agent`。单独编译 App 不会安装网络组件。完整联调请使用包含新版网络组件、Sunshine 和 Moonlight 的安装包。
 
 ```sh
 DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer swift test
@@ -295,22 +292,24 @@ node scripts/smoke-agent.mjs ./local/desk-agent
 
 后两项使用本机回环地址和 PostgreSQL（`DESK_TEST_DATABASE_URL` / `DATABASE_URL`，默认 `postgres://desk:desk@127.0.0.1:5432/desk`），每个测试创建并删除独立的临时数据库，账号需要 `CREATEDB` 权限。代理集成测试需要空闲的本机 47989 端口来模拟 Sunshine。修改接口后运行 `npm run openapi --prefix server` 更新 `server/openapi.json`。
 
-### macOS 反复弹出钥匙串密码框
+### Mac 提示 desk-agent 要访问钥匙串
 
-当前版本的 macOS 客户端不读写钥匙串，不会弹出"想要使用钥匙串中的 DeskRemote.Controller"。如果仍然看到这个弹窗，说明正在运行旧版本（1.0 早期构建）：
+新版的后台代理和日常轮询不访问登录钥匙串。如果没有主动恢复登记却看到授权提示，可选择「拒绝」。在会话结束后退出旧客户端，从「应用程序」打开最新的 Desk Remote。请保留旧钥匙串条目，它可能是原登记凭据的唯一副本。
 
-1. 打开 Desk Remote，查看标题旁的版本号。从 `scripts/build-mac.sh` 构建的应用会在括号里显示构建提交，例如 `v1.0.0 (d5a37b7)`。没有显示提交号，或提交号不是最新的，就说明运行的是旧版本。
-2. 查找并删除旧的应用副本，只保留新构建的那个：
-   ```bash
-   mdfind "kMDItemCFBundleIdentifier == 'com.deskremote.app'"
-   ```
-3. 删除旧版本留下的钥匙串项。删除时可能需要最后输入一次登录密码，之后不会再出现：
-   ```bash
-   security delete-generic-password -s DeskRemote.Controller -a operator
-   ```
+新版使用当前用户的 `~/Library/Application Support/DeskRemote/` 目录（0700）下的 `agent.json` 和 `controller.json`（0600）。文件权限不能防止同一用户下的程序读取，文件内容未额外加密。请勿把文件、密码或其截图发送给他人。建议使用磁盘加密和加密备份。
 
-`scripts/build-mac.sh` 在构建时会检查产物，如果其中仍引用这个旧钥匙串项，构建会直接失败。
+旧登记缺少凭据时，主窗口显示「恢复原设备码」。可选择这台 Mac 原来的 agent.json 备份，或选择「从旧版钥匙串恢复」并确认。只有后者可能出现系统钥匙串授权。缺少的凭据在可信原服务核对通过后才会写入本机登记文件。原设备码不会自动换新。
+
+无法联网、组织暂停设备、备份不匹配或旧服务无法确认双角色身份时，先保留原登记。无法读取文件时点「打开登记目录」检查归属和权限，处理后点「重新检查」。不要发送密钥或删除原记录。恢复前无法保证旧代理已经停止，必要时请从原会话断开。
+
+`scripts/build-mac.sh` 会检查两个实际二进制文件的导入符号和旧条目名称。首次安装、屏幕录制和辅助功能等 macOS 系统授权仍由用户决定。
 
 ## 试点范围
 
 启用 Headscale 后，Web 后台的分配和暂停同步到组网规则。视频在 Moonlight 窗口中播放。正式发行签名和公证、自动重连及跨国 4K60 仍需实机验收。
+
+桌面端选择「自动」时，播放器收到视频包后持续报告网络丢帧 10 秒，或出现明确的解码失败，客户端会复核授权和直连路径，按服务端给出的档位降一级。每次会话最多降两次，切换时画面会短暂中断。手动档保持固定。采集失败（503）或无法直连时，请先处理显示器、录屏权限或网络问题。
+
+Mac 版配对信息按协调服务和控制端身份隔离。升级后第一次连接可能需要重新自动配对，原独立播放器的凭据不会导入。
+
+Mac 控制端协商到 1080p、1440p 或 4K 的 60 FPS 档位时，默认关闭垂直同步和额外的帧节奏控制，减少等待显示的时间。如果移动窗口时出现画面撕裂，可在「账号与连接设置」中开启「60 FPS 垂直同步」，下次连接生效。原有开关的选择会保留。其他分辨率和帧率沿用播放器原设置。[查看局域网复测记录](docs/direct-only-1.0.1.md#mac-渲染对照复测)

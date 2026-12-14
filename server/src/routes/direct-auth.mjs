@@ -197,13 +197,15 @@ export default async function directAuthRoutes(app) {
     schema: {
       tags,
       summary: 'Available direct sign-in and sign-up methods (email, phone, SMS availability)',
+      description: 'When emailCodeRequired is true, request an email code before registering with an email address. smsEnabled indicates the equivalent requirement for phone sign-up.',
       security: [],
     },
   }, async () => ({
     allowSelfSignup: app.desk.allowSelfSignup,
     emailPassword: true,
     phonePassword: true,
-    smsEnabled: Boolean(app.desk.sms?.enabled),
+    emailCodeRequired: emailRequired(app),
+    smsEnabled: smsRequired(app),
     smsProvider: app.desk.sms?.mode ?? 'disabled',
   }));
 

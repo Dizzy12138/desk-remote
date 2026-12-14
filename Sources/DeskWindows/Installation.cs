@@ -1,5 +1,3 @@
-using System.ComponentModel;
-using System.Diagnostics;
 using System.IO.Compression;
 using System.Reflection;
 using System.Security.Cryptography.X509Certificates;
@@ -22,26 +20,30 @@ internal record ManagedPolicy(string? Server, string? Ticket, string Mode, strin
 internal static class Installation
 {
     internal static readonly string Revision = typeof(Installation).Assembly.GetName().Version!.ToString(3);
-    private static readonly string ExtractedComponents = Path.Combine(DeskClient.Data, "components-" + Revision);
-    private static readonly string InstalledBase = AppContext.BaseDirectory;
     private const string CertificateName = "certificate.pem";
-    private const string SetupMarker = "setup-complete";
     private static readonly Assembly Bundle = typeof(Installation).Assembly;
-
-    // Components next to a copy in Downloads or %LOCALAPPDATA% are user-writable and must never be launched by SYSTEM,
-    // so only a Program Files installation counts.
-    internal static bool IsMsiInstalled =>
-        MachineSecurity.UnderProgramFiles(InstalledBase) &&
-        File.Exists(Path.Combine(InstalledBase, "Sunshine", "sunshine.exe")) &&
-        File.Exists(Path.Combine(InstalledBase, "Moonlight", "Moonlight.exe"));
-
-    internal static string Components => IsMsiInstalled ? InstalledBase : ExtractedComponents;
-
+    internal static readonly bool Embedded = Bundle.GetManifestResourceNames().Contains("Desk.Install.Sunshine.zip");
+    internal static readonly string? DefaultServer = Bundle.GetCustomAttributes<AssemblyMetadataAttribute>()
+        .SingleOrDefault(a => a.Key == "DeskDefaultServer")?.Value;
+    internal static string Components => WindowsMaintenance.Root;
     internal static readonly string NetworkDirectory = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Desk Remote", "Network");
     internal static readonly string NetworkCLI = Path.Combine(NetworkDirectory, "tailscale.exe");
-    private static readonly string[] NetworkFiles = ["tailscale.exe", "tailscaled.exe", "wintun.dll", "LICENSE", "WINTUN-LICENSE.txt"];
-    internal static bool Ready => File.Exists(NetworkCLI) && (IsMsiInstalled || File.Exists(Path.Combine(ExtractedComponents, SetupMarker)));
+    private static volatile bool verified;
+    internal static bool Ready => verified && File.Exists(NetworkCLI);
+
+    internal static object? DesktopPolicy(string name)
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Policies\DeskRemote");
+            return key?.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        }
+        catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or System.Security.SecurityException)
+        {
+            return null;
+        }
+    }
 
     internal static ManagedPolicy ReadManagedPolicy()
     {
@@ -59,8 +61,14 @@ internal static class Installation
             {
                 using var key = hive.OpenSubKey(subKey);
                 if (key is null) continue;
-                if (key.GetValue("Server") is string s && !string.IsNullOrWhiteSpace(s)) server = s.Trim();
-                if (key.GetValue("Ticket") is string t && !string.IsNullOrWhiteSpace(t)) ticket = t.Trim();
+                // A ticket and its destination must come from the same source.
+                // Never combine an old per-user server with a machine ticket.
+                if (key.GetValue("Server") is string s && !string.IsNullOrWhiteSpace(s))
+                {
+                    server = s.Trim();
+                    ticket = (key.GetValue("Ticket") as string)?.Trim();
+                    mode = null;
+                }
                 if (key.GetValue("Mode") is string m && !string.IsNullOrWhiteSpace(m)) mode = m.Trim().ToLowerInvariant();
                 // Update source and update switch are machine policy only: HKCU is writable by any process of the user.
                 if (hive == Registry.CurrentUser) continue;
@@ -74,7 +82,13 @@ internal static class Installation
             }
         }
 
-        if (string.IsNullOrWhiteSpace(ticket) && ReadSecuredTicket() is { } secured) ticket = secured;
+        if (string.IsNullOrWhiteSpace(ticket) && ReadSecuredTicket() is { } secured &&
+            (server is null || InstallationFiles.SameOrigin(server, secured.Server)))
+        {
+            server = secured.Server;
+            ticket = secured.Ticket;
+            mode ??= secured.Mode;
+        }
         if (string.IsNullOrWhiteSpace(ticket))
         {
             string programDataProfile = Path.Combine(
@@ -85,9 +99,10 @@ internal static class Installation
                 try
                 {
                     var profile = JsonSerializer.Deserialize<Enrollment>(File.ReadAllBytes(programDataProfile), DeskClient.Json);
-                    if (profile is not null && !string.IsNullOrWhiteSpace(profile.Invitation))
+                    if (profile is not null && !string.IsNullOrWhiteSpace(profile.Invitation) &&
+                        (server is null || InstallationFiles.SameOrigin(server, profile.Server)))
                     {
-                        server ??= profile.Server;
+                        server = profile.Server;
                         ticket = profile.Invitation;
                         mode ??= profile.Deployment ? "deploy" : "invite";
                     }
@@ -123,6 +138,7 @@ internal static class Installation
     }
 
     private static string SecuredTicketFile => Path.Combine(DeskClient.MachineData, "install-ticket.dpapi");
+    private sealed record TicketBinding(string Server, string Ticket, string Mode);
 
     /// <summary>
     /// Called by the SYSTEM service first thing at start: moves the MSI's enrollment ticket out of
@@ -138,11 +154,13 @@ internal static class Installation
             using var key = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\DeskRemote", writable: true);
             if (key?.GetValue("Ticket") is not string raw) return;
             string ticket = raw.Trim();
-            if (EnrollmentLink.ValidTicket(ticket))
+            if (EnrollmentLink.ValidTicket(ticket) && key.GetValue("Server") is string server)
             {
+                var binding = new TicketBinding(DeskClient.SecureServer(server).AbsoluteUri, ticket,
+                    (key.GetValue("Mode") as string)?.Trim().ToLowerInvariant() ?? "deploy");
                 string temporary = SecuredTicketFile + ".new";
                 File.WriteAllBytes(temporary, System.Security.Cryptography.ProtectedData.Protect(
-                    Encoding.UTF8.GetBytes(ticket), null, System.Security.Cryptography.DataProtectionScope.LocalMachine));
+                    JsonSerializer.SerializeToUtf8Bytes(binding), null, System.Security.Cryptography.DataProtectionScope.LocalMachine));
                 File.Move(temporary, SecuredTicketFile, overwrite: true);
             }
             key.DeleteValue("Ticket", throwOnMissingValue: false);
@@ -155,16 +173,20 @@ internal static class Installation
     }
 
     /// <summary>The ticket moved by <see cref="SecureInstallTicket"/>; only SYSTEM/elevated processes can read it.</summary>
-    private static string? ReadSecuredTicket()
+    private static TicketBinding? ReadSecuredTicket()
     {
         try
         {
             if (!File.Exists(SecuredTicketFile) || !MachineSecurity.IsPrivateDirectory(DeskClient.MachineData)) return null;
-            string ticket = Encoding.UTF8.GetString(System.Security.Cryptography.ProtectedData.Unprotect(
-                File.ReadAllBytes(SecuredTicketFile), null, System.Security.Cryptography.DataProtectionScope.LocalMachine));
-            return EnrollmentLink.ValidTicket(ticket) ? ticket : null;
+            var bytes = System.Security.Cryptography.ProtectedData.Unprotect(
+                File.ReadAllBytes(SecuredTicketFile), null, System.Security.Cryptography.DataProtectionScope.LocalMachine);
+            // Legacy encrypted tickets had no destination. Never send them to
+            // an origin supplied later by an unrelated registry update.
+            var binding = JsonSerializer.Deserialize<TicketBinding>(bytes);
+            return binding is { Ticket: not null, Server: not null } && EnrollmentLink.ValidTicket(binding.Ticket)
+                ? binding : null;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException
             or System.Security.Cryptography.CryptographicException)
         {
             return null;
@@ -175,18 +197,13 @@ internal static class Installation
     {
         try
         {
-            using var systemKey = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Classes\deskremote");
-            if (systemKey is not null) return; // Already registered machine-wide by MSI.
-
-            string? exe = Environment.ProcessPath;
-            if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe)) return;
-            using var key = Registry.CurrentUser.CreateSubKey(@"Software\Classes\deskremote");
-            key.SetValue("", "URL:Desk Remote Enrollment");
-            key.SetValue("URL Protocol", "");
-            using var icon = key.CreateSubKey("DefaultIcon");
-            icon.SetValue("", $"\"{exe}\",0");
-            using var command = key.CreateSubKey(@"shell\open\command");
-            command.SetValue("", $"\"{exe}\" \"%1\"");
+            if (!WindowsMaintenance.RunningInstalled) return;
+            using var system = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Classes\deskremote\shell\open\command");
+            if (!InstallationFiles.Compare.Equals(system?.GetValue("") as string, WindowsMaintenance.ProtocolCommand))
+                return;
+            // The old portable build registered HKCU, which shadows HKLM even
+            // after installation. Remove only the values from its known template.
+            WindowsMaintenance.RemoveProtocol(Registry.CurrentUser, legacy: true);
         }
         catch
         {
@@ -209,49 +226,51 @@ internal static class Installation
         return lines.ToArray();
     }
 
-    internal static Task PrepareComponents() => Task.Run(async () =>
+    internal static Task PrepareComponents() => Task.Run(() =>
     {
-        if (IsMsiInstalled) return;
-        string ready = Path.Combine(ExtractedComponents, "files-ready");
-        if (File.Exists(ready)) return;
-        Directory.CreateDirectory(ExtractedComponents);
-
-        await Prepare("Sunshine", () => Extract("Sunshine.zip", ExtractedComponents));
-        await Prepare("Moonlight", () => Extract("Moonlight.zip", Path.Combine(ExtractedComponents, "Moonlight")));
-        var network = Directory.CreateDirectory(Path.Combine(ExtractedComponents, "network")).FullName;
-        foreach (string file in NetworkFiles)
-            await Prepare("后台组网组件", () => Copy(file, Path.Combine(network, file)));
-        await Prepare("许可信息", () => Copy("THIRD-PARTY.txt", Path.Combine(ExtractedComponents, "THIRD-PARTY.txt")));
-        if (!File.Exists(Path.Combine(ExtractedComponents, "Sunshine", "sunshine.exe")) ||
-            !File.Exists(Path.Combine(ExtractedComponents, "Moonlight", "Moonlight.exe")))
-            throw new InvalidDataException("安装程序中的串流组件不完整。");
-        await Prepare("安装记录", () => File.WriteAllTextAsync(ready, Revision));
+        verified = false;
+        if (!WindowsMaintenance.RunningInstalled) return;
+        try
+        {
+            verified = Embedded
+                ? InstallationFiles.CanReuse(Components)
+                : InstallationFiles.RuntimePresent(Components);
+        }
+        catch (Exception error) when (error is IOException or JsonException or InvalidDataException)
+        {
+            // The administrator must explicitly approve a repair.
+        }
     });
 
-    private static async Task Prepare(string component, Func<Task> action)
+    internal static void Stage(string destination)
     {
-        for (int attempt = 0; ; attempt++)
+        void Extract(string resource, string path)
         {
-            try
-            {
-                await action();
-                return;
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                if (attempt >= 3)
-                    throw new IOException($"无法准备 {component}。Windows 拒绝访问安装文件或文件正被占用。{error.Message}", error);
-                await Task.Delay(TimeSpan.FromMilliseconds(300 * (1 << attempt)));
-            }
+            using var source = Required(resource);
+            using var archive = new ZipArchive(source, ZipArchiveMode.Read);
+            archive.ExtractToDirectory(path, overwriteFiles: false);
         }
-    }
-
-    private static Task Extract(string resource, string destination)
-    {
-        using var source = Required(resource);
-        using var archive = new ZipArchive(source, ZipArchiveMode.Read);
-        archive.ExtractToDirectory(destination, overwriteFiles: true);
-        return Task.CompletedTask;
+        void Copy(string resource, string target)
+        {
+            using var input = Required(resource);
+            using var file = new FileStream(target, FileMode.CreateNew);
+            input.CopyTo(file);
+        }
+        Extract("Sunshine.zip", destination);
+        Extract("Moonlight.zip", Path.Combine(destination, "Moonlight"));
+        using var checks = Required("network-hashes.json");
+        var hashes = JsonSerializer.Deserialize<Dictionary<string, string>>(checks)
+            ?? throw new InvalidDataException("缺少组网组件校验值。");
+        Directory.CreateDirectory(Path.Combine(destination, "Network"));
+        foreach (string name in InstallationFiles.Network)
+        {
+            string installed = Path.Combine(destination, "Network", name);
+            Copy(name, installed);
+            if (!hashes.TryGetValue(name, out string? expected) ||
+                !InstallationFiles.Compare.Equals(InstallationFiles.Digest(installed), expected))
+                throw new InvalidDataException($"组网组件校验失败，原安装已保留。文件 {name}");
+        }
+        Copy(InstallationFiles.Notices, Path.Combine(destination, InstallationFiles.Notices));
     }
 
     internal static async Task<Enrollment?> Profile()
@@ -283,163 +302,14 @@ internal static class Installation
 
     internal static async Task Configure()
     {
-        static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
-        string sunshine = Quote(Path.Combine(Components, "Sunshine", "sunshine.exe"));
-        string target = Quote(NetworkDirectory);
-        string source = Quote(IsMsiInstalled ? NetworkDirectory : Path.Combine(ExtractedComponents, "network"));
-        string setupLog = Quote(Path.Combine(DeskClient.Data, "network-setup.log"));
-
-        string copyBlock = "";
-        if (!IsMsiInstalled)
-        {
-            using var checks = Required("network-hashes.json");
-            var hashes = await JsonSerializer.DeserializeAsync<Dictionary<string, string>>(checks)
-                ?? throw new InvalidDataException("缺少后台组网组件校验值。");
-            var fileEntries = string.Join(";", NetworkFiles.Select(file => $"{Quote(file)}={Quote(hashes[file])}"));
-            copyBlock = $$"""
-                $hashes = @{ {{fileEntries}} }
-                New-Item -Path $target -ItemType Directory -Force | Out-Null
-                foreach ($file in $hashes.Keys) {
-                    $original = Join-Path $source $file
-                    $installed = Join-Path $target $file
-                    Copy-Item -LiteralPath $original -Destination $installed -Force
-                    if ((Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash -ne $hashes[$file]) {
-                        Remove-Item -LiteralPath $installed -Force
-                        throw "后台组网文件校验失败：$file"
-                    }
-                }
-                """;
-        }
-
-        string script = $$"""
-            $ErrorActionPreference = 'Stop'
-            trap { $_.Exception.Message | Set-Content -LiteralPath {{setupLog}}; exit 1 }
-            $source = {{source}}
-            $target = {{target}}
-            $service = Get-Service -Name 'DeskRemoteNetwork' -ErrorAction SilentlyContinue
-            if ($service -and $service.Status -ne 'Stopped') { Stop-Service -Name 'DeskRemoteNetwork' -Force }
-            {{copyBlock}}
-            if (-not $service) {
-                $daemon = Join-Path $target 'tailscaled.exe'
-                & $daemon install-system-daemon
-                if ($LASTEXITCODE -ne 0) { throw "注册 Desk Remote 服务失败（$LASTEXITCODE）。" }
-            }
-            $networkSetup = Get-Service -Name 'NetSetupSvc'
-            if ($networkSetup.Status -eq 'Stopped') { Start-Service -Name 'NetSetupSvc' }
-            Start-Service -Name 'DeskRemoteNetwork'
-            $program = {{sunshine}}
-            if (Get-NetFirewallRule -Name 'DeskRemote.Stream.TCP' -ErrorAction SilentlyContinue) {
-                Set-NetFirewallRule -Name 'DeskRemote.Stream.TCP' -Program $program -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -LocalPort 47984,47989,48010
-            } else {
-                New-NetFirewallRule -Name 'DeskRemote.Stream.TCP' -DisplayName 'Desk Remote Streaming TCP' -Program $program -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort 47984,47989,48010 | Out-Null
-            }
-            if (Get-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -ErrorAction SilentlyContinue) {
-                Set-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -Program $program -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -LocalPort 47998,47999,48000,48002,48010
-            } else {
-                New-NetFirewallRule -Name 'DeskRemote.Stream.UDP' -DisplayName 'Desk Remote Streaming UDP' -Program $program -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 | Out-Null
-            }
-            {{FileTransferFirewallRule(Environment.ProcessPath)}}
-            """;
-        var options = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
-        {
-            UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden
-        };
-        foreach (var argument in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand",
-            Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) }) options.ArgumentList.Add(argument);
-        try
-        {
-            using var process = Process.Start(options) ?? throw new InvalidOperationException("无法启动系统授权。");
-            await process.WaitForExitAsync();
-            if (process.ExitCode != 0)
-            {
-                string log = Path.Combine(DeskClient.Data, "network-setup.log");
-                string detail = File.Exists(log) ? (await File.ReadAllTextAsync(log)).Trim() : $"退出码 {process.ExitCode}";
-                throw new InvalidOperationException($"Desk Remote 后台服务配置失败。{detail}");
-            }
-            if (!IsMsiInstalled)
-                await File.WriteAllTextAsync(Path.Combine(ExtractedComponents, SetupMarker), Revision);
-        }
-        catch (Win32Exception error) when (error.NativeErrorCode == 1223)
-        {
-            throw new InvalidOperationException("系统授权已取消，可以从 Desk Remote 继续配置。");
-        }
+        await WindowsMaintenance.MaintainAsync("--desk-repair");
+        await PrepareComponents();
+        if (!Ready) throw new InvalidOperationException("组件不完整，请重新运行原安装包进行修复。");
     }
 
-    internal static async Task InstallUnattendedService(string exportedIdentity)
-    {
-        string exe = Environment.ProcessPath ?? throw new InvalidOperationException("无法定位当前程序路径。");
-        // The service runs as LocalSystem, so its binary must not be replaceable by a standard user.
-        if (!IsMsiInstalled || !MachineSecurity.UnderProgramFiles(exe))
-            throw new InvalidOperationException("无人值守服务需要使用 MSI 安装版（安装到 Program Files）后再启用。");
-        static string Quote(string value) => "'" + value.Replace("'", "''") + "'";
-        string binCmd = $"\"{exe}\" --host-service";
-        string script = $$"""
-            $ErrorActionPreference = 'Stop'
-            $helper = Start-Process -FilePath {{Quote(exe)}} -ArgumentList @('--install-machine-identity', {{Quote("\"" + exportedIdentity + "\"")}}) -Wait -PassThru -WindowStyle Hidden
-            if ($helper.ExitCode -ne 0) { throw "写入本机登记信息失败（$($helper.ExitCode)）。" }
-            $svc = Get-Service -Name '{{HostService.ServiceName}}' -ErrorAction SilentlyContinue
-            if ($svc) {
-                if ($svc.Status -ne 'Stopped') { Stop-Service -Name '{{HostService.ServiceName}}' -Force }
-                # Windows PowerShell 5.1 does not escape embedded quotes for native programs, so "sc.exe config
-                # binPath=" would receive a mangled path. Win32_Service.Change calls ChangeServiceConfig directly.
-                $wmi = Get-CimInstance -ClassName Win32_Service -Filter "Name='{{HostService.ServiceName}}'"
-                if ($wmi.StartName -ne 'LocalSystem') { throw "无人值守服务账户已被修改（$($wmi.StartName)），请先删除该服务。" }
-                $changed = Invoke-CimMethod -InputObject $wmi -MethodName Change -Arguments @{ PathName = {{Quote(binCmd)}}; StartMode = 'Automatic' }
-                if ($changed.ReturnValue -ne 0) { throw "更新无人值守服务配置失败（$($changed.ReturnValue)）。" }
-            } else {
-                New-Service -Name '{{HostService.ServiceName}}' -BinaryPathName {{Quote(binCmd)}} -DisplayName 'Desk Remote Unattended Host' -Description 'Desk Remote 无人值守远控服务（支持开机登录界面、锁屏与 UAC 远程控制）' -StartupType Automatic | Out-Null
-            }
-            {{FileTransferFirewallRule(exe)}}
-            Start-Service -Name '{{HostService.ServiceName}}'
-            """;
-
-        var options = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe"))
-        {
-            UseShellExecute = true, Verb = "runas", WindowStyle = ProcessWindowStyle.Hidden
-        };
-        foreach (string argument in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand",
-            Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) })
-        {
-            options.ArgumentList.Add(argument);
-        }
-        try
-        {
-            using var process = Process.Start(options) ?? throw new InvalidOperationException("无法请求管理员权限。");
-            await process.WaitForExitAsync();
-            if (process.ExitCode != 0)
-                throw new InvalidOperationException($"注册无人值守系统服务失败（退出码 {process.ExitCode}）。");
-        }
-        catch (Win32Exception error) when (error.NativeErrorCode == 1223)
-        {
-            throw new InvalidOperationException("已取消管理员授权，未启用无人值守服务。");
-        }
-    }
-
-    /// <summary>
-    /// PowerShell that allows inbound TCP 47900 (peer-to-peer session files, <see cref="PeerProtocol.Port"/>) for this
-    /// program, from and to the mesh range only. Without it Windows Firewall drops the controller's direct connection
-    /// and transfers fall back to the server relay.
-    /// </summary>
-    private static string FileTransferFirewallRule(string? program)
-    {
-        if (string.IsNullOrWhiteSpace(program)) return "";
-        string quoted = "'" + program.Replace("'", "''") + "'";
-        return $$"""
-            if (Get-NetFirewallRule -Name 'DeskRemote.Files.TCP' -ErrorAction SilentlyContinue) {
-                Set-NetFirewallRule -Name 'DeskRemote.Files.TCP' -Program {{quoted}} -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -LocalPort {{PeerProtocol.Port}}
-            } else {
-                New-NetFirewallRule -Name 'DeskRemote.Files.TCP' -DisplayName 'Desk Remote File Transfer TCP' -Program {{quoted}} -Direction Inbound -Action Allow -LocalAddress '100.64.0.0/10' -RemoteAddress '100.64.0.0/10' -Protocol TCP -LocalPort {{PeerProtocol.Port}} | Out-Null
-            }
-            """;
-    }
+    internal static Task InstallUnattendedService(string exportedIdentity) =>
+        WindowsMaintenance.MaintainAsync("--desk-enable-host", exportedIdentity);
 
     private static Stream Required(string name) => Bundle.GetManifestResourceStream("Desk.Install." + name)
         ?? throw new InvalidDataException($"安装程序缺少 {name}。");
-
-    private static async Task Copy(string name, string path)
-    {
-        using var input = Required(name);
-        using var output = File.Create(path);
-        await input.CopyToAsync(output);
-    }
 }

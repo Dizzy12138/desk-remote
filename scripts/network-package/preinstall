@@ -1,0 +1,9 @@
+#!/bin/bash -p
+# This component is installed first. A blocked downgrade must leave the
+# existing network components and running sessions untouched.
+set -euo pipefail
+[[ "${3:-/}" == / ]] || { echo "请安装到当前 Mac 的启动磁盘。" >&2; exit 1; }
+# shellcheck source=/dev/null
+source "$(/usr/bin/dirname "$0")/maintenance.sh"
+check_app install
+check_paths

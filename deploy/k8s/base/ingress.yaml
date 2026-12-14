@@ -15,7 +15,6 @@ spec:
     - hosts:
         - desk.example.com
         - mesh.desk.example.com
-        - derp.desk.example.com
       secretName: desk-tls
   rules:
     - host: desk.example.com
@@ -96,13 +95,3 @@ spec:
                 name: desk-headscale
                 port:
                   name: http
-    - host: derp.desk.example.com
-      http:
-        paths:
-          - path: /
-            pathType: Prefix
-            backend:
-              service:
-                name: desk-derp
-                port:
-                  name: derp-https

@@ -7,8 +7,8 @@ target="${1:?usage: build-desktop-network.sh macos|windows}"
 go="${DESK_GO:-go}"
 version=v1.106.4
 case "$target" in
-  windows) output="${DESK_WINDOWS_NETWORK_DIR:-$PWD/local/windows-network-bin}"; export GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ;;
-  macos) output="${DESK_MAC_NETWORK_DIR:-$PWD/local/network-bin}"; export CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=14.0 ;;
+  windows) output="${DESK_WINDOWS_NETWORK_DIR:-$PWD/local/direct-win}"; export GOOS=windows GOARCH=amd64 CGO_ENABLED=0 ;;
+  macos) output="${DESK_MAC_NETWORK_DIR:-$PWD/local/direct-mac}"; export CGO_ENABLED=1 MACOSX_DEPLOYMENT_TARGET=14.0 ;;
   *) exit 2 ;;
 esac
 mkdir -p "$output"
@@ -33,6 +33,37 @@ def replace(file, before, after):
 
 main = 'cmd/tailscaled/tailscaled.go'
 windows = 'cmd/tailscaled/tailscaled_windows.go'
+# Keep UDP discovery and STUN endpoint collection. Never open a DERP
+# connection, even when an older control server advertises a full map.
+derp = 'wgengine/magicsock/derp.go'
+endpoint = 'wgengine/magicsock/endpoint.go'
+magicsock = 'wgengine/magicsock/magicsock.go'
+replace(derp, 'func (c *Conn) wantDerpLocked() bool { return c.derpMap != nil }',
+        'func (c *Conn) wantDerpLocked() bool { return false }')
+# WireGuard may mirror traffic while deciding whether an endpoint is
+# trustworthy. Require a physical peer UDP endpoint on *each* send. Still
+# let sendDiscoPingsLocked above this point look for a direct route.
+def replace_section(file, start, end, new):
+    text = (root / file).read_text()
+    begin = text.index(start)
+    replace(file, text[begin:text.index(end, begin)], new)
+
+replace(endpoint, 'udpAddr, derpAddr, startWGPing := de.addrForSendLocked(now, forceMirror)',
+        'udpAddr, _, startWGPing := de.addrForSendLocked(now, false)')
+replace_section(endpoint, 'if !udpAddr.ap.IsValid() && !derpAddr.IsValid() {\n\t\t// Make a last ditch',
+                'var err error', 'if !udpAddr.isDirect() { return errNoUDPOrDERP }\n\t')
+replace_section(endpoint, 'if derpAddr.IsValid() {\n\t\tallOk := true', 'return err\n}', '')
+replace_section(endpoint, 'func (de *endpoint) wantUDPRelayPathDiscoveryLocked(now mono.Time) bool {',
+                '\n}', 'func (de *endpoint) wantUDPRelayPathDiscoveryLocked(now mono.Time) bool {\n\treturn false')
+replace(magicsock, 'pt, isGeneveEncap := packetLooksLike(b)\n\tsrc := epAddr{ap: ipp}',
+        'pt, isGeneveEncap := packetLooksLike(b)\n'
+        '\tif isGeneveEncap || ipp.Addr() == tailcfg.DerpMagicIPAddr { return false, false }\n'
+        '\tsrc := epAddr{ap: ipp}')
+# For the first, still unpaired device there will never be a live DERP or
+# peer. Use the authorized control-plane address after existing expiry,
+# WantRunning and machine-authorization checks. This is not peer readiness.
+replace('ipn/ipnlocal/local.go', 'if st.NumLive > 0 || st.LiveDERPs > 0 {',
+        'if st.NumLive > 0 || netMap.GetAddresses().Len() > 0 {')
 replace(main, 'sys.SocketPath = args.socketpath', 'sys.SocketPath = args.socketpath\n\tsetDeskRemoteRoots(sys)')
 replace(windows, 'sys := tsd.NewSystem()', 'sys := tsd.NewSystem()\n\tsetDeskRemoteRoots(sys)')
 if target == 'windows':
@@ -115,6 +146,15 @@ func deskRemoteStartupLog() func() {
     replace(netns, 'strings.Contains(iface.Description(), tsconst.WintunInterfaceDesc)',
             '(strings.Contains(iface.Description(), tsconst.WintunInterfaceDesc) ||\n'
             '\t\t\tstrings.Contains(iface.Description(), "Desk Remote Tunnel"))')
+    # The shared UDP sockets bind to :port, before any peer is known. Pinning
+    # them to a default interface (often a VPN) ignores more specific LAN
+    # routes. Let Windows select the egress for each datagram. Leave the
+    # control-plane dialer and direct-only checks intact.
+    replace(magicsock, 'pconns, boundPort, err := sockopts.BindUDPGroup(',
+            'control := netns.Listener(c.logf, c.netMon).Control\n'
+            '\tif runtime.GOOS == "windows" { control = nil }\n'
+            '\tpconns, boundPort, err := sockopts.BindUDPGroup(')
+    replace(magicsock, 'netns.Listener(c.logf, c.netMon).Control,', 'control,')
     replace(main, 'if envknob.GOOS() == "windows" {\n\t\treturn 41641\n\t}', '')
     replace('paths/paths.go', r'WindowsProtectedPipePrefix + `Tailscale\tailscaled`',
             r'WindowsProtectedPipePrefix + `DeskRemote\tailscaled`')
@@ -146,7 +186,7 @@ func setDeskRemoteRoots(sys *tsd.System) {
 }
 ''')
 PY
-stamp="-X tailscale.com/version.shortStamp=${version#v} -X tailscale.com/version.longStamp=${version#v}-deskremote"
+stamp="-X tailscale.com/version.shortStamp=${version#v} -X tailscale.com/version.longStamp=${version#v}-deskremote-direct-only"
 if [[ -n "${DESK_NETWORK_CA:-}" ]]; then
     stamp="$stamp -X main.deskRemotePilotCA=$(base64 < "$DESK_NETWORK_CA" | tr -d '\r\n')"
 fi
@@ -163,3 +203,7 @@ if [[ "$target" == windows ]]; then
     unzip -p "$build/wintun.zip" wintun/bin/amd64/wintun.dll > "$output/wintun.dll"
     unzip -p "$build/wintun.zip" wintun/LICENSE.txt > "$output/WINTUN-LICENSE.txt"
 fi
+(
+    cd "$output"
+    shasum -a 256 "tailscale$suffix" "tailscaled$suffix" > direct-only.sha256
+)

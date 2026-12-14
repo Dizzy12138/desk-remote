@@ -86,9 +86,9 @@ test('host consent policy gates network policy and pairing, and hosts can reject
   await owner.call('POST', '/v1/admin/grants', {
     subjectType: 'user', subjectID: org.owner.id, targetType: 'device', targetID: deviceId,
   });
-  assert.equal(network.published.length, 1);
+  assert.equal(network.published.length, 0);
 
-  // Turning on requireHostConsent closes pre-opened Headscale grants until an active lease is approved.
+  // With host consent even a requested lease has no network grant until approval.
   assert.equal((await owner.call('PATCH', '/v1/admin/organization', { requireHostConsent: true })).status, 200);
   assert.equal((await owner.call('GET', '/v1/admin/organization')).data.requireHostConsent, true);
   assert.equal(network.published.length, 0);
@@ -148,6 +148,31 @@ test('host consent policy gates network policy and pairing, and hosts can reject
 
   const { sessions } = (await owner.call('GET', '/v1/admin/sessions')).data;
   assert.deepEqual(sessions.map(item => item.endReason), ['host-disconnected', 'consent-timeout', 'host-rejected']);
+});
+
+test('a failed consent policy publication frees the host and withdraws its pairing PIN immediately', async context => {
+  const network = fakeNetwork();
+  network.publish = async (_tags, assignments) => {
+    if (assignments.length) throw new Error('mock policy service unavailable');
+  };
+  const { request } = await startServer(context, { network });
+  await request('PATCH', '/v1/admin/organization', admin, { requireHostConsent: true });
+  const credential = 'h'.repeat(32);
+  const { data: { invitation } } = await request('POST', '/v1/invitations', admin);
+  const { data: host } = await request('POST', '/v1/enroll', null, { invitation, credential, name: 'Host' });
+  const { data: ctrl } = await request('POST', '/v1/admin/controllers', admin, { name: 'Controller' });
+  await request('PATCH', `/v1/admin/controllers/${ctrl.id}`, admin, { deviceIDs: [host.id] });
+  network.table.set(`tag:desk-host-${host.id}`, '100.64.0.20');
+  network.table.set(`tag:desk-controller-${ctrl.id}`, '100.64.0.21');
+  await request('POST', '/v1/heartbeat', credential, { ready: true, address: '100.64.0.20' });
+  const start = () => request('POST', `/v1/devices/${host.id}/session`, ctrl.key);
+  const { data: { lease } } = await start();
+  const approval = await request('POST', `/v1/host/sessions/${lease}/decision`, credential, { approve: true });
+  assert.equal(approval.data.code, 'NETWORK_SYNC_FAILED');
+  assert.equal((await request('GET', '/v1/pairing', credential)).data.job, null);
+  assert.equal((await request('GET', '/v1/local-device', credential)).data.activeSession, null);
+  assert.equal((await request('GET', `/v1/sessions/${lease}`, ctrl.key)).status, 409);
+  assert.equal((await start()).data.state, 'pending');
 });
 
 test('client version discovery, Sparkle appcast, minimum version enforcement and accessibility health', async context => {
@@ -220,4 +245,62 @@ test('client version discovery, Sparkle appcast, minimum version enforcement and
   assert.equal(bound.status, 200);
   assert.equal(bound.data.hostDeviceID, deviceId);
   assert.equal(bound.data.tag, `tag:desk-host-${deviceId}`);
+});
+
+test('Windows updates select the installed format while legacy requests retain their download URL', async context => {
+  const { clientReleasesFromEnvironment } = await import('../src/releases.mjs');
+  const exe = 'https://downloads.example.org/DeskRemote.EXE?version=1.0.2';
+  const msi = 'https://downloads.example.org/DeskRemote-x64.msi';
+  const legacy = 'https://downloads.example.org/current.msi';
+  const clientReleases = clientReleasesFromEnvironment({
+    DESK_CLIENT_LATEST_VERSION: '1.0.2', DESK_CLIENT_MIN_VERSION: '1.0.0',
+    DESK_WINDOWS_DOWNLOAD_URL: legacy,
+    DESK_WINDOWS_EXE_DOWNLOAD_URL: exe, DESK_WINDOWS_MSI_DOWNLOAD_URL: msi,
+  }, '1.0.1');
+  const { request } = await startServer(context, { clientReleases });
+  const query = '/v1/client/version?platform=windows&version=1.0.1';
+  for (const [suffix, expected] of [['', legacy], ['&package=exe', exe], ['&package=msi', msi]]) {
+    const { status, data } = await request('GET', query + suffix);
+    assert.equal(status, 200);
+    assert.equal(data.downloadUrl, expected);
+    assert.equal(data.feedUrl, expected);
+    assert.equal(data.latestVersion, '1.0.2');
+    assert.equal(data.updateAvailable, true);
+    assert.equal(data.forceUpdate, false);
+  }
+  assert.equal((await request('GET', query + '&package=zip')).status, 400);
+  assert.equal((await request('GET', '/v1/client/version?platform=macos&package=exe')).status, 400);
+});
+
+test('a missing Windows channel never offers the other format or weakens mandatory upgrades', async context => {
+  const legacy = 'https://downloads.example.org/legacy.msi';
+  const { request } = await startServer(context, { clientReleases: {
+    latestVersion: '1.0.2', minVersion: '1.0.1', windowsDownloadUrl: legacy,
+  } });
+  const query = '/v1/client/version?platform=windows&package=';
+  const msi = (await request('GET', query + 'msi&version=1.0.1')).data;
+  assert.equal(msi.downloadUrl, legacy);
+  assert.equal(msi.updateAvailable, true);
+  for (const old of [true, false]) {
+    const { data } = await request('GET', query + 'exe&version=' + (old ? '1.0.0' : '1.0.1'));
+    assert.equal(data.updateAvailable, false);
+    assert.equal(data.downloadUrl, null);
+    assert.equal(data.feedUrl, null);
+    assert.equal(data.forceUpdate, old);
+  }
+});
+
+test('disabled optional Windows updates retain matching mandatory upgrades', async context => {
+  const exe = 'https://downloads.example.org/current.exe';
+  const { request } = await startServer(context, { clientReleases: {
+    enabled: false, latestVersion: '1.0.2', minVersion: '1.0.1', windowsExeDownloadUrl: exe,
+  } });
+  const query = '/v1/client/version?platform=windows&package=exe&version=';
+  const optional = (await request('GET', query + '1.0.1')).data;
+  assert.equal(optional.updateAvailable, false);
+  assert.equal(optional.downloadUrl, null);
+  const mandatory = (await request('GET', query + '1.0.0')).data;
+  assert.equal(mandatory.forceUpdate, true);
+  assert.equal(mandatory.downloadUrl, exe);
+  assert.equal(mandatory.feedUrl, null);
 });

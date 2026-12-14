@@ -8,13 +8,15 @@ let package = Package(
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [
         .library(name: "DeskCore", targets: ["DeskCore"]),
-        .executable(name: "desk-agent", targets: ["DeskAgent"]),
+        .executable(name: "desk-agent", targets: ["DeskAgentCLI"]),
         .executable(name: "DeskController", targets: ["DeskController"]),
     ],
     targets: [
         .target(name: "DeskCore"),
-        .executableTarget(name: "DeskAgent", dependencies: ["DeskCore"]),
+        .target(name: "DeskAgent", dependencies: ["DeskCore"]),
+        .executableTarget(name: "DeskAgentCLI", dependencies: ["DeskAgent"]),
         .executableTarget(name: "DeskController", dependencies: ["DeskCore"]),
         .testTarget(name: "DeskCoreTests", dependencies: ["DeskCore"]),
+        .testTarget(name: "DeskAgentTests", dependencies: ["DeskAgent", "DeskCore"]),
     ]
 )

@@ -9,24 +9,8 @@ open-source components, including the right to inspect, modify, or replace the s
 1. Tailscale Open-Source Networking Daemon & CLI (Modified, BSD-3-Clause)
 -------------------------------------------------------------------------------
 Upstream version: Tailscale v1.106.4 (https://github.com/tailscale/tailscale/tree/v1.106.4)
-Note on modifications: Built from open-source Tailscale with Desk Remote packaging/service configuration patches
+Note on modifications: Built from open-source Tailscale with Desk Remote direct-only networking, packaging and service patches
 (see scripts/build-desktop-network.sh). Not endorsed by or affiliated with Tailscale Inc.
-
-Copyright (c) Tailscale Inc & AUTHORS
-All rights reserved.
-
-Redistribution and use in source and binary forms, with or without modification, are permitted provided that the
-following conditions are met:
-1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following
-   disclaimer.
-2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following
-   disclaimer in the documentation and/or other materials provided with the distribution.
-3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote
-   products derived from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
-INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED.
 
 -------------------------------------------------------------------------------
 2. Wintun 0.14.1 Signed Windows TUN Driver
@@ -41,8 +25,6 @@ Invoked as an independent child process over command-line / local HTTPS loopback
 License: GNU General Public License v3.0 (https://www.gnu.org/licenses/gpl-3.0.txt)
 Corresponding Source Code:
 - Upstream tag: https://github.com/SunshineStream/Sunshine/tree/v2026.914.233613
-- Vendor mirror & written source offer: Available upon request from support / compliance contact or your enterprise
-  distribution portal for at least three (3) years from binary distribution.
 
 -------------------------------------------------------------------------------
 4. Moonlight Qt v6.2.0 (Separate Executable, GNU GPL v3.0)
@@ -51,5 +33,3 @@ Invoked as an independent child process over command-line arguments.
 License: GNU General Public License v3.0 (https://www.gnu.org/licenses/gpl-3.0.txt)
 Corresponding Source Code:
 - Upstream tag: https://github.com/moonlight-stream/moonlight-qt/tree/v6.2.0
-- Vendor mirror & written source offer: Available upon request from support / compliance contact or your enterprise
-  distribution portal for at least three (3) years from binary distribution.

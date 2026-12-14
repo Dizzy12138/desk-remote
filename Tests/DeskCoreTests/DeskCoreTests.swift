@@ -17,10 +17,30 @@ import Testing
     #expect(try StreamQuality.ultra.arguments(address: "100.64.0.20") == [
         "stream", "100.64.0.20", "Desktop", "--resolution", "3840x2160", "--fps", "60",
         "--bitrate", "80000", "--video-codec", "auto", "--display-mode", "windowed", "--absolute-mouse",
-        "--no-game-optimization",
+        "--no-game-optimization", "--no-vsync", "--no-frame-pacing",
     ])
     #expect(try StreamQuality.high.arguments(address: "100.64.0.20").contains("2560x1440"))
     #expect(try StreamQuality.standard.arguments(address: "100.64.0.20").contains("1920x1080"))
+}
+
+@Test func macPresentationFollowsNegotiatedDesktop60HzProfiles() throws {
+    func flags(_ width: Int, _ height: Int, _ fps: Int, sync: Bool, metal: Bool = false) throws -> [String] {
+        let negotiated = DeskStreamProfile(tier: "auto", width: width, height: height,
+                                           fps: fps, codec: "hevc", bitrateKbps: 50_000)
+        return try StreamQuality.arguments(address: "100.64.0.5", profile: negotiated, synchronize4K: sync, paceMetal: metal)
+            .filter { $0.contains("vsync") || $0.contains("frame-pacing") }
+    }
+    #expect(try flags(3840, 2160, 60, sync: false) == ["--no-vsync", "--no-frame-pacing"])
+    #expect(try flags(3840, 2160, 60, sync: true) == ["--vsync", "--no-frame-pacing"])
+    #expect(try flags(3840, 2160, 30, sync: false).isEmpty)
+    #expect(try flags(2560, 1440, 60, sync: true) == ["--vsync", "--no-frame-pacing"])
+    #expect(try flags(2560, 1440, 60, sync: false) == ["--no-vsync", "--no-frame-pacing"])
+    #expect(try flags(1920, 1080, 60, sync: false) == ["--no-vsync", "--no-frame-pacing"])
+    #expect(try flags(1920, 1080, 60, sync: true) == ["--vsync", "--no-frame-pacing"])
+    #expect(try flags(1920, 1080, 60, sync: false, metal: true) == ["--vsync", "--frame-pacing"])
+    #expect(try flags(3840, 2160, 60, sync: false, metal: true) == ["--no-vsync", "--no-frame-pacing"])
+    #expect(try flags(1920, 1080, 30, sync: false).isEmpty)
+    #expect(try flags(1280, 720, 60, sync: false).isEmpty)
 }
 
 @Test func requiresTLSExceptForLoopback() throws {
@@ -59,7 +79,7 @@ import Testing
 }
 
 @Test func formatsMultiDisplayLabelsAndClientVersion() {
-    #expect(DeskClientInfo.version == "1.0.0")
+    #expect(DeskClientInfo.version == "1.0.1")
     let primary = DeskDisplayInfo(index: 0, name: "主显示器", width: 3840, height: 2160, primary: true)
     let secondary = DeskDisplayInfo(index: 1, name: nil, width: 2560, height: 1440, primary: false)
     #expect(primary.displayName == "主显示器 (3840×2160 · 主屏)")
@@ -146,8 +166,11 @@ import Testing
         direct: DeskStreamProfile(tier: "2160p60", width: 3840, height: 2160, fps: 60, codec: "hevc", bitrateKbps: 50_000),
         relay: DeskStreamProfile(tier: "1080p60", width: 1920, height: 1080, fps: 60, codec: "hevc", bitrateKbps: 12_000))
     #expect(StreamQuality.auto.profile(negotiated: negotiated, direct: true).tier == "2160p60")
-    #expect(StreamQuality.auto.profile(negotiated: negotiated, direct: false).bitrateKbps == 12_000)
-    #expect(StreamQuality.auto.profile(negotiated: nil, direct: false).bitrateKbps == 12_000)
+    #expect(StreamQuality.auto.profile(negotiated: negotiated, direct: false) == .disabled)
+    #expect(StreamQuality.auto.profile(negotiated: nil, direct: false) == .disabled)
+    #expect(throws: DeskError.self) {
+        try StreamQuality.arguments(address: "100.64.0.5", profile: .disabled)
+    }
     let arguments = try StreamQuality.arguments(address: "100.64.0.5", profile: negotiated.direct)
     #expect(arguments.contains("3840x2160"))
     #expect(arguments.contains("50000"))

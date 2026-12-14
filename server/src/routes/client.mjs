@@ -1,5 +1,15 @@
 import { issue } from '../errors.mjs';
 import { compareSemver, validSemver } from '../util.mjs';
+import { matchesWindowsPackage } from '../releases.mjs';
+
+function windowsDownload(releases, format) {
+  // Existing clients have no package parameter. Preserve their configured
+  // endpoint verbatim, then prefer the ordinary single-file installer.
+  if (!format) return releases.windowsDownloadUrl ?? releases.windowsExeDownloadUrl ?? releases.windowsMsiDownloadUrl;
+  const configured = format === 'msi' ? releases.windowsMsiDownloadUrl : releases.windowsExeDownloadUrl;
+  const candidate = configured ?? releases.windowsDownloadUrl;
+  return matchesWindowsPackage(candidate, format) ? candidate : null;
+}
 
 const escapeXml = text => String(text ?? '')
   .replaceAll('&', '&amp;')
@@ -31,22 +41,27 @@ export default async function clientRoutes(app) {
         type: 'object',
         properties: {
           platform: { type: 'string', enum: ['macos', 'windows'] },
+          package: { type: 'string', enum: ['exe', 'msi'], description: 'Windows installation format. Omit for legacy Windows or macOS clients.' },
           version: { type: 'string', maxLength: 40 },
         },
       },
     },
   }, async request => {
     const releases = app.desk.clientReleases;
-    const { platform = 'macos', version = null } = request.query;
+    const { platform = 'macos', version = null, package: format } = request.query;
+    if (format && platform !== 'windows') throw issue(400, 'INVALID_CLIENT_PACKAGE', '仅 Windows 支持指定安装包格式');
     if (version !== null && !validSemver(version)) {
       throw issue(400, 'INVALID_CLIENT_VERSION', '客户端版本号格式无效');
     }
     const base = app.desk.publicUrl ?? `${request.protocol}://${request.host}`;
-    const downloadUrl = platform === 'windows' ? releases.windowsDownloadUrl : releases.macosDownloadUrl;
+    const downloadUrl = platform === 'windows' ? windowsDownload(releases, format) : releases.macosDownloadUrl;
     const feedUrl = platform === 'macos'
       ? (releases.macosSparkleFeedUrl ?? (releases.enabled && releases.macosDownloadUrl ? `${base}/v1/client/appcast.xml` : null))
-      : releases.windowsDownloadUrl;
-    const updateAvailable = Boolean(releases.enabled && version && compareSemver(version, releases.latestVersion) < 0);
+      : downloadUrl;
+    // Legacy clients can use an independently provisioned enterprise URL.
+    // New Windows clients explicitly handle that managed-policy exception.
+    const updateAvailable = Boolean(releases.enabled && (!format || downloadUrl) &&
+      version && compareSemver(version, releases.latestVersion) < 0);
     const forceUpdate = Boolean(version && releases.minVersion && compareSemver(version, releases.minVersion) < 0);
     return {
       enabled: releases.enabled,

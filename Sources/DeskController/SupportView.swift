@@ -1,0 +1,227 @@
+import AppKit
+import Darwin
+import DeskCore
+import SwiftUI
+
+struct PermissionHelp: View {
+    let reason: String
+    let model: ControllerModel
+    let monitor: HostSessionMonitor
+    @State private var checking = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if reason == "capture-permission" || reason == "accessibility-permission" {
+                let capture = reason == "capture-permission"
+                Text(capture ? "请在屏幕与系统音频录制中开启 Desk Remote。若系统单独列出 Sunshine，请检查内置组件的开关，再返回重新检测。" :
+                        "请在辅助功能中允许 desk-agent 和 Sunshine 控制键盘和鼠标。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button(capture ? "打开录屏设置" : "打开辅助功能") {
+                    let pane = capture ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?\(pane)") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                if capture, Bundle.main.bundleURL.pathExtension == "app" {
+                    Button("在访达中定位 Desk Remote") {
+                        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+                    }
+                }
+                if let helper = Bundle.main.resourceURL?.appending(path: "Vendor/Sunshine.app"),
+                   FileManager.default.fileExists(atPath: helper.path) {
+                    Text(capture ? "列表中没有 Desk Remote？将访达中选中的 Desk Remote 拖入权限列表。" : "列表中没有 Sunshine？将访达中选中的内置组件拖入权限列表。")
+                        .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    Button("在访达中定位 Sunshine") {
+                        NSWorkspace.shared.activateFileViewerSelecting([helper])
+                    }
+                }
+            } else {
+                Text("确认显示器已连接并唤醒，桌面已解锁，然后重新检测。")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            if reason == "accessibility-permission" {
+                Button("在访达中定位 desk-agent") {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL.applicationSupportDirectory.appending(path: "DeskRemote/desk-agent")])
+                }
+            }
+            Button(checking ? "正在检测…" : "重新检测串流") {
+                checking = true
+                Task {
+                    defer { checking = false }
+                    do {
+                        _ = try await HostAgentClient.localValue("retry-capture")
+                        await monitor.reload(recheck: true)
+                    } catch { model.sessionError = error.localizedDescription }
+                }
+            }.disabled(checking)
+        }
+    }
+}
+
+private enum Maintenance: String, Identifiable {
+    case repair, uninstall
+    var id: String { rawValue }
+    var title: String { self == .repair ? "修复组件" : "卸载 Desk Remote" }
+    static let helper = "/Library/PrivilegedHelperTools/local.deskremote.maintenance"
+
+    static var installed: Bool {
+        var info = stat()
+        for directory in ["/Library", "/Library/PrivilegedHelperTools"] {
+            guard lstat(directory, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
+                  info.st_uid == 0, info.st_mode & 0o022 == 0 else { return false }
+        }
+        return lstat(helper, &info) == 0 && info.st_mode & S_IFMT == S_IFREG &&
+            info.st_nlink == 1 && info.st_uid == 0 && info.st_mode & 0o022 == 0 &&
+            FileManager.default.isExecutableFile(atPath: helper)
+    }
+
+    func run() async throws {
+        guard Self.installed else { throw DeskError.response("维护工具不可用，请覆盖安装最新版通用包。") }
+        // Both commands are fixed. No path, credentials or options from the UI are passed to the shell.
+        let script = switch self {
+        case .repair: #"do shell script "/Library/PrivilegedHelperTools/local.deskremote.maintenance repair" with administrator privileges"#
+        case .uninstall: #"do shell script "/Library/PrivilegedHelperTools/local.deskremote.maintenance uninstall" with administrator privileges"#
+        }
+        let result = try await MacTools.run(URL(fileURLWithPath: "/usr/bin/osascript"), ["-e", script], timeout: 150)
+        guard result.status == 0 else {
+            throw DeskError.response("操作已取消或未完成。请使用首次安装的 Mac 账号重试，必要时覆盖安装最新版。")
+        }
+    }
+}
+
+struct SupportView: View {
+    let model: ControllerModel
+    let monitor: HostSessionMonitor
+    @Environment(\.dismiss) private var dismiss
+    @State private var action: Maintenance?
+    @State private var checking = false
+    @State private var network = "待检查"
+    @State private var message: String?
+    private var active: Bool {
+        model.busy || model.activeLease != nil || monitor.localDevice?.activeSession != nil ||
+        monitor.localDevice?.pendingSession != nil || monitor.actionBusy
+    }
+    private var registration: String {
+        if monitor.identityIssue != nil { return "登记文件需要恢复" }
+        if monitor.upgradeError != nil { return "代理更新失败" }
+        if monitor.monitorIssue != nil { return "状态无法读取" }
+        if monitor.hostServer == nil { return "未绑定，仅控制其他设备可跳过" }
+        if !monitor.receiving { return "已关闭接收" }
+        return monitor.localDevice == nil ? "正在获取状态" : "已登记"
+    }
+    private var status: [(String, String)] {
+        let issue = monitor.localDevice?.healthReason.flatMap { DeskHostIssue(rawValue: $0)?.rawValue }
+        return [
+            ("控制账号", model.settings == nil ? "未登录" : (model.monitorError == nil ? "已登录" : "无法获取设备")),
+            ("本机登记", registration), ("直连组件", network),
+            ("版本检查", model.versionCheckFailed ? "协调服务不可达或响应异常" : (model.updateStatus == nil ? "暂无结果" : "已检查")),
+            ("串流组件", MacTools.application("Moonlight") != nil && MacTools.application("Sunshine") != nil ? "已安装" : "需要检查安装"),
+            ("接收检测", !monitor.receiving || monitor.localDevice == nil ? "未检测" : (issue ?? "未报告异常")),
+            ("当前会话", model.activeLease == nil ? "未发起连接" : model.videoState.label)
+        ]
+    }
+    private var server: String {
+        model.settings?.server ?? monitor.hostServer ?? HostDeployment.presetServer ?? DeskAPI.defaultServer
+    }
+    private func check() async {
+        guard !checking && !monitor.maintaining else { return }
+        checking = true
+        defer { checking = false }
+        do { try await ManagedNetwork.requireDirectComponents(); network = "仅直连，服务可用" }
+        catch { network = "组件或服务未就绪" }
+        if Task.isCancelled { return }
+        await monitor.reload(recheck: true)
+        if model.settings != nil { await model.refresh() }
+        await model.checkUpdate(serverHint: monitor.hostServer)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("帮助与诊断").font(.title2.bold())
+                Spacer()
+                Text("Desk Remote \(DeskClientInfo.version)").foregroundStyle(.secondary)
+            }
+            GroupBox {
+                VStack(spacing: 8) {
+                    ForEach(status, id: \.0) { label, value in
+                        LabeledContent(label, value: value)
+                    }
+                }.padding(10)
+            }
+            HStack {
+                Button(checking ? "检查中…" : "重新检查") { Task { await check() } }.disabled(checking)
+                Button("复制诊断") {
+                    let report = ["Desk Remote \(DeskClientInfo.version)", ProcessInfo.processInfo.operatingSystemVersionString] +
+                        status.map { "\($0.0)  \($0.1)" }
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(report.joined(separator: "\n"), forType: .string)
+                    message = "诊断已复制，未包含地址、设备码、账号或密码。"
+                }
+                if let reason = monitor.localDevice?.healthReason, monitor.receiving,
+                   ["capture-permission", "accessibility-permission", "capture", "stream"].contains(reason) {
+                    PermissionHelp(reason: reason, model: model, monitor: monitor)
+                }
+            }
+            Text("两端需使用支持直连的版本。若无法建立点对点连接，请检查两端网络是否允许 UDP，或更换网络重试。不会回退到中继。")
+                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            if let update = model.updateStatus, update.forceUpdate || update.updateAvailable {
+                if let url = model.updateDownloadURL { Link("下载 \(update.latestVersion) 更新", destination: url) }
+                else { Text("请联系管理员获取 Mac 版更新。") }
+            }
+            HStack {
+                if let url = URL(string: server), (try? DeskAPI(server: server)) != nil {
+                    Link("打开管理后台", destination: url.appending(path: "admin")).help(server)
+                }
+                Spacer()
+                if let file = Bundle.main.url(forResource: "THIRD-PARTY", withExtension: "txt", subdirectory: "Vendor") {
+                    Button("第三方软件声明") { NSWorkspace.shared.open(file) }
+                }
+            }
+            Divider()
+            if !Maintenance.installed {
+                Text("未找到可用的维护工具，请覆盖安装最新通用包。").foregroundStyle(.orange)
+            } else {
+                Text(active ? "请先结束远程会话，再修复或卸载。" : "修复会重启专属组网服务。卸载会保留设备身份、设置和下载文件。")
+                    .font(.callout).foregroundStyle(.secondary)
+                HStack {
+                    Button("修复组件…") { action = .repair }
+                    Button("卸载…", role: .destructive) { action = .uninstall }
+                }.disabled(active || checking)
+            }
+            if let message { Text(message).font(.callout).textSelection(.enabled) }
+            HStack {
+                if monitor.maintaining { ProgressView().controlSize(.small); Text("正在维护…") }
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .frame(width: 490)
+        .padding(22)
+        .disabled(monitor.maintaining)
+        .interactiveDismissDisabled(monitor.maintaining)
+        .task { await check() }
+        .alert(item: $action) { selected in
+            let detail = selected == .repair ? "专属组网服务和已启用的登录代理会重启，可能中断连接。" :
+                "会移除本机应用和服务并退出。保留本机账户、设备身份和下载文件，不会删除管理后台的登记。"
+            return Alert(title: Text("\(selected.title)？"), message: Text(detail + "需要 Mac 管理员授权。"),
+                         primaryButton: .destructive(Text(selected.title)) {
+                             Task { await perform(selected) }
+                         }, secondaryButton: .cancel(Text("取消")))
+        }
+    }
+
+    private func perform(_ selected: Maintenance) async {
+        guard !active, !monitor.maintaining else { return }
+        monitor.prepareMaintenance()
+        message = nil
+        do {
+            try await selected.run()
+            if selected == .uninstall { monitor.completeUninstall(); NSApplication.shared.terminate(nil); return }
+            message = "修复已执行，正在核对服务状态。"
+        } catch { message = error.localizedDescription }
+        await monitor.finishMaintenance()
+        await check()
+        if message?.hasPrefix("修复已执行") == true { message = "修复已执行，请查看上方检查结果。" }
+    }
+}

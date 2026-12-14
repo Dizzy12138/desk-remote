@@ -203,8 +203,8 @@ import Testing
 
     let endpoint = DeskPeerEndpoint(address: "100.64.0.5", port: 47900, token: "t")
     #expect(DeskPeerTransferPlan.route(endpoint: endpoint, pingSucceeded: true) == .peer)
-    #expect(DeskPeerTransferPlan.route(endpoint: endpoint, pingSucceeded: false) == .relay)
-    #expect(DeskPeerTransferPlan.route(endpoint: nil, pingSucceeded: true) == .relay)
+    #expect(DeskPeerTransferPlan.route(endpoint: endpoint, pingSucceeded: false) == .unavailable)
+    #expect(DeskPeerTransferPlan.route(endpoint: nil, pingSucceeded: true) == .unavailable)
 
     #expect(DeskPeerTransferPlan.hostShouldOffer(transfer: DeskHostTransfer(token: "t", maxFileTransferMb: 5), listening: true))
     #expect(!DeskPeerTransferPlan.hostShouldOffer(transfer: DeskHostTransfer(token: "t", maxFileTransferMb: 5), listening: false))
@@ -222,8 +222,10 @@ import Testing
     #expect(offer.sha256 == sha)
 
     var ledger = DeskOfferLedger()
-    #expect(ledger.acceptOffer(fileId: offer.fileId))
-    #expect(!ledger.acceptOffer(fileId: offer.fileId.uppercased()))
+    let accepted = ledger.acceptOffer(fileId: offer.fileId)
+    let duplicate = ledger.acceptOffer(fileId: offer.fileId.uppercased())
+    #expect(accepted)
+    #expect(!duplicate)
     ledger.noteRelayRequested(offer)
     let relayedID = "11111111-2222-3333-4444-555555555555"
     #expect(ledger.classifyTransferred(fileId: relayedID, size: 42, sha256: sha.uppercased())

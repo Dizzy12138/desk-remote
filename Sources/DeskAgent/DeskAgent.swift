@@ -6,23 +6,9 @@ import DeskCore
 import Foundation
 import Security
 
-private struct StoredAgentState: Codable {
-    let server: String
-    var credential: String?
-    let name: String
-    let address: String?
-    var pendingInvitation: String?
-    var id: String?
-    var awaitingApproval: Bool?
-    var controllerKey: String?
-    var deploymentRegistered: Bool?
-    var hostOnlyDeployment: Bool?
-    var localConnectionPassword: String?
-}
-
-private struct AgentState {
-    let server: String
+private struct AgentState: Codable {
     let credential: String
+    let server: String
     let name: String
     let address: String?
     var pendingInvitation: String?
@@ -36,57 +22,46 @@ private struct AgentState {
     var isRegistered: Bool { pendingInvitation == nil && awaitingApproval != true }
 }
 
-private enum AgentKeychain {
-    private static let service = "com.deskremote.agent"
+/// These cases require the owner to restore an existing identity. They must never initiate enrollment.
+private enum IdentityError: LocalizedError {
+    case missingCredentials
+    case unreadable
 
-    static func read(account: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-        ]
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data else { return nil }
-        return String(data: data, encoding: .utf8)
-    }
-
-    static func write(_ value: String, account: String) -> Bool {
-        let data = Data(value.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
-        if status == errSecSuccess { return true }
-        if status == errSecItemNotFound {
-            var item = query
-            item[kSecValueData as String] = data
-            item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-            return SecItemAdd(item as CFDictionary, nil) == errSecSuccess
+    var errorDescription: String? {
+        switch self {
+        case .missingCredentials:
+            "本机 agent.json 缺少凭据，可能仅保存在旧版钥匙串中。已保留原身份。请从本机备份恢复含凭据的 agent.json 后重新打开应用。没有备份时请联系管理员核对旧设备后再手动登记。"
+        case .unreadable:
+            "无法安全读取本机 agent.json，已停止登记。请检查文件归属、权限和内容，或从本机备份恢复后重试。"
         }
-        return false
     }
 }
 
-@main
-enum DeskAgent {
+/// Recheck a restarting stream without permanently accelerating idle heartbeats.
+struct StreamRecoverySchedule {
+    private var remaining = 6
+    mutating func retrySoon(after issue: DeskHostIssue?) -> Bool {
+        guard issue == .starting || issue == .stream else {
+            self = Self()
+            return false
+        }
+        guard remaining > 0 else { return false }
+        remaining -= 1
+        return true
+    }
+}
+
+package enum DeskAgent {
     private static let environment = ProcessInfo.processInfo.environment
     private static let stateFile = environment["DESK_AGENT_STATE"].map { URL(fileURLWithPath: $0) }
         ?? URL.applicationSupportDirectory.appending(path: "DeskRemote/agent.json")
     private static var captureRetryFile: URL { stateFile.deletingLastPathComponent().appending(path: "retry-capture") }
     private static var disconnectStreamFile: URL { stateFile.deletingLastPathComponent().appending(path: "disconnect-stream") }
-    private static var keychainPrefix: String { stateFile.standardizedFileURL.path }
-    // Secrets stay in the 0600 state file by default (see LocalSecretStorage); the legacy Keychain is opt-in
-    // because it prompts for the login password whenever an ad-hoc signed agent binary is rebuilt.
-    private static var useKeychain: Bool { environment["DESK_AGENT_USE_KEYCHAIN"] == "1" }
+    private static var reception: DeskReception { DeskReception(directory: stateFile.deletingLastPathComponent()) }
     private static var usesDefaultStateLocation: Bool { environment["DESK_AGENT_STATE"] == nil }
 
-    static func main() async {
+    @MainActor package static func runCommand() async {
         umask(0o077)
-        enforceStoragePermissions()
         do {
             let arguments = Array(CommandLine.arguments.dropFirst())
             switch arguments.first {
@@ -94,9 +69,7 @@ enum DeskAgent {
                 guard arguments.count == 2 else { throw DeskError.response("请提供管理地址。") }
                 try writeRegistration(await requestRegistration(server: arguments[1]))
             case "registered-server":
-                if FileManager.default.fileExists(atPath: stateFile.path),
-                   let state = try? load(),
-                   state.isRegistered {
+                if let state = try loadIfPresent(), state.isRegistered {
                     print(state.server)
                 }
             case "local-identity":
@@ -142,12 +115,27 @@ enum DeskAgent {
                     try await replaceLocalConnectionPassword(pwd, api: api)
                     print(pwd)
                 }
+            case "pause-reception", "resume-reception":
+                let state = try load()
+                guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
+                let api = try deviceAPI(state)
+                let enable = arguments.first == "resume-reception"
+                // Stopping does not require server availability. Resumption must
+                // never revive an old lease while a delayed disconnect is in flight.
+                if !enable { try reception.pause() }
+                guard !reception.enabled else { return }
+                try await reportPaused(api)
+                if enable {
+                    try reception.resume()
+                    try? Data().write(to: captureRetryFile, options: .atomic)
+                }
             case "approve-session", "reject-session", "disconnect-session":
                 guard arguments.count == 2 else { throw DeskError.response("缺少会话标识。") }
                 let state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
                 let api = try deviceAPI(state)
                 if arguments.first == "approve-session" {
+                    guard reception.enabled else { throw DeskError.response("本机已关闭接收连接。") }
                     try await api.decideHostSession(lease: arguments[1], approve: true)
                 } else if arguments.first == "reject-session" {
                     try await api.decideHostSession(lease: arguments[1], approve: false)
@@ -170,12 +158,17 @@ enum DeskAgent {
             case "registration-status":
                 try writeRegistration(await registrationStatus(load()))
             case "send-file":
-                // Host → controller: queued for the running agent, which offers the file for direct download over the
-                // mesh, or uploads it through the server relay when that is not possible.
-                guard arguments.count == 2 else { throw DeskError.response("用法：desk-agent send-file <文件路径>") }
+                guard arguments.count == 3 else { throw DeskError.response("用法：desk-agent send-file <会话标识> <文件路径>") }
                 let state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
-                let queued = try HostFileOutbox.enqueue(URL(fileURLWithPath: arguments[1]),
+                guard reception.enabled else { throw DeskError.response("已关闭接收连接。") }
+                let device = try await deviceAPI(state).localDevice()
+                guard let active = device.activeSession, active.lease == arguments[1], active.transfer != nil,
+                      active.directOnly == true, let source = active.controllerAddress else {
+                    throw DeskError.response("当前会话没有可用的直连文件通道。")
+                }
+                try await ManagedNetwork.probePath(to: source).requireDirect()
+                let queued = try HostFileOutbox.enqueue(URL(fileURLWithPath: arguments[2]), lease: active.lease,
                                                         stateDirectory: stateFile.deletingLastPathComponent())
                 print("已提交发送：\(queued.lastPathComponent)")
             case "retry-capture":
@@ -226,6 +219,9 @@ enum DeskAgent {
                 let state = try await register(server: environment["DESK_SERVER"], invitation: environment["DESK_INVITATION"])
                 print(state.id.map { "设备 ID：\($0)" } ?? "此 Mac 已注册。")
             case "session-guard":
+                guard HostSessionControls.actionsEnabled else {
+                    throw DeskError.response("当前版本暂不支持隐私屏、屏蔽本地输入和远程锁屏。")
+                }
                 // Child process started by `run` while privacy screen / input blocking is on (HostSessionGuard.swift).
                 let privacy = arguments.contains("--privacy")
                 let blockInput = arguments.contains("--block-input")
@@ -239,28 +235,48 @@ enum DeskAgent {
                 } else {
                     let directory = stateFile.deletingLastPathComponent()
                     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                    let runLock = open(directory.appending(path: "agent-run.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW, 0o600)
-                    if runLock >= 0, flock(runLock, LOCK_EX | LOCK_NB) != 0 {
+                    let runLock = open(directory.appending(path: "agent-run.lock").path, O_CREAT | O_WRONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+                    guard runLock >= 0 else { throw DeskError.response("无法确认本机后台运行状态。") }
+                    if flock(runLock, LOCK_EX | LOCK_NB) != 0 {
                         close(runLock)
                         return
                     }
-                    if state.localConnectionPassword?.isEmpty != false {
+                    defer { close(runLock) }
+                    if reception.enabled, state.localConnectionPassword?.isEmpty != false {
                         // Under the state lock: the app may run `get-connection-password` at the same moment.
                         if let pwd = try? await ensureLocalConnectionPassword(api: api) {
                             state.localConnectionPassword = pwd
                         }
                     }
-                    try await monitor(state: state, api: api)
+                    // launchctl and the foreground fallback both stop us with SIGTERM.
+                    // Let the monitor revoke this run's media and file connections first.
+                    signal(SIGTERM, SIG_IGN)
+                    let end = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global())
+                    let task = Task { try await monitor(state: state, api: api) }
+                    // This handler runs on a global queue. Inheriting runCommand's
+                    // MainActor isolation traps before shutdown can revoke the host.
+                    end.setEventHandler { @Sendable in task.cancel() }
+                    end.resume()
+                    defer { end.cancel() }
+                    do {
+                        try await task.value
+                    } catch {
+                        // URLSession can report a transport error when cancellation
+                        // interrupts the initial network policy request.
+                        if task.isCancelled || error is CancellationError { return }
+                        throw error
+                    }
                 }
             default:
-                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <配置.json> | setup-url [--rebind] <链接> | setup-managed | enroll | run | once | local-identity [--show-secret] | bind-controller-host <控制端地址> | send-file <文件路径>")
+                throw DeskError.response("用法：desk-agent request-registration <管理地址> | registration-status | finish-registration | setup <配置.json> | setup-url [--rebind] <链接> | setup-managed | enroll | run | once | local-identity [--show-secret] | bind-controller-host <控制端地址> | send-file <会话标识> <文件路径>")
             }
         } catch {
             FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
             // The LaunchAgent restarts `run` only after a failing exit. Errors that a restart cannot fix
             // (not registered, credential revoked) exit 0 so launchd stops; re-registration restarts the agent.
             if CommandLine.arguments.dropFirst().first == "run", isPermanentRunFailure(error) { exit(0) }
-            exit(1)
+            // EX_CONFIG lets the UI distinguish a preserved legacy identity from a first installation.
+            exit(error is IdentityError ? EX_CONFIG : 1)
         }
     }
 
@@ -278,7 +294,7 @@ enum DeskAgent {
 
     private static func requestRegistration(server: String) async throws -> DeskDeviceRegistration {
         let management = try DeskAPI(server: server)
-        let loaded = FileManager.default.fileExists(atPath: stateFile.path) ? (try? load()) : nil
+        let loaded = try loadIfPresent()
         var state = try loaded ?? makeState(server: server)
         if !serverMatches(server, state: state) {
             guard !state.isRegistered, state.pendingInvitation == nil,
@@ -328,13 +344,13 @@ enum DeskAgent {
         let address = environment["DESK_ADDRESS"]
         if let address, !isPrivateIPv4(address) { throw DeskError.invalidAddress }
         let name = environment["DESK_DEVICE_NAME"] ?? Host.current().localizedName ?? "Mac"
-        return try AgentState(server: server, credential: generateCredential(), name: String(name.prefix(100)),
+        return try AgentState(credential: generateCredential(), server: server, name: String(name.prefix(100)),
                               address: address, pendingInvitation: nil, id: nil, awaitingApproval: true)
     }
 
     private static func register(server: String?, invitation: String?) async throws -> AgentState {
         var state: AgentState
-        if FileManager.default.fileExists(atPath: stateFile.path), let existing = try? load() {
+        if let existing = try loadIfPresent() {
             state = existing
             try requireMatchingServer(server, state: state)
             if state.isRegistered { return state }
@@ -383,8 +399,8 @@ enum DeskAgent {
         defer { close(lock) }
         guard flock(lock, LOCK_EX) == 0 else { throw DeskError.response("无法锁定本机注册配置。") }
 
+        let loaded = try loadIfPresent()
         let canRebind = allowRebind && (DeskManagedPolicy.current().server?.isEmpty ?? true)
-        let loaded = FileManager.default.fileExists(atPath: stateFile.path) ? (try? load()) : nil
         var state = try loaded ?? makeState(server: profile.server)
         if !serverMatches(profile.server, state: state) {
             if canRebind {
@@ -401,7 +417,9 @@ enum DeskAgent {
             let key = wantsController ? try (target.controllerKey ?? generateCredential()) : nil
             target.id = id
             if let key { target.controllerKey = key }
-            try save(target)
+            // Never replace a working registration before the server has accepted the
+            // change. A fresh install still persists its ID for idempotent retries.
+            if loaded?.isRegistered != true { try save(target) }
             let api = try deviceAPI(target)
             return try await api.deploy(
                 invitation: profile.invitation,
@@ -412,17 +430,7 @@ enum DeskAgent {
             )
         }
 
-        let deployed: DeskDeployResult
-        do {
-            deployed = try await performDeploy(&state)
-        } catch let error as DeskError where canRebind {
-            if case .response(_, let status) = error, status == 409 || status == 403 {
-                state = try makeState(server: profile.server)
-                deployed = try await performDeploy(&state)
-            } else {
-                throw error
-            }
-        }
+        let deployed = try await performDeploy(&state)
 
         state.id = deployed.id
         state.awaitingApproval = nil
@@ -439,7 +447,7 @@ enum DeskAgent {
     private static func complete(_ savedState: AgentState, invitation: String, api: DeskAPI) async throws -> AgentState {
         var state = savedState
         state.id = try await api.enroll(invitation: invitation, credential: state.credential,
-                                        name: state.name, address: locateAddress(state), id: state.id)
+                                        name: state.name, address: state.address, id: state.id)
         state.pendingInvitation = nil
         state.awaitingApproval = nil
         try save(state)
@@ -471,7 +479,9 @@ enum DeskAgent {
     }
 
     private static func heartbeat(state: AgentState, api: DeskAPI) async throws {
-        let address = locateAddress(state)
+        guard reception.enabled else { return try await reportPaused(api) }
+        // A one-shot enrollment heartbeat must never borrow another application's network address.
+        let address = state.address
         try await api.heartbeat(
             ready: DeskAPI.sunshineReady(),
             address: address,
@@ -480,7 +490,16 @@ enum DeskAgent {
         )
     }
 
+    private static func reportPaused(_ api: DeskAPI) async throws {
+        try await api.heartbeat(ready: false, address: nil, issue: .receiveDisabled, reportsP2PFilePort: true)
+        let device = try await api.localDevice()
+        if let lease = device.activeSession?.lease ?? device.pendingSession?.lease {
+            try await api.disconnectHostSession(lease: lease)
+        }
+    }
+
     private static func isPermanentRunFailure(_ error: any Error) -> Bool {
+        if error is IdentityError { return true }
         if !FileManager.default.fileExists(atPath: stateFile.path) { return true }
         if (try? load())?.isRegistered == false { return true }
         if case DeskError.unauthorized = error { return true }
@@ -514,8 +533,6 @@ enum DeskAgent {
 
     private actor HostPushInbox {
         private var connected = false
-        private var latestJob: PairingJob?
-        private var requestedDisplayIndex: Int?
         private var waiter: CheckedContinuation<Void, Never>?
         private var waiterTimeout: Task<Void, Never>?
         private var waiterGeneration: UInt64 = 0
@@ -529,27 +546,13 @@ enum DeskAgent {
             connected
         }
 
-        func push(job: PairingJob?, displayIndex: Int?) {
-            if let job { latestJob = job }
-            if let displayIndex { requestedDisplayIndex = displayIndex }
+        func wake() {
             if waiter != nil {
                 resumeWaiter()
             } else {
                 // Nobody is waiting yet (the main loop is busy); make the next waitNext return at once.
                 pendingPush = true
             }
-        }
-
-        func takeJob() -> PairingJob? {
-            let job = latestJob
-            latestJob = nil
-            return job
-        }
-
-        func takeDisplayIndex() -> Int? {
-            let idx = requestedDisplayIndex
-            requestedDisplayIndex = nil
-            return idx
         }
 
         /// Suspends until a push arrives or `maxDelay` elapses, whichever comes first.
@@ -588,129 +591,176 @@ enum DeskAgent {
         }
     }
 
-    private static func handleHostDataChannelEvent(_ payload: DeskHostEventPayload, api: DeskAPI) async {
-        guard let lease = payload.lease ?? payload.localDevice.activeSession?.lease else { return }
-        if payload.type == "clipboard-updated", payload.direction == "controller-to-host" {
-            if let state = try? await api.pullClipboard(lease: lease), let text = state.text, !text.isEmpty {
-                await MainActor.run {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(text, forType: .string)
-                }
-            }
-        } else if payload.type == "file-transferred", payload.direction == "controller-to-host",
-                  let fileId = payload.fileId {
-            let target = HostDownloads.destination(for: payload.name ?? "received.bin")
-            let name = target.lastPathComponent
-            // Resumable: `.part` + Range after network drops, SHA-256 verified before the final rename. Runs in
-            // its own task so a large file never holds up later host events (controls, lock, end of session).
-            Task {
-                do {
-                    try await api.downloadSessionFileResumable(lease: lease, fileId: fileId, destination: target)
-                } catch {
-                    FileHandle.standardError.write(Data("接收文件「\(name)」失败：\(error.localizedDescription)\n".utf8))
-                }
-            }
-        } else if payload.type == "file-delivered", payload.direction == "host-to-controller" {
-            // The controller verified a file it downloaded directly from this Mac (it already had the offer).
-            FileHandle.standardError.write(Data("控制端已直连收到「\(payload.name ?? "文件")」。\n".utf8))
-        }
-    }
-
     private static func monitorManaged(api: DeskAPI) async throws {
         let sunshine = ManagedSunshine(directory: stateFile.deletingLastPathComponent().appending(path: "Sunshine"))
         let inbox = HostPushInbox()
         let sessionControls = HostSessionControls()
-        // Peer-to-peer session files on the mesh address (TCP 47900); the server relay stays the fallback.
+        // The file listener accepts only the verified controller address of the current lease.
         let peerFiles = PeerFileHost(api: api,
                                      incomingDirectory: stateFile.deletingLastPathComponent().appending(path: "p2p-incoming"))
+        let authorization = HostAuthorization(device: { try await api.localDevice() },
+                                              pairing: { try await api.pendingPairing() }) { generation, lease in
+            async let stopped: Void = sunshine.stop(revokedAt: generation)
+            await peerFiles.observe(session: nil, generation: generation)
+            await sessionControls.observe(activeSession: nil, eventLease: nil, eventControls: nil)
+            if let lease {
+                HostFileOutbox.discard(lease: lease, stateDirectory: stateFile.deletingLastPathComponent())
+            }
+            await stopped
+            await inbox.wake()
+        }
+
+        // Neither a pending Sunshine request nor a blocked network/heartbeat call may delay expiration.
+        let watchdog = Task {
+            while !Task.isCancelled {
+                await authorization.setReceiving(reception.enabled)
+                await authorization.expireIfNeeded()
+                try? await Task.sleep(for: .milliseconds(250))
+            }
+        }
+        let revalidation = Task {
+            while !Task.isCancelled {
+                if !reception.enabled {
+                    await authorization.setReceiving(false)
+                    try? await Task.sleep(for: .milliseconds(500))
+                    continue
+                }
+                let before = await authorization.current
+                await authorization.refreshIfDue(connected: inbox.isConnected())
+                let after = await authorization.current
+                if before?.generation != after?.generation || before?.session != after?.session {
+                    await inbox.wake()
+                }
+                try? await Task.sleep(for: .milliseconds(500))
+            }
+        }
         let eventWatcher = Task {
             var backoff = 1
             while !Task.isCancelled {
                 do {
                     try await api.streamHostEvents(
-                        onConnected: {
-                            await inbox.setConnected(true)
-                        },
+                        onConnected: { await inbox.setConnected(true) },
                         onEvent: { payload in
-                            let display = payload.displayIndex ?? payload.localDevice.activeSession?.displayIndex
-                            await inbox.push(job: payload.pairingJob, displayIndex: display)
-                            await sessionControls.observe(activeSession: payload.localDevice.activeSession,
-                                                          eventLease: payload.lease, eventControls: payload.controls)
-                            await peerFiles.observe(session: payload.localDevice.activeSession)
-                            if payload.type == "lock-requested" {
-                                await sessionControls.lockRequested()
+                            await authorization.observe(payload)
+                            await inbox.wake()
+                            if payload.type == "lock-requested" { await sessionControls.lockRequested() }
+                            if payload.type == "file-delivered", payload.direction == "host-to-controller" {
+                                FileHandle.standardError.write(Data("控制端已直连收到「\(payload.name ?? "文件")」。\n".utf8))
                             }
-                            if payload.type == "file-relay-requested", let lease = payload.lease,
-                               let fileId = payload.fileId {
-                                await peerFiles.relayRequested(lease: lease, fileId: fileId)
-                            }
-                            await handleHostDataChannelEvent(payload, api: api)
                         }
                     )
                     backoff = 1
                 } catch {
+                    await authorization.failed(error)
                     backoff = min(backoff * 2, 15)
                 }
                 await inbox.setConnected(false)
                 try? await Task.sleep(for: .seconds(backoff))
             }
         }
-        defer {
-            eventWatcher.cancel()
-            Task { await peerFiles.shutdown() }
-        }
 
         var address: String?
         var nextHeartbeat = ContinuousClock.now
+        var recovery = StreamRecoverySchedule()
         var lastError: String?
-        // A pairing job is retried until Sunshine accepts it (Moonlight may start pairing after the job arrives),
-        // for at most two minutes; a new PIN for the same lease replaces it (mobile Moonlight picks its own PIN).
-        var retainedJob: PairingJob?
-        var retainedSince = ContinuousClock.now
+        var verifiedGeneration: UInt64?
+        var rejectedLease: String?
+        var pausedHeartbeat = ContinuousClock.now
         while !Task.isCancelled {
-            if await inbox.isConnected() {
-                await sessionControls.noteContact()
-            } else if await sessionControls.hasActiveSession {
-                // Event stream down: follow the session by polling so the overlay never outlives it.
-                if let device = try? await api.localDevice() {
-                    await sessionControls.observe(activeSession: device.activeSession, eventLease: nil, eventControls: nil)
-                    await peerFiles.observe(session: device.activeSession)
+            if !reception.enabled {
+                await authorization.setReceiving(false)
+                verifiedGeneration = nil
+                address = nil
+                if ContinuousClock.now >= pausedHeartbeat {
+                    do {
+                        try await reportPaused(api)
+                        pausedHeartbeat = .now + .seconds(27)
+                    } catch {
+                        pausedHeartbeat = .now + .seconds(5)
+                    }
                 }
-                await sessionControls.expireIfStale(after: .seconds(60))
+                await inbox.waitNext(maxDelay: .seconds(1))
+                continue
             }
-            await sessionControls.maintain()
-            if (try? FileManager.default.removeItem(at: disconnectStreamFile)) != nil {
-                await sunshine.stop()
+            pausedHeartbeat = .now
+            guard let snapshot = await authorization.current else {
+                verifiedGeneration = nil
                 nextHeartbeat = .now
+                await inbox.waitNext(maxDelay: .seconds(1))
+                continue
+            }
+            let generation = snapshot.generation
+            let active = snapshot.session
+            if generation != verifiedGeneration {
+                nextHeartbeat = .now
+                recovery = StreamRecoverySchedule()
+            }
+            if let active {
+                guard active.lease != rejectedLease else {
+                    await inbox.waitNext(maxDelay: .seconds(2))
+                    continue
+                }
+                let path = await ManagedNetwork.probePath(to: active.controllerAddress ?? "",
+                                                           establishing: verifiedGeneration != generation)
+                guard await authorization.current?.generation == generation else { continue }
+                guard active.directOnly == true, path.direct else {
+                    rejectedLease = active.lease
+                    await authorization.revoke()
+                    FileHandle.standardError.write(Data("无法确认控制端直连，已停止串流和文件传输。\n".utf8))
+                    try? await api.disconnectHostSession(lease: active.lease)
+                    continue
+                }
+            }
+            verifiedGeneration = generation
+            await sessionControls.observe(activeSession: active, eventLease: nil, eventControls: nil)
+            await peerFiles.observe(session: active, generation: generation)
+            if (try? FileManager.default.removeItem(at: disconnectStreamFile)) != nil {
+                await authorization.revoke()
+                continue
             } else if (try? FileManager.default.removeItem(at: captureRetryFile)) != nil,
                       let issue = await sunshine.issue(), issue != .starting {
                 await sunshine.stop()
                 nextHeartbeat = .now
             }
-            if let nextDisplay = await inbox.takeDisplayIndex() {
-                try? await sunshine.switchDisplay(index: nextDisplay)
+            if let nextDisplay = active?.displayIndex {
+                try? await sunshine.switchDisplay(index: nextDisplay, generation: generation)
             }
-            for file in HostFileOutbox.drain(stateDirectory: stateFile.deletingLastPathComponent()) {
-                Task { await peerFiles.send(fileURL: file) }
+            if let active, active.transfer != nil {
+                for file in HostFileOutbox.drain(stateDirectory: stateFile.deletingLastPathComponent(), lease: active.lease) {
+                    Task { await peerFiles.send(fileURL: file, requestedLease: active.lease, generation: generation) }
+                }
             }
             if ContinuousClock.now >= nextHeartbeat {
                 nextHeartbeat = .now + .seconds(27)
                 address = nil
                 do {
-                    address = try await ManagedNetwork.connect(api: api, role: .host)
-                    try await sunshine.start()
+                    let local = try await ManagedNetwork.connect(api: api, role: .host)
+                    guard await authorization.current?.generation == generation else { continue }
+                    guard Self.hasMeshInterface(local) else {
+                        await sunshine.stop()
+                        throw DeskError.response("本机组网地址还未生效，正在等待网络就绪。")
+                    }
+                    address = local
+                    try await sunshine.start(address: local, generation: generation)
                     lastError = nil
                 } catch {
+                    if await authorization.failed(error) { continue }
                     if error.localizedDescription != lastError {
                         lastError = error.localizedDescription
                         FileHandle.standardError.write(Data("\(error.localizedDescription)\n".utf8))
                     }
                 }
                 var issue: DeskHostIssue? = if address != nil { await sunshine.issue() } else { .network }
+                // Revocation closes the host. Do not leave a restarted encoder
+                // marked unavailable for a full idle heartbeat interval.
+                if recovery.retrySoon(after: issue) {
+                    nextHeartbeat = .now + .seconds(1)
+                }
                 if issue == nil && !AXIsProcessTrusted() {
                     issue = .accessibilityPermission
                 }
                 let peerListening = await peerFiles.ensureListening(address: address)
+                guard await authorization.current?.generation == generation else { continue }
                 do {
                     try await api.heartbeat(
                         ready: issue == nil,
@@ -722,97 +772,84 @@ enum DeskAgent {
                         p2pFilePort: peerListening ? DeskPeerTransferPlan.port : nil,
                         reportsP2PFilePort: true
                     )
-                }
-                catch DeskError.unauthorized(let message) { throw DeskError.unauthorized(message) }
-                catch { /* Retry the heartbeat on the next interval. */ }
-            }
-            if let pushed = await inbox.takeJob() {
-                if retainedJob?.lease != pushed.lease || retainedJob?.pin != pushed.pin { retainedSince = .now }
-                retainedJob = pushed
-            } else if !(await inbox.isConnected()), let polled = try? await api.pendingPairing() {
-                if retainedJob?.lease != polled.lease || retainedJob?.pin != polled.pin { retainedSince = .now }
-                retainedJob = polled
-            }
-            if let job = retainedJob {
-                if ContinuousClock.now - retainedSince > .seconds(120) {
-                    retainedJob = nil
-                } else if address != nil, sunshine.running, (try? await sunshine.handle(job)) == true {
-                    retainedJob = nil
+                } catch {
+                    if await authorization.failed(error) { continue }
                 }
             }
-            await inbox.waitNext(maxDelay: .seconds(2))
+            if address != nil, let job = await authorization.pendingJob,
+               await authorization.current?.generation == generation,
+               (try? await sunshine.handle(job, generation: generation, confirm: {
+                   await authorization.confirm(job, generation: generation)
+               })) == true {
+                await authorization.consumed(job)
+            }
+            await inbox.waitNext(maxDelay: nextHeartbeat <= .now + .seconds(1) ? .seconds(1) : .seconds(2))
         }
+        eventWatcher.cancel()
+        revalidation.cancel()
+        watchdog.cancel()
+        await authorization.revoke()
+        await peerFiles.shutdown()
+        await sunshine.stop()
     }
 
-    private static func locateAddress(_ state: AgentState) -> String? {
-        if let address = state.address { return address }
-        let candidates = [
-            "/usr/local/bin/tailscale",
-            "/opt/homebrew/bin/tailscale",
-            "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-            URL.homeDirectory.appending(path: "Applications/Tailscale.app/Contents/MacOS/Tailscale").path,
-        ]
-        for candidate in candidates where FileManager.default.isExecutableFile(atPath: candidate) {
-            let process = Process()
-            let output = Pipe()
-            let done = DispatchSemaphore(value: 0)
-            process.executableURL = URL(fileURLWithPath: candidate)
-            process.arguments = ["ip", "-4"]
-            process.environment = environment.filter { !$0.key.hasPrefix("DESK_") }
-                .merging(["TAILSCALE_BE_CLI": "1"]) { _, new in new }
-            process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
-            process.terminationHandler = { _ in done.signal() }
-            do { try process.run() } catch { continue }
-            guard done.wait(timeout: .now() + 2) == .success else {
-                if process.isRunning { process.terminate() }
-                continue
-            }
-            guard process.terminationStatus == 0 else { continue }
-            let data = output.fileHandleForReading.readDataToEndOfFile()
-            let address = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-            if isTailnetIPv4(address) { return address }
+    /// Require an address on a live local interface in addition to the daemon's identity.
+    private static func hasMeshInterface(_ address: String) -> Bool {
+        guard isTailnetIPv4(address) else { return false }
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0, let first = list else { return false }
+        defer { freeifaddrs(first) }
+        var expected = in_addr()
+        guard inet_pton(AF_INET, address, &expected) == 1 else { return false }
+        var cursor = list
+        while let entry = cursor?.pointee {
+            cursor = entry.ifa_next
+            guard entry.ifa_flags & UInt32(IFF_UP) != 0, let addr = entry.ifa_addr,
+                  addr.pointee.sa_family == AF_INET else { continue }
+            let local = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+            if local.s_addr == expected.s_addr { return true }
         }
-        return nil
+        return false
+    }
+
+    /// ENOENT is the only condition that permits creating a new identity. Do not follow links,
+    /// rewrite files on read, or consult a different credential store based on an inherited environment.
+    private static func loadIfPresent() throws -> AgentState? {
+        let fd = open(stateFile.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else {
+            if errno == ENOENT { return nil }
+            throw IdentityError.unreadable
+        }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_uid == geteuid(), info.st_nlink == 1,
+              info.st_mode & 0o7777 == 0o600 || fchmod(fd, 0o600) == 0 else {
+            throw IdentityError.unreadable
+        }
+        try secureStateDirectory()
+        let state: AgentState
+        do {
+            state = try JSONDecoder().decode(AgentState.self, from: file.readToEnd() ?? Data())
+        } catch DecodingError.keyNotFound(let key, _) where key.stringValue == "credential" {
+            throw IdentityError.missingCredentials
+        } catch DecodingError.valueNotFound(_, let context) where context.codingPath.last?.stringValue == "credential" {
+            throw IdentityError.missingCredentials
+        } catch {
+            throw IdentityError.unreadable
+        }
+        // Pre-host-only deployment profiles also included a controller key.
+        let needsController = state.deploymentRegistered == true && state.hostOnlyDeployment != true
+        guard !state.credential.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !needsController || state.controllerKey?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false else {
+            throw IdentityError.missingCredentials
+        }
+        return state
     }
 
     private static func load() throws -> AgentState {
-        let raw = try JSONDecoder().decode(StoredAgentState.self, from: Data(contentsOf: stateFile))
-        let deviceAccount = "device:\(keychainPrefix)"
-        let controllerAccount = "controller:\(keychainPrefix)"
-        let credential: String
-        var shouldRewrite = false
-        if useKeychain, let stored = AgentKeychain.read(account: deviceAccount) {
-            credential = stored
-            if raw.credential != nil { shouldRewrite = true }
-        } else if let plain = raw.credential {
-            credential = plain
-            if useKeychain && AgentKeychain.write(plain, account: deviceAccount) {
-                shouldRewrite = true
-            }
-        } else {
-            throw DeskError.response("本机设备凭据需要重新登记。")
-        }
-
-        var controllerKey = raw.controllerKey
-        if useKeychain {
-            if let storedController = AgentKeychain.read(account: controllerAccount) {
-                controllerKey = storedController
-                if raw.controllerKey != nil { shouldRewrite = true }
-            } else if let plainController = raw.controllerKey,
-                      AgentKeychain.write(plainController, account: controllerAccount) {
-                shouldRewrite = true
-            }
-        }
-
-        let state = AgentState(
-            server: raw.server, credential: credential, name: raw.name, address: raw.address,
-            pendingInvitation: raw.pendingInvitation, id: raw.id, awaitingApproval: raw.awaitingApproval,
-            controllerKey: controllerKey, deploymentRegistered: raw.deploymentRegistered,
-            hostOnlyDeployment: raw.hostOnlyDeployment,
-            localConnectionPassword: raw.localConnectionPassword
-        )
-        if shouldRewrite { try? save(state) }
+        guard let state = try loadIfPresent() else { throw DeskError.response("请先登记这台 Mac。") }
         return state
     }
 
@@ -822,37 +859,18 @@ enum DeskAgent {
             withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        let deviceInKeychain = useKeychain && AgentKeychain.write(state.credential, account: "device:\(keychainPrefix)")
-        let controllerInKeychain = useKeychain && (state.controllerKey.map {
-            AgentKeychain.write($0, account: "controller:\(keychainPrefix)")
-        } ?? true)
-        let disk = StoredAgentState(
-            server: state.server,
-            credential: deviceInKeychain ? nil : state.credential,
-            name: state.name,
-            address: state.address,
-            pendingInvitation: state.pendingInvitation,
-            id: state.id,
-            awaitingApproval: state.awaitingApproval,
-            controllerKey: controllerInKeychain ? nil : state.controllerKey,
-            deploymentRegistered: state.deploymentRegistered,
-            hostOnlyDeployment: state.hostOnlyDeployment,
-            localConnectionPassword: state.localConnectionPassword
-        )
-        try JSONEncoder().encode(disk).write(to: stateFile, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: stateFile.path)
-        enforceStoragePermissions()
+        try secureStateDirectory()
+        try JSONEncoder().encode(state).write(to: stateFile, options: .atomic)
+        guard LocalSecretStorage.restrictPermissions(atPath: stateFile.path, mode: 0o600) else {
+            throw IdentityError.unreadable
+        }
     }
 
-    /// Re-applies 0700 on the default state directory and 0600 on the state file, repairing permissions
-    /// that were loosened by older builds, restores or manual edits. A custom DESK_AGENT_STATE location
-    /// only has its file tightened, so an override such as ~/agent.json never chmods the home folder.
-    private static func enforceStoragePermissions() {
-        if usesDefaultStateLocation {
-            LocalSecretStorage.restrictPermissions(atPath: stateFile.deletingLastPathComponent().path, mode: 0o700)
-        }
-        if FileManager.default.fileExists(atPath: stateFile.path) {
-            LocalSecretStorage.restrictPermissions(atPath: stateFile.path, mode: 0o600)
+    /// A custom DESK_AGENT_STATE path may share a directory with unrelated files.
+    private static func secureStateDirectory() throws {
+        if usesDefaultStateLocation,
+           !LocalSecretStorage.restrictPermissions(atPath: stateFile.deletingLastPathComponent().path, mode: 0o700) {
+            throw IdentityError.unreadable
         }
     }
 

@@ -138,27 +138,23 @@ enum ScreenLocker {
 /// asked for. When the session ends (released, expired or disconnected) the helper is always stopped, and the
 /// screen is locked if the last known `lockOnEnd` was on.
 actor HostSessionControls {
-    private var lease: String?
+    // No remote privacy, input blocking or screen locking before real-device validation.
+    static let actionsEnabled = false
+    private(set) var active: DeskHostSession?
+    private var lease: String? { active?.lease }
     private var controls = DeskSessionControls.off
     private var helper: Process?
     private var helperPrivacy = false
     private var helperBlock = false
-    private var lastContact = ContinuousClock.now
-
-    var hasActiveSession: Bool { lease != nil }
-
-    func noteContact() {
-        lastContact = .now
-    }
 
     func observe(activeSession: DeskHostSession?, eventLease: String?, eventControls: DeskSessionControls?) {
-        lastContact = .now
         guard let active = activeSession else {
             if lease != nil { endSession() }
             return
         }
         if let lease, lease != active.lease { endSession() }
-        lease = active.lease
+        self.active = active
+        guard Self.actionsEnabled else { return }
         if let current = active.controls {
             controls = current
         } else if let eventControls, eventLease == nil || eventLease == active.lease {
@@ -168,14 +164,8 @@ actor HostSessionControls {
     }
 
     func lockRequested() {
+        guard Self.actionsEnabled, lease != nil else { return }
         ScreenLocker.lockNow()
-    }
-
-    /// Without any contact with the server for `limit`, the lease has certainly expired there: restore the
-    /// console locally rather than leave it blacked out while offline.
-    func expireIfStale(after limit: Duration) {
-        guard lease != nil, ContinuousClock.now - lastContact > limit else { return }
-        endSession()
     }
 
     /// Starts, restarts (after a crash or a change) or stops the helper to match the current controls.
@@ -222,8 +212,8 @@ actor HostSessionControls {
     }
 
     private func endSession() {
-        let lock = controls.lockOnEnd
-        lease = nil
+        let lock = Self.actionsEnabled && controls.lockOnEnd
+        active = nil
         controls = .off
         maintain()
         if lock { ScreenLocker.lockNow() }

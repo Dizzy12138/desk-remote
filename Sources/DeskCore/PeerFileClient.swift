@@ -17,16 +17,7 @@ extension DeskAPI {
         ])
     }
 
-    /// `POST /v1/sessions/:id/p2p-files/:fileId/relay`: the controller could not download an offered file directly;
-    /// the host then sends it through the resumable relay.
-    public func requestPeerFileRelay(lease: String, fileId: String) async throws {
-        guard let file = DeskPeerTransferPlan.normalizedFileID(fileId) else { throw DeskError.response("文件标识无效。") }
-        let _: OK = try await request(try sessionPath(lease, "/p2p-files/\(file)/relay"), method: "POST")
-    }
-
-    /// Follows the controller event stream of an active session and hands every `update` event (clipboard, relayed
-    /// files, offers, deliveries) to `onUpdate`. Returns when the stream closes; throws when the server ends the
-    /// session (`ended`).
+    /// Receives metadata only. File payloads are available exclusively over the mesh.
     public func streamControllerUpdates(
         lease: String,
         onConnected: (@Sendable () async -> Void)? = nil,
@@ -138,8 +129,16 @@ public struct DeskPeerClient: Sendable {
         return request
     }
 
-    /// `GET /v1/p2p/ping` with a hard 2 s limit; any failure means "use the relay".
+    private func verifyDirectPath() async throws {
+        try Task.checkCancellation()
+        #if os(macOS)
+        try await ManagedNetwork.probePath(to: endpoint.address).requireDirect()
+        #endif
+    }
+
+    /// `GET /v1/p2p/ping` with a hard 2 s limit; any failure stops the transfer.
     public func ping() async -> Bool {
+        do { try await verifyDirectPath() } catch { return false }
         var probe = request("v1/p2p/ping", method: "GET")
         probe.timeoutInterval = 2
         let ping = probe
@@ -162,6 +161,7 @@ public struct DeskPeerClient: Sendable {
 
     /// `HEAD /v1/p2p/files/:id`: bytes the host already holds for an upload (0 when it has none).
     public func uploadedOffset(fileId: String) async throws -> Int {
+        try await verifyDirectPath()
         guard let id = DeskPeerTransferPlan.normalizedFileID(fileId) else { throw DeskPeerError.invalidEndpoint }
         var head = request("v1/p2p/files/\(id)", method: "HEAD")
         head.timeoutInterval = 10
@@ -223,7 +223,7 @@ public struct DeskPeerClient: Sendable {
     }
 
     /// Uploads the whole file to the host. After an interruption it asks `HEAD` for the host's offset and resumes,
-    /// at most twice (1 s, then 3 s later); then the error is thrown and the caller falls back to the relay.
+    /// at most twice (1 s, then 3 s later); then the error is thrown.
     public func upload(fileURL: URL, fileId: String, name: String, size: Int, sha256: String,
                        progress: (@Sendable (_ sent: Int, _ total: Int) -> Void)? = nil) async throws {
         guard let id = DeskPeerTransferPlan.normalizedFileID(fileId) else { throw DeskPeerError.invalidEndpoint }
@@ -232,6 +232,7 @@ public struct DeskPeerClient: Sendable {
         while true {
             try Task.checkCancellation()
             do {
+                try await verifyDirectPath()
                 let result = try await put(fileURL: fileURL, fileId: id, name: name, size: size, sha256: sha256,
                                            offset: offset, progress: progress)
                 if result.complete {
@@ -274,6 +275,7 @@ public struct DeskPeerClient: Sendable {
         while true {
             try Task.checkCancellation()
             let existing = DeskAPI.fileSize(part) ?? 0
+            try await verifyDirectPath()
             var fetch = request("v1/p2p/files/\(id)", method: "GET")
             fetch.timeoutInterval = 30
             if let range = DeskTransferPlan.rangeHeader(existingBytes: existing) {
@@ -324,10 +326,10 @@ public struct DeskPeerClient: Sendable {
     }
 }
 
-// MARK: - Fallback orchestration (controllers)
+// MARK: - Peer-only orchestration (controllers)
 
 public enum DeskFileRoute: String, Sendable {
-    case p2p, relay
+    case p2p
 }
 
 public struct DeskSentFile: Sendable {
@@ -338,14 +340,12 @@ public struct DeskSentFile: Sendable {
 public enum DeskOfferOutcome: Sendable {
     /// Downloaded directly, verified and reported as `delivered`.
     case delivered(URL)
-    /// The direct path failed; the host was asked to send the file through the relay (`file-transferred` follows).
+    /// Kept so older mobile callers compile. Never produced by the direct-only transfer path.
     case relayRequested
 }
 
 public enum DeskFileTransfer {
-    /// Controller → host: direct when the session has a usable `p2p` endpoint that answers the ping, resuming
-    /// interruptions up to twice; otherwise, or when the direct attempt still fails, the relay from byte zero (the
-    /// two paths do not share offsets). `progress` restarts at 0 when the relay takes over.
+    /// Retain the previous signature for mobile clients. No file data is ever sent to the server.
     public static func sendToHost(
         api: DeskAPI,
         lease: String,
@@ -356,37 +356,20 @@ public enum DeskFileTransfer {
     ) async throws -> DeskSentFile {
         guard let size = DeskAPI.fileSize(fileURL) else { throw DeskError.response("无法读取要发送的文件。") }
         guard size > 0 else { throw DeskError.response("不能传输空文件。") }
-        var digest: String?
-        if let client = DeskPeerClient(endpoint: peer), await client.ping() {
-            progress?(0, size)
-            let hash = try DeskAPI.sha256Hex(of: fileURL)
-            digest = hash
-            let fileId = UUID().uuidString.lowercased()
-            let name = fileURL.lastPathComponent
-            do {
-                try await client.upload(fileURL: fileURL, fileId: fileId, name: name, size: size, sha256: hash,
-                                        progress: progress)
-                let file = DeskTransferredFile(id: fileId, direction: "controller-to-host", name: name, size: size,
-                                               sha256: hash, createdAt: Date().timeIntervalSince1970 * 1000)
-                return DeskSentFile(file: file, route: .p2p)
-            } catch {
-                if Task.isCancelled { throw CancellationError() }
-                // Fall through to the relay, from scratch.
-            }
+        guard let client = DeskPeerClient(endpoint: peer), await client.ping() else {
+            throw DeskError.response("文件直连不可用，已取消发送。请检查两端网络后重试。")
         }
         progress?(0, size)
-        let file: DeskTransferredFile
-        if resumableRelay {
-            file = try await api.uploadSessionFileResumable(lease: lease, fileURL: fileURL, sha256: digest,
-                                                            progress: progress)
-        } else {
-            file = try await api.uploadSessionFile(lease: lease, fileURL: fileURL)
-        }
-        return DeskSentFile(file: file, route: .relay)
+        let hash = try DeskAPI.sha256Hex(of: fileURL)
+        let fileId = UUID().uuidString.lowercased()
+        let name = fileURL.lastPathComponent
+        try await client.upload(fileURL: fileURL, fileId: fileId, name: name, size: size, sha256: hash,
+                                progress: progress)
+        let file = DeskTransferredFile(id: fileId, direction: "controller-to-host", name: name, size: size,
+                                       sha256: hash, createdAt: Date().timeIntervalSince1970 * 1000)
+        return DeskSentFile(file: file, route: .p2p)
     }
 
-    /// Host → controller, after `file-offered`: downloads directly (with resume) and reports `delivered`; when the
-    /// ping fails or the retries are used up it calls `/relay` so the host uploads the file through the server.
     public static func receiveOffer(
         api: DeskAPI,
         lease: String,
@@ -395,20 +378,14 @@ public enum DeskFileTransfer {
         destination: URL,
         progress: (@Sendable (_ received: Int, _ total: Int?) -> Void)? = nil
     ) async throws -> DeskOfferOutcome {
-        if let client = DeskPeerClient(endpoint: peer), await client.ping() {
-            do {
-                let saved = try await client.download(fileId: offer.fileId, destination: destination,
-                                                      expectedSHA256: offer.sha256, progress: progress)
-                // Bookkeeping only: the file is already verified and saved.
-                try? await api.recordPeerFile(lease: lease, fileId: offer.fileId, name: offer.name, size: offer.size,
-                                              sha256: offer.sha256, stage: .delivered)
-                return .delivered(saved)
-            } catch {
-                if Task.isCancelled { throw CancellationError() }
-            }
+        guard let client = DeskPeerClient(endpoint: peer), await client.ping() else {
+            throw DeskError.response("文件直连不可用，已取消接收。请检查两端网络后重试。")
         }
-        try? FileManager.default.removeItem(at: DeskTransferPlan.partURL(for: destination))
-        try await api.requestPeerFileRelay(lease: lease, fileId: offer.fileId)
-        return .relayRequested
+        let saved = try await client.download(fileId: offer.fileId, destination: destination,
+                                              expectedSHA256: offer.sha256, progress: progress)
+        // Bookkeeping only: the file is already verified and saved.
+        try? await api.recordPeerFile(lease: lease, fileId: offer.fileId, name: offer.name, size: offer.size,
+                                      sha256: offer.sha256, stage: .delivered)
+        return .delivered(saved)
     }
 }

@@ -1,12 +1,10 @@
 import { timingSafeEqual } from 'node:crypto';
-import { rm } from 'node:fs/promises';
-import { join } from 'node:path';
 import { controllerContext } from '../auth.mjs';
 import { audit } from '../audit.mjs';
 import { all, one, transaction } from '../db.mjs';
 import { issue } from '../errors.mjs';
 import { deviceStatus, deviceStatusDetail, deviceStatusReason } from '../services/devices.mjs';
-import { endSessions, inspectControllerSession, startSession } from '../services/sessions.mjs';
+import { endSessions, inspectControllerSession, notify, startSession } from '../services/sessions.mjs';
 import { qualityTiers } from '../services/stream.mjs';
 import { durations, hash, uuidPattern } from '../util.mjs';
 import { enforceMinClientVersion } from './client.mjs';
@@ -92,9 +90,8 @@ export default async function controllerRoutes(app) {
     const controller = await controllerContext(app, request);
     const device = await one(db, `
       SELECT ${deviceColumns}, o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard",
-             o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
-             o.max_file_transfer_mb AS "maxFileTransferMb", o.allow_privacy_screen AS "allowPrivacyScreen",
-             o.allow_remote_lock AS "allowRemoteLock"
+             o.allow_file_transfer AS "allowFileTransfer",
+             o.max_file_transfer_mb AS "maxFileTransferMb"
       FROM effective_assignments a JOIN devices d ON d.id = a.device_id JOIN organizations o ON o.id = d.org_id
       WHERE d.id = $1 AND a.controller_id = $2 AND d.org_id = $3 AND NOT d.disabled AND d.id <> a.controller_id
     `, [request.params.id, controller.id, controller.orgId]);
@@ -138,9 +135,8 @@ export default async function controllerRoutes(app) {
       SELECT ${deviceColumns}, d.connection_password AS password, d.assistance_password AS "assistancePassword",
              d.assistance_expires AS "assistanceExpires", o.allow_external_assistance AS "allowExternal",
              o.require_host_consent AS "requireHostConsent", o.network_shard AS "networkShard",
-             o.allow_clipboard AS "allowClipboard", o.allow_file_transfer AS "allowFileTransfer",
-             o.max_file_transfer_mb AS "maxFileTransferMb", o.allow_privacy_screen AS "allowPrivacyScreen",
-             o.allow_remote_lock AS "allowRemoteLock"
+             o.allow_file_transfer AS "allowFileTransfer",
+             o.max_file_transfer_mb AS "maxFileTransferMb"
       FROM devices d JOIN organizations o ON o.id = d.org_id
       WHERE d.access_code = $1 AND NOT d.disabled AND NOT o.disabled AND d.id <> $2
     `, [code, controller.id]);
@@ -190,10 +186,11 @@ export default async function controllerRoutes(app) {
     const controller = await controllerContext(app, request);
     const active = await one(db, `
       SELECT device_id FROM leases WHERE id = $1 AND controller_id = $2 AND state = 'active' AND expires > $3
+        AND stream_path IS DISTINCT FROM 'relay'
     `, [request.params.id, controller.id, now()]);
     if (!active) throw issue(409, 'SESSION_EXPIRED', '会话已过期');
     await db.query('DELETE FROM pairing_jobs WHERE device_id = $1 AND lease = $2', [active.device_id, request.params.id]);
-    await app.desk.bus?.emit(`host:${active.device_id}`, { type: 'pairing-complete', lease: request.params.id });
+    await notify(app.desk.bus, `host:${active.device_id}`, { type: 'pairing-complete', lease: request.params.id }, request.log);
     return { ok: true };
   });
 
@@ -212,12 +209,23 @@ export default async function controllerRoutes(app) {
     const controller = await controllerContext(app, request);
     const timestamp = now();
     const hold = request.body?.holdSeconds ? request.body.holdSeconds * 1000 : durations.lease;
-    // GREATEST: a plain renew never shortens a hold granted earlier.
+    // Keep a pending pairing alive through slow first connects and the mobile
+    // handoff. Never recreate a completed job or extend it beyond ten minutes
+    // from activation, even for a desktop that continues renewing all day.
     const result = await db.query(`
-      UPDATE leases SET expires = GREATEST(expires, $1) WHERE id = $2 AND controller_id = $3 AND state = 'active' AND expires > $4
-    `, [timestamp + hold, request.params.id, controller.id, timestamp]);
+      WITH renewed AS (
+        UPDATE leases SET expires = GREATEST(expires, $1)
+        WHERE id = $2 AND controller_id = $3 AND state = 'active' AND expires > $4
+          AND stream_path IS DISTINCT FROM 'relay'
+        RETURNING id, device_id, expires, LEAST(expires, started_at + $5) AS pairing_until
+      ), kept AS (
+        UPDATE pairing_jobs p SET expires = r.pairing_until FROM renewed r
+        WHERE p.device_id = r.device_id AND p.lease = r.id AND p.expires > $4 AND p.expires < r.pairing_until
+      )
+      SELECT id, expires FROM renewed
+    `, [timestamp + hold, request.params.id, controller.id, timestamp, durations.pairingWindow]);
     if (!result.rowCount) throw issue(409, 'SESSION_EXPIRED', '会话已过期');
-    return { ok: true };
+    return { ok: true, expires: result.rows[0].expires };
   });
 
   app.delete('/v1/sessions/:id', {
@@ -234,13 +242,10 @@ export default async function controllerRoutes(app) {
       await endSessions(client, now(), 'released');
       return row;
     });
-    if (removed?.state === 'active') await app.desk.publishPolicy(controller.networkShard);
     if (removed) {
-      if (app.desk.fileSpoolDir) {
-        await rm(join(app.desk.fileSpoolDir, request.params.id), { recursive: true, force: true }).catch(() => {});
-      }
-      await app.desk.bus?.emit(`host:${removed.device_id}`, { type: 'session-released', lease: request.params.id });
-      await app.desk.bus?.emit(`lease:${request.params.id}`, { type: 'session-released' });
+      await notify(app.desk.bus, `host:${removed.device_id}`, { type: 'session-released', lease: request.params.id }, request.log);
+      await notify(app.desk.bus, `lease:${request.params.id}`, { type: 'session-released' }, request.log);
+      if (removed.state === 'active') await app.desk.publishPolicy(controller.networkShard);
     }
     return { ok: true };
   });

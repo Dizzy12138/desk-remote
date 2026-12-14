@@ -8,6 +8,19 @@ enroll_on_launch="${DESK_ENROLL_ON_LAUNCH:-0}"
 profile="${DESK_ENROLLMENT_PROFILE:-}"
 controller_profile="${DESK_CONTROLLER_PROFILE:-}"
 vendor="${DESK_VENDOR_DIR:-}"
+bundle="${DESK_APP_OUTPUT:-$PWD/local/Desk Remote.app}"
+sign_identity="${DESK_CODESIGN_IDENTITY:--}"
+if [[ "${DESK_BUILD_MODE:-test}" == release ]]; then
+    if [[ "$sign_identity" != "Developer ID Application: "* || -z "$vendor" ||
+          -n "$profile" || -n "$controller_profile" ]]; then
+        echo '正式应用需要 Developer ID 签名和完整串流组件，禁止预置登记票据。' >&2
+        exit 1
+    fi
+    if [[ -e "$bundle" || -L "$bundle" ]]; then
+        echo '正式构建需要全新应用目录，以免夹带旧配置。请使用 package-mac.sh 的默认临时目录。' >&2
+        exit 1
+    fi
+fi
 if [[ -n "$profile" && -n "$controller_profile" ]]; then
     printf '%s\n' '构建只能预授权一个设备角色。' >&2
     exit 1
@@ -24,6 +37,9 @@ fi
 if [[ -n "$controller_profile" ]]; then
     default_server="$(/usr/bin/plutil -extract server raw -expect string "$controller_profile")"
 fi
+if [[ "${DESK_BUILD_MODE:-test}" == release ]]; then
+    default_server="$(python3 -I scripts/desktop-origin.py "$default_server" release)"
+fi
 server_pattern='^(https://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+)|http://127\.0\.0\.1)(:[0-9]{1,5})?/?$'
 if [[ -n "$default_server" && ! "$default_server" =~ $server_pattern ]]; then
     printf '%s\n' 'DESK_DEFAULT_SERVER 需要 HTTPS 管理地址。本机测试可用 http://127.0.0.1:8787。' >&2
@@ -37,8 +53,7 @@ fi
 
 swift build "$@"
 bin_path="$(swift build --show-bin-path "$@")"
-bundle="${DESK_APP_OUTPUT:-$PWD/local/Desk Remote.app}"
-mkdir -p "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
+mkdir -p "$PWD/local" "$bundle/Contents/MacOS" "$bundle/Contents/Resources"
 install -m 755 "$bin_path/DeskController" "$bundle/Contents/MacOS/DeskController"
 install -m 755 "$bin_path/desk-agent" "$bundle/Contents/Resources/desk-agent"
 install -m 755 scripts/install-agent.sh "$bundle/Contents/Resources/install-agent.sh"
@@ -56,12 +71,13 @@ fi
 if [[ -n "$vendor" ]]; then
     mkdir -p "$bundle/Contents/Resources/Vendor"
     for component in Sunshine Moonlight; do
-        /usr/bin/codesign --verify --deep --strict "$vendor/$component.app"
         # ditto merges into an existing tree; start clean so files removed upstream do not break the nested seal.
         rm -rf "$bundle/Contents/Resources/Vendor/$component.app"
         /usr/bin/ditto "$vendor/$component.app" "$bundle/Contents/Resources/Vendor/$component.app"
+        /usr/bin/codesign --verify --deep --strict "$bundle/Contents/Resources/Vendor/$component.app"
     done
-    install -m 644 scripts/THIRD-PARTY.txt "$bundle/Contents/Resources/Vendor/THIRD-PARTY.txt"
+    python3 scripts/verify-distribution.py mac-apps "$bundle/Contents/Resources/Vendor" --mode "${DESK_BUILD_MODE:-test}"
+    python3 scripts/package-notices.py "${DESK_BUILD_MODE:-test}" "$bundle/Contents/Resources/Vendor/THIRD-PARTY.txt"
 else
     # The output bundle is reused between builds: never ship vendor apps left over from an earlier vendored build.
     rm -rf "$bundle/Contents/Resources/Vendor"
@@ -83,33 +99,50 @@ fi
 if [[ -n "${DESK_SPARKLE_PUBLIC_KEY:-}" ]]; then
     /usr/bin/plutil -insert SUPublicEDKey -string "$DESK_SPARKLE_PUBLIC_KEY" "$info"
 fi
-commit="$(git rev-parse --short HEAD 2>/dev/null || true)"
+commit="$(git describe --always --dirty=-local --exclude='*' 2>/dev/null || true)"
 if [[ -n "$commit" ]]; then
     /usr/bin/plutil -insert DeskBuildCommit -string "$commit" "$info"
 fi
 /usr/bin/plutil -lint "$info"
-# The legacy login Keychain prompts for the user's password after every ad-hoc rebuild; secrets live in
-# 0600 files instead (#15). Refuse to ship a binary that still reads the old Keychain item.
+# The controller has one foreground recovery operation. Neither binary may
+# mutate Keychain items. In particular even a dormant read in the agent fails.
 for binary in "$bundle/Contents/MacOS/DeskController" "$bundle/Contents/Resources/desk-agent"; do
-    if /usr/bin/grep -aq 'DeskRemote.Controller' "$binary"; then
-        printf '%s\n' "$binary 仍引用旧钥匙串项 DeskRemote.Controller，已停止构建。" >&2
+    imports="$(/usr/bin/xcrun nm -arch all -u "$binary")"
+    if LC_ALL=C /usr/bin/grep -aEq 'DeskRemote\.Controller|DESK_AGENT_USE_KEYCHAIN' "$binary" ||
+       LC_ALL=C /usr/bin/grep -Eq '_SecItem(Add|Update|Delete)|_SecKeychain' <<<"$imports"; then
+        printf '%s\n' "$binary 引用了旧凭据开关或写入接口，已停止构建。" >&2
+        exit 1
+    fi
+    if [[ "${binary##*/}" == desk-agent ]]; then
+        if LC_ALL=C /usr/bin/grep -aFq 'com.deskremote.agent' "$binary" ||
+           LC_ALL=C /usr/bin/grep -Fq '_SecItemCopyMatching' <<<"$imports"; then
+            echo "后台代理不能访问登录钥匙串。" >&2
+            exit 1
+        fi
+    elif ! LC_ALL=C /usr/bin/grep -Fq '_SecItemCopyMatching' <<<"$imports" ||
+         ! LC_ALL=C /usr/bin/grep -aFq 'com.deskremote.agent' "$binary"; then
+        echo "缺少前台旧登记恢复功能。" >&2
         exit 1
     fi
 done
-sign_identity="${DESK_CODESIGN_IDENTITY:--}"
+# Reject a second entry point, even if the binary already links the read API.
+lookup_paths="$(/usr/bin/grep -lE 'SecItemCopyMatching|com\.deskremote\.agent' Sources/{DeskCore,DeskAgent,DeskAgentCLI,DeskController}/*.swift || true)"
+if [[ "$lookup_paths" != "Sources/DeskController/HostIdentityRecoveryView.swift" ]]; then
+    echo "旧登记读取只允许出现在用户主动打开的恢复界面内。" >&2
+    exit 1
+fi
 if [[ "$sign_identity" == "-" ]]; then
     /usr/bin/codesign --force --sign - "$bundle/Contents/Resources/desk-agent"
     /usr/bin/codesign --force --sign - "$bundle"
 else
     /usr/bin/codesign --force --options runtime --timestamp --sign "$sign_identity" "$bundle/Contents/Resources/desk-agent"
     /usr/bin/codesign --force --options runtime --timestamp --sign "$sign_identity" "$bundle"
+    /usr/bin/codesign --verify --strict "$bundle/Contents/Resources/desk-agent"
     /usr/bin/codesign --verify --deep --strict "$bundle"
 fi
-install -m 755 "$bundle/Contents/Resources/desk-agent" "$PWD/local/desk-agent"
-installed_agent="$HOME/Library/Application Support/DeskRemote/desk-agent"
-if [[ -z "${DESK_APP_OUTPUT:-}" && -f "$installed_agent" ]]; then
-    install -m 700 "$bundle/Contents/Resources/desk-agent" "$installed_agent.new"
-    mv -f "$installed_agent.new" "$installed_agent"
-    /bin/launchctl kickstart -k "gui/$(id -u)/local.deskremote.agent" >/dev/null 2>&1 || true
+# A build must never replace the running agent. Only an explicit installation
+# may change the signed-in user's LaunchAgent or its credentials.
+if [[ -z "${DESK_APP_OUTPUT:-}" ]]; then
+    install -m 755 "$bundle/Contents/Resources/desk-agent" "$PWD/local/desk-agent"
 fi
-printf '%s\n' "$bundle" "$PWD/local/desk-agent"
+printf '%s\n' "$bundle"

@@ -6,31 +6,174 @@ source_binary="${DESK_AGENT_BINARY:-$PWD/local/desk-agent}"
 support_dir="$HOME/Library/Application Support/DeskRemote"
 launch_dir="$HOME/Library/LaunchAgents"
 destination="$support_dir/desk-agent"
+identity="$support_dir/agent.json"
+# The installer and its LaunchAgent must always operate on the same per-user identity.
+unset DESK_AGENT_USE_KEYCHAIN
+if [[ -n "${DESK_AGENT_STATE:-}" && "$DESK_AGENT_STATE" != "$identity" ]]; then
+    printf '%s\n' '检测到自定义身份文件路径。请先核对现有设备身份，取消 DESK_AGENT_STATE 后再安装。' >&2
+    exit 78
+fi
+unset DESK_AGENT_STATE
 label="local.deskremote.agent"
 plist="$launch_dir/$label.plist"
-service="gui/$(id -u)/$label"
+domain="gui/$(id -u)"
+service="$domain/$label"
 
-if [[ ! -x "$source_binary" ]]; then
+if [[ ! -f "$source_binary" || ! -x "$source_binary" || -L "$source_binary" ]]; then
     printf '%s\n' '请先运行 scripts/build-mac.sh。' >&2
     exit 1
 fi
 
-umask 077
-mkdir -p "$support_dir" "$launch_dir"
-# The support folder holds agent.json / controller.json with device and controller secrets:
-# repair permissions that older builds or restores may have loosened.
-chmod 700 "$support_dir"
-for secret_file in "$support_dir/agent.json" "$support_dir/controller.json"; do
-    if [[ -f "$secret_file" && ! -L "$secret_file" ]]; then
-        chmod 600 "$secret_file"
+# Check before chmod, copying or launching. A dangling link is not an absent identity.
+reject_path() {
+    printf '%s\n' "安装路径异常，已保留原文件。请检查文件类型、归属和链接：$1" >&2
+    exit 78
+}
+for folder in "$HOME/Library" "$HOME/Library/Application Support" "$support_dir" "$launch_dir"; do
+    [[ ! -L "$folder" && ( ! -e "$folder" || -d "$folder" ) ]] || reject_path "$folder"
+done
+for file in "$identity" "$support_dir/controller.json" "$support_dir/agent.log" "$destination" "$plist"; do
+    [[ ! -L "$file" ]] || reject_path "$file"
+    if [[ -e "$file" ]]; then
+        [[ -f "$file" && -O "$file" && "$(/usr/bin/stat -f %l "$file")" == 1 ]] || reject_path "$file"
     fi
 done
-# Copy to a new inode so an existing LaunchAgent can keep serving during the update.
+
+upgrade=0
+legacy_environment=0
+if [[ "${1:-}" == --upgrade-existing ]]; then
+    # Never create an identity or a missing startup job during an application upgrade.
+    [[ -f "$identity" && -f "$plist" ]] || exit 0
+    upgrade=1
+    if /usr/bin/plutil -extract EnvironmentVariables.DESK_AGENT_USE_KEYCHAIN xml1 -o - "$plist" >/dev/null 2>&1; then
+        legacy_environment=1
+    fi
+fi
+umask 077
+mkdir -p "$support_dir" "$launch_dir"
+chmod 700 "$support_dir"
+for secret_file in "$identity" "$support_dir/controller.json"; do
+    if [[ -f "$secret_file" ]]; then chmod 600 "$secret_file"; fi
+done
+# Upgrades never enroll, enable a login item or require a successful heartbeat.
+# Keep the old job alive until both files are staged. Use flags set *before*
+# the corresponding operation so TERM between a rename and its return is safe.
+agent_enabled() {
+    local jobs disabled
+    if ! jobs="$(/bin/launchctl print-disabled "$domain" 2>/dev/null)"; then return 2; fi
+    jobs="${jobs//[[:space:]]/}"
+    if [[ "$jobs" == *"\"$label\"=>disabled"* || "$jobs" == *"\"$label\"=>true"* ]]; then return 1; fi
+    disabled="$(/usr/bin/plutil -extract Disabled raw "$plist" 2>/dev/null || true)"
+    [[ "$disabled" != true && "$disabled" != 1 ]]
+}
+
+loaded() { /bin/launchctl print "$service" >/dev/null 2>&1; }
+bootstrap() { /bin/launchctl bootstrap "$domain" "$plist" >/dev/null 2>&1 && loaded; }
+
+finish_upgrade() {
+    local result=$? failed=0
+    trap - EXIT
+    trap '' INT TERM HUP
+    set +e
+    if [[ "$committed" != 1 ]]; then
+        if [[ "$starting" == 1 ]] && loaded; then
+            /bin/launchctl bootout "$service" >/dev/null 2>&1 || failed=1
+        fi
+        if [[ "$replaced_binary" == 1 ]]; then
+            if [[ -f "$backup/old" ]]; then mv -f "$backup/old" "$destination" || failed=1
+            else rm -f "$destination" || failed=1
+            fi
+        fi
+        if [[ "$replaced_plist" == 1 ]]; then mv -f "$backup/old.plist" "$plist" || failed=1; fi
+        if [[ "$stopping" == 1 && "$failed" == 0 ]] && ! loaded; then
+            if agent_enabled; then bootstrap || failed=1
+            elif [[ $? != 1 ]]; then failed=1
+            fi
+        fi
+    fi
+    if [[ "$failed" != 0 ]]; then
+        printf '%s\n' '未能完整恢复原有设备心跳服务。已保留升级备份，请检查登录项后重试。' >&2
+        exit 1
+    fi
+    rm -f "$backup/old" "$backup/old.plist" "$backup/new" "$backup/new.plist"
+    rmdir "$backup"
+    exit "$result"
+}
+
 binary_changed=0
-if ! cmp -s "$source_binary" "$destination"; then
-    install -m 700 "$source_binary" "$destination.new"
-    mv -f "$destination.new" "$destination"
-    binary_changed=1
+if [[ ! -x "$destination" ]] || ! cmp -s "$source_binary" "$destination"; then binary_changed=1; fi
+if [[ "$upgrade" == 1 ]]; then
+    [[ -s "$identity" ]] || exit 0
+    [[ "$(/usr/bin/plutil -extract Label raw "$plist")" == "$label" &&
+       "$(/usr/bin/plutil -extract ProgramArguments.0 raw "$plist")" == "$destination" &&
+       "$(/usr/bin/plutil -extract ProgramArguments.1 raw "$plist")" == run ]] || reject_path "$plist"
+    program="$(/usr/bin/plutil -extract Program raw "$plist" 2>/dev/null)" || program=""
+    [[ -z "$program" || "$program" == "$destination" ]] || reject_path "$plist"
+    enabled=1
+    if agent_enabled; then :
+    elif [[ $? == 1 ]]; then enabled=0
+    else
+        printf '%s\n' '无法确认登录项是否已关闭，本次升级已暂停。' >&2
+        exit 1
+    fi
+    was_loaded=0
+    if [[ "$enabled" == 1 ]] && loaded; then was_loaded=1; fi
+    if [[ "$binary_changed" == 0 && "$legacy_environment" == 0 ]] &&
+       [[ "$was_loaded" == 1 || "$enabled" == 0 ]]; then exit 0; fi
+
+    stopping=0 starting=0 committed=0 replaced_binary=0 replaced_plist=0
+    backup="$(mktemp -d "$support_dir/.desk-upgrade.XXXXXX")"
+    trap finish_upgrade EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    trap 'exit 129' HUP
+    if [[ "$binary_changed" == 1 ]]; then
+        if [[ -f "$destination" ]]; then cp -p "$destination" "$backup/old"; fi
+        install -m 700 "$source_binary" "$backup/new"
+    fi
+    if [[ "$legacy_environment" == 1 ]]; then
+        cp -p "$plist" "$backup/old.plist"
+        cp "$plist" "$backup/new.plist"
+        /usr/bin/plutil -remove EnvironmentVariables.DESK_AGENT_USE_KEYCHAIN "$backup/new.plist"
+        if [[ -z "$(/usr/bin/plutil -extract EnvironmentVariables raw "$backup/new.plist")" ]]; then
+            /usr/bin/plutil -remove EnvironmentVariables "$backup/new.plist"
+        fi
+        if ! /usr/bin/plutil -extract KeepAlive xml1 -o - "$backup/new.plist" >/dev/null 2>&1; then
+            /usr/bin/plutil -insert KeepAlive -dictionary "$backup/new.plist"
+            /usr/bin/plutil -insert KeepAlive.SuccessfulExit -bool NO "$backup/new.plist"
+        fi
+        /usr/bin/plutil -lint -s "$backup/new.plist"
+    fi
+    if [[ "$was_loaded" == 1 ]]; then
+        stopping=1
+        /bin/launchctl bootout "$service"
+    fi
+    if [[ "$binary_changed" == 1 ]]; then
+        replaced_binary=1
+        mv -f "$backup/new" "$destination"
+    fi
+    if [[ "$legacy_environment" == 1 ]]; then
+        replaced_plist=1
+        mv -f "$backup/new.plist" "$plist"
+    fi
+    if [[ "$enabled" == 1 ]]; then
+        if agent_enabled; then
+            starting=1
+            if ! bootstrap; then
+                printf '%s\n' '无法加载更新后的设备心跳服务，正在恢复原版本。' >&2
+                exit 1
+            fi
+        elif [[ $? != 1 ]]; then exit 1
+        fi
+    fi
+    committed=1
+    exit 0
+fi
+
+if [[ "$binary_changed" == 1 ]]; then
+    staging="$(mktemp "$support_dir/.desk-agent.XXXXXX")"
+    install -m 700 "$source_binary" "$staging"
+    mv -f "$staging" "$destination"
 fi
 
 if [[ ${1:-} == --finish-registration ]]; then
@@ -44,8 +187,10 @@ elif [[ ${1:-} == --managed ]]; then
     "$destination" setup-managed
 elif [[ $# -gt 0 ]]; then
     "$destination" setup "$1"
-elif ! "$destination" once; then
-    "$destination" enroll
+else
+    # A failed heartbeat can indicate connectivity or a preserved legacy identity, never permission to
+    # replace an existing enrollment. Propagate the original error and exit code to the caller.
+    if [[ ! -e "$identity" && ! -L "$identity" ]]; then "$destination" enroll; fi
     "$destination" once
 fi
 

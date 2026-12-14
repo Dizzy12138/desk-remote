@@ -146,8 +146,8 @@ export default async function userRoutes(app) {
         targetId: id, detail: request.body });
       return leases;
     });
-    await app.desk.publishPolicy();
     await notifyLeasesRevoked(app.desk.bus, revoked, request.log);
+    await app.desk.publishPolicy();
     return { ok: true };
   });
 
@@ -174,8 +174,8 @@ export default async function userRoutes(app) {
         targetId: id, detail: { email: target.email, controllers: owned.length } });
       return { controllers: owned, shard: org?.network_shard ?? 'default', leases: revoked };
     });
-    await app.desk.publishPolicy(shard);
     await notifyLeasesRevoked(app.desk.bus, leases, request.log);
+    await app.desk.publishPolicy(shard);
     for (const controller of controllers) {
       await app.desk.network?.forShard(shard).removeNodes?.(nodeTag('controller', controller))
         .catch(error => app.log.warn({ err: error, shard }, 'failed to remove network node'));

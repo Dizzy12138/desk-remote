@@ -41,7 +41,10 @@ export default async function registrationRoutes(app) {
   app.get('/v1/device-request', { schema: { tags: ['registration'], summary: 'Device registration request status' } },
     async request => {
       const credential = hash(requireBearer(request, '缺少设备凭据'));
-      const device = await one(db, 'SELECT id, disabled FROM devices WHERE credential = $1', [credential]);
+      const device = await one(db, `
+        SELECT d.id, d.disabled OR o.disabled AS disabled FROM devices d
+        JOIN organizations o ON o.id = d.org_id WHERE d.credential = $1
+      `, [credential]);
       if (device?.disabled) throw issue(403, 'DEVICE_DISABLED', '此设备已暂停');
       if (device) return { state: 'approved', id: device.id };
       const existing = await one(db, 'SELECT id, code, expires FROM device_requests WHERE credential = $1 AND expires > $2',
@@ -94,12 +97,30 @@ export default async function registrationRoutes(app) {
     return { state: 'pending', code, expires, id };
   });
 
-  app.get('/v1/controller-request', { schema: { tags: ['registration'], summary: 'Controller request status' } },
+  app.get('/v1/controller-request', { schema: {
+    tags: ['registration'], summary: 'Controller request status',
+    description: 'An approved legacy dual-role installation includes the authenticated controller UUID in id. ' +
+      'For recovery require approved and an exact match with the local device UUID. Other approvals omit id.',
+  } },
     async request => {
       const credential = hash(requireBearer(request, '缺少控制端凭据'));
-      const controller = await one(db, 'SELECT disabled FROM controllers WHERE credential = $1', [credential]);
+      // Only a legacy deployment created the controller and device with the same
+      // UUID. A personal controller sharing a host network tag is not that identity.
+      // deployment_devices predates devices.deployed, which defaults to false on upgrade.
+      const controller = await one(db, `
+        SELECT c.id, c.disabled OR o.disabled OR (c.user_id IS NOT NULL AND u.disabled IS DISTINCT FROM FALSE) AS disabled,
+               d.id IS NOT NULL AS deployed, d.disabled AS "deviceDisabled"
+        FROM controllers c JOIN organizations o ON o.id = c.org_id
+        LEFT JOIN users u ON u.id = c.user_id AND u.org_id = c.org_id
+        LEFT JOIN deployment_devices dd ON dd.device_id = c.id
+        LEFT JOIN devices d ON d.id = dd.device_id AND d.org_id = c.org_id AND c.user_id IS NULL
+          AND (c.host_device_id IS NULL OR c.host_device_id = c.id)
+        WHERE c.credential = $1
+      `, [credential]);
       if (controller) {
         if (controller.disabled) throw issue(403, 'CONTROLLER_DISABLED', '此控制端已暂停');
+        if (controller.deviceDisabled) throw issue(403, 'DEVICE_DISABLED', '此设备已暂停');
+        if (controller.deployed) return { state: 'approved', id: controller.id };
         return { state: 'approved' };
       }
       const existing = await one(db, 'SELECT expires, controller_id FROM controller_requests WHERE credential = $1', [credential]);
@@ -160,6 +181,11 @@ export default async function registrationRoutes(app) {
     const codeHash = hash(invitation);
     const timestamp = now();
     return transaction(db, async client => {
+      // Tenant deletion takes the organization lock before cascading down to tickets.
+      // Enrollment must follow the same order (insertDevice also locks the organization).
+      await client.query(`
+        SELECT o.id FROM organizations o JOIN invitations i ON i.org_id = o.id WHERE i.code = $1 FOR UPDATE OF o
+      `, [codeHash]);
       const invite = await one(client, 'SELECT org_id, expires, device_id, redeemed FROM invitations WHERE code = $1 FOR UPDATE',
         [codeHash]);
       if (!invite) throw issue(403, 'INVITATION_INVALID', '邀请码无效或已过期');
@@ -217,6 +243,12 @@ export default async function registrationRoutes(app) {
         }
         return { id, hostOnly: false, granted: false };
       }
+      // Match tenant deletion's lock order before spending a deployment ticket. Recheck
+      // ticket validity in UPDATE after waiting; a concurrent delete may have won.
+      await client.query(`
+        SELECT o.id FROM organizations o JOIN deployments t ON t.org_id = o.id
+        WHERE t.code = $1 FOR UPDATE OF o
+      `, [hash(invitation)]);
       if (device?.deployed) {
         // Still allow an owner-bound personal ticket in the same org to grant this person access to the existing host.
         const bindTicket = await one(client, `
@@ -289,6 +321,10 @@ export default async function registrationRoutes(app) {
     const credential = hash(key);
     const digest = hash(invitation);
     return transaction(db, async client => {
+      await client.query(`
+        SELECT o.id FROM organizations o JOIN controllers c ON c.org_id = o.id
+        JOIN controller_invitations i ON i.controller_id = c.id WHERE i.code = $1 FOR UPDATE OF o
+      `, [digest]);
       const item = await one(client, `
         SELECT i.controller_id AS id, i.expires, i.redeemed_by AS redeemed, c.disabled, c.org_id
         FROM controller_invitations i JOIN controllers c ON c.id = i.controller_id WHERE i.code = $1 FOR UPDATE OF i

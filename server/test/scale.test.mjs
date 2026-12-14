@@ -298,7 +298,10 @@ test('multi-shard Headscale routing, policy digest deduplication, and cross-shar
     id: 'vip', server: 'https://mesh-vip.example.cn', organizationCount: 1, deviceCount: 1,
   });
 
-  // VIP grant published only to vipShard, never leaking into defaultShard.
+  // The assignment alone does not open access. An active VIP grant is scoped to vipShard.
+  assert.deepEqual(vipShard.published, []);
+  const vipSession = await request('POST', `/v1/devices/${vipHostId}/session`, vipCtrl.key);
+  assert.equal(vipSession.status, 200);
   assert.deepEqual(vipShard.published, [{ controller: vipCtrl.id, device: vipHostId }]);
   assert.deepEqual(defaultShard.published, []);
 
@@ -306,6 +309,8 @@ test('multi-shard Headscale routing, policy digest deduplication, and cross-shar
   const callsBefore = vipShard.publishCalls;
   await app.desk.publishPolicy('vip');
   assert.equal(vipShard.publishCalls, callsBefore);
+  assert.equal((await request('DELETE', `/v1/sessions/${vipSession.data.lease}`, vipCtrl.key)).status, 200);
+  assert.deepEqual(vipShard.published, []);
 
   // Cross-shard bind-host and cross-shard external assistance fail cleanly with explicit 409 codes.
   const crossBind = await request('POST', '/v1/network/controller/bind-host', stdCtrl.key, { deviceCredential: vipHostKey });

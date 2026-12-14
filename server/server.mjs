@@ -5,6 +5,8 @@
 import { readFileSync } from 'node:fs';
 import { createServer as createSecureServer } from 'node:https';
 import { fileURLToPath } from 'node:url';
+import { clientReleasesFromEnvironment } from './src/releases.mjs';
+import packageInfo from './package.json' with { type: 'json' };
 import { createDeskServer } from './src/app.mjs';
 import { createPool, migrate } from './src/db.mjs';
 import { headscaleFromEnvironment } from './src/providers/headscale.mjs';
@@ -47,10 +49,6 @@ async function main(environment) {
     mailWebhookToken: environment.DESK_MAIL_WEBHOOK_TOKEN || null,
     mailFrom: environment.DESK_MAIL_FROM || null,
     sms: log => smsFromEnvironment(environment, log),
-    streamLimits: {
-      relayMaxTier: environment.DESK_RELAY_MAX_TIER || '1080p60',
-      relayMaxKbps: Number(environment.DESK_RELAY_MAX_KBPS || '12000'),
-    },
     smsAllowedPrefixes: (environment.DESK_SMS_ALLOWED_PREFIXES || '+86').split(',').map(item => item.trim()).filter(Boolean),
     allowSelfSignup: environment.DESK_ALLOW_SELF_SIGNUP !== 'false',
     baseDomain: environment.DESK_BASE_DOMAIN || null,
@@ -60,26 +58,13 @@ async function main(environment) {
       icpNumber: environment.DESK_ICP_NUMBER || null,
       psbNumber: environment.DESK_PSB_NUMBER || null,
     },
-    fileSpoolDir: environment.DESK_FILE_SPOOL_DIR || null,
-    spoolNode: environment.DESK_SPOOL_NODE || null,
-    internalKey: environment.DESK_INTERNAL_KEY || null,
     logger: environment.DESK_LOG_LEVEL === 'silent' ? false : { level: environment.DESK_LOG_LEVEL ?? 'info' },
     trustProxy: trustProxy(environment.DESK_TRUST_PROXY),
     defaultOrgName: environment.DESK_DEFAULT_ORG_NAME ?? 'Default',
     dataKey: environment.DESK_DATA_KEY || null,
     publicUrl: environment.DESK_PUBLIC_URL || null,
     oidcAllowPrivate: environment.DESK_OIDC_ALLOW_PRIVATE === 'true',
-    clientReleases: {
-      enabled: environment.DESK_UPDATE_ENABLED !== 'false',
-      latestVersion: environment.DESK_CLIENT_LATEST_VERSION || '1.0.0',
-      minVersion: environment.DESK_CLIENT_MIN_VERSION || '0.6.0',
-      macosDownloadUrl: environment.DESK_MACOS_DOWNLOAD_URL || null,
-      windowsDownloadUrl: environment.DESK_WINDOWS_DOWNLOAD_URL || null,
-      macosSparkleFeedUrl: environment.DESK_MACOS_SPARKLE_FEED_URL || null,
-      sparkleEdSignature: environment.DESK_SPARKLE_EDDSA_SIGNATURE || null,
-      macosDownloadLength: environment.DESK_MACOS_DOWNLOAD_LENGTH || null,
-      releaseNotes: environment.DESK_CLIENT_RELEASE_NOTES || null,
-    },
+    clientReleases: clientReleasesFromEnvironment(environment, packageInfo.version),
   });
   if (!environment.DESK_DATA_KEY) app.log.warn('DESK_DATA_KEY 未设置：两步验证密钥和 SSO 密钥将用 DESK_ADMIN_KEY 派生的密钥加密，更换管理员密钥会使其失效');
   const port = Number(environment.DESK_PORT ?? '8787');

@@ -1,0 +1,52 @@
+"""Check Windows installer bindings without running or signing any installer."""
+import argparse
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import xml.etree.ElementTree as ET
+
+root = Path(__file__).resolve().parents[1]
+installer = root / 'installer/windows'
+project = installer / 'DeskRemote.wixproj'
+args = argparse.ArgumentParser()
+args.add_argument('--build', action='store_true')
+build = args.parse_args().build
+doc = ET.parse(installer / 'DeskRemote.wxs')
+package = doc.find('{*}Package')
+assert package.get('Scope') == 'perMachine'
+version = ET.parse(project).findtext('PropertyGroup/ProductVersion')
+assert version == ET.parse(root / 'Sources/DeskWindows/DeskWindows.csproj').findtext('PropertyGroup/Version')
+actions = {node.get('Id'): node for node in doc.findall('.//{*}CustomAction')}
+sequence = {node.get('Action') for node in doc.findall('.//{*}InstallExecuteSequence/{*}Custom')}
+assert actions.keys() == sequence and actions
+bindings = (root / 'Sources/DeskWindows/WindowsMaintenance.cs').read_text()
+for identifier, action in actions.items():
+    command = action.get('ExeCommand')
+    assert action.get('FileRef') == 'DeskRemoteExe'
+    assert command.startswith('--desk-msi-') and '"' + command + '"' in bindings
+    assert action.get('Impersonate') == ('yes' if command == '--desk-msi-user-cleanup' else 'no')
+assert package.find('{*}Property[@Id="UNATTENDED"]').get('Value') == '0'
+assert package.find('{*}Property[@Id="TICKET"]').get('Hidden') == 'yes'
+print('PASS Windows MSI references and native commands')
+if build:
+    if os.name != 'nt':
+        raise SystemExit('Building the WiX fixture requires Windows')
+    with tempfile.TemporaryDirectory(prefix='desk-msi-fixture-') as work:
+        base = Path(work)
+        for file in (project, installer / 'DeskRemote.wxs'):
+            shutil.copy2(file, base)
+        stage = base / 'stage'
+        network = base / 'network'
+        for folder in [network, stage / 'Sunshine', stage / 'Moonlight']:
+            folder.mkdir(parents=True)
+        for name in ('tailscaled.exe', 'tailscale.exe', 'wintun.dll', 'LICENSE', 'WINTUN-LICENSE.txt', 'THIRD-PARTY.txt'):
+            (network / name).write_bytes(b'fixture')
+        for name in ('Desk Remote.exe', 'Sunshine/sunshine.exe', 'Moonlight/Moonlight.exe'):
+            (stage / name).write_bytes(b'fixture')
+        subprocess.run(['dotnet', 'build', project.name, '-c', 'Release', '-p:RepoRoot=' + str(root),
+                        '-p:StageDir=' + str(stage), '-p:NetworkDir=' + str(network), '-o', str(base / 'result')],
+                       cwd=base, check=True)
+        assert (base / 'result' / f'DeskRemote-{version}-x64.msi').stat().st_size > 0
+        print('PASS Windows WiX compilation with temporary fixtures')

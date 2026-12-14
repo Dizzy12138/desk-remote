@@ -3,9 +3,9 @@ import DeskCore
 import Foundation
 @preconcurrency import Network
 
-// Host side of peer-to-peer session files (docs/session-controls-api.md, 点对点文件传输（优先）与服务端中转（兜底）):
+// Host side of peer-to-peer session files (docs/session-controls-api.md):
 // a minimal HTTP/1.1 server on TCP 47900 bound only to this Mac's mesh address, plus the host → controller send
-// flow (offer for direct download, relay through the server when that is unavailable or the controller asks).
+// flow (offer for direct download only while the verified peer is reachable).
 
 private func agentLog(_ message: String) {
     FileHandle.standardError.write(Data("\(message)\n".utf8))
@@ -27,7 +27,7 @@ private func offloadedSHA256(of url: URL) async throws -> String {
     }
 }
 
-/// Where received session files go, relayed or direct: ~/Downloads/DeskRemote, never overwriting a file.
+/// Where received direct session files go: ~/Downloads/DeskRemote, never overwriting a file.
 enum HostDownloads {
     static var directory: URL { URL.homeDirectory.appending(path: "Downloads/DeskRemote") }
 
@@ -40,14 +40,14 @@ enum HostDownloads {
     }
 }
 
-/// `desk-agent send-file <path>` drops a request here; the running agent picks it up within a couple of seconds.
+/// `desk-agent send-file <lease> <path>` drops a request here; the running agent picks it up within a couple of seconds.
 enum HostFileOutbox {
-    private struct Request: Codable { let path: String }
+    private struct Request: Codable { let path: String; let lease: String }
 
     static func directory(stateDirectory: URL) -> URL { stateDirectory.appending(path: "outbox") }
 
     @discardableResult
-    static func enqueue(_ file: URL, stateDirectory: URL) throws -> URL {
+    static func enqueue(_ file: URL, lease: String, stateDirectory: URL) throws -> URL {
         let resolved = file.standardizedFileURL.resolvingSymlinksInPath()
         guard let size = localFileSize(resolved) else { throw DeskError.response("只能发送普通文件：\(file.path)") }
         guard size > 0 else { throw DeskError.response("不能传输空文件。") }
@@ -58,13 +58,22 @@ enum HostFileOutbox {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let target = folder.appending(path: "\(UUID().uuidString.lowercased()).json")
-        try JSONEncoder().encode(Request(path: resolved.path)).write(to: target, options: .atomic)
+        try JSONEncoder().encode(Request(path: resolved.path, lease: lease)).write(to: target, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
         return resolved
     }
 
     /// Takes every queued request (oldest first) and deletes it.
-    static func drain(stateDirectory: URL) -> [URL] {
+    static func drain(stateDirectory: URL, lease: String?) -> [URL] {
+        takeRequests(stateDirectory: stateDirectory, lease: lease, discardOthers: true)
+    }
+
+    /// Remove only this session's queued metadata, never the file a user selected or the next lease's request.
+    static func discard(lease: String, stateDirectory: URL) {
+        _ = takeRequests(stateDirectory: stateDirectory, lease: lease, discardOthers: false)
+    }
+
+    private static func takeRequests(stateDirectory: URL, lease: String?, discardOthers: Bool) -> [URL] {
         let folder = directory(stateDirectory: stateDirectory)
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: folder, includingPropertiesForKeys: [.creationDateKey], options: [.skipsHiddenFiles]) else { return [] }
@@ -74,9 +83,12 @@ enum HostFileOutbox {
             return left < right
         }
         return requests.compactMap { entry -> URL? in
-            defer { try? FileManager.default.removeItem(at: entry) }
             guard let data = try? Data(contentsOf: entry), data.count <= 8_192,
-                  let request = try? JSONDecoder().decode(Request.self, from: data) else { return nil }
+                  let request = try? JSONDecoder().decode(Request.self, from: data), request.lease == lease else {
+                if discardOthers { try? FileManager.default.removeItem(at: entry) }
+                return nil
+            }
+            try? FileManager.default.removeItem(at: entry)
             return URL(fileURLWithPath: request.path)
         }
     }
@@ -121,11 +133,15 @@ actor PeerFileHost {
     nonisolated let api: DeskAPI
     nonisolated let incomingDirectory: URL
     private var lease: String?
+    private var generation: UInt64 = 0
+    // A token change can retire a file channel without changing the stream lease.
+    // Pin each accepted socket and every deferred upload callback to this epoch.
+    private(set) var transferEpoch: UInt64 = 0
     private var transfer: DeskHostTransfer?
     private var offered: [String: Offered] = [:]
     private var completed: [String: Completed] = [:]
     private var activeUploads: Set<String> = []
-    private var relayUploads: [String: Task<Void, Never>] = [:]
+    private var controllerAddress: String?
     private var listener: NWListener?
     private var listenerAddress: String?
     private var listenerReady = false
@@ -144,23 +160,27 @@ actor PeerFileHost {
     // MARK: Session
 
     /// Follows `activeSession` from snapshots and events. A different lease (or none) ends the previous session:
-    /// unfinished uploads are deleted, offers withdrawn, relay uploads and open peer connections cancelled.
-    func observe(session: DeskHostSession?) {
+    /// unfinished uploads are deleted, offers withdrawn, open peer connections cancelled.
+    func observe(session: DeskHostSession?, generation: UInt64) {
+        guard generation >= self.generation else { return }
+        self.generation = generation
         let current = session?.lease.lowercased()
-        if current != lease {
+        if current != lease || session?.controllerAddress != controllerAddress || session?.transfer != transfer {
             endSession()
             lease = current
         }
+        controllerAddress = session?.controllerAddress
         transfer = session?.transfer
     }
 
     private func endSession() {
-        for task in relayUploads.values { task.cancel() }
-        relayUploads = [:]
+        transferEpoch &+= 1
         offered = [:]
         completed = [:]
         activeUploads = []
-        for connection in connections.values { connection.cancel() }
+        // Graceful cancellation could flush a buffered response to the same
+        // address when the next lease reopens network access.
+        for connection in connections.values { connection.forceCancel() }
         connections = [:]
         let manager = FileManager.default
         if let leftovers = try? manager.contentsOfDirectory(at: incomingDirectory, includingPropertiesForKeys: nil) {
@@ -168,7 +188,8 @@ actor PeerFileHost {
         }
     }
 
-    func authorize(_ header: String?) -> Authorization {
+    func authorize(_ header: String?, epoch: UInt64) -> Authorization {
+        guard epoch == transferEpoch else { return .forbidden }
         guard let lease, let transfer, !transfer.token.isEmpty else { return .forbidden }
         guard let token = DeskPeerTransferPlan.bearerToken(fromAuthorization: header),
               DeskPeerTransferPlan.constantTimeEquals(token, transfer.token) else { return .unauthorized }
@@ -195,7 +216,7 @@ actor PeerFileHost {
     }
 
     func shutdown() {
-        endSession()
+        observe(session: nil, generation: .max)
         stopListener()
     }
 
@@ -258,7 +279,9 @@ actor PeerFileHost {
     }
 
     private func accept(_ connection: NWConnection) {
-        guard listener != nil, connections.count < Self.maxConnections, Self.isMeshPeer(connection.endpoint) else {
+        guard listener != nil, connections.count < Self.maxConnections, transfer != nil,
+              let controllerAddress, case .hostPort(.ipv4(let peer), _) = connection.endpoint,
+              let expected = IPv4Address(controllerAddress), peer.rawValue == expected.rawValue else {
             connection.cancel()
             return
         }
@@ -274,7 +297,7 @@ actor PeerFileHost {
             }
         }
         connection.start(queue: queue)
-        let handler = PeerRequestHandler(host: self, io: PeerConnectionIO(connection))
+        let handler = PeerRequestHandler(host: self, io: PeerConnectionIO(connection), epoch: transferEpoch)
         Task.detached { await handler.run() }
     }
 
@@ -282,26 +305,12 @@ actor PeerFileHost {
         connections.removeValue(forKey: identifier)
     }
 
-    /// Only mesh peers (ACLs already allow just controllers → hosts; this is defense in depth).
-    nonisolated static func isMeshPeer(_ endpoint: NWEndpoint) -> Bool {
-        guard case .hostPort(let host, _) = endpoint else { return false }
-        switch host {
-        case .ipv4(let address):
-            let bytes = [UInt8](address.rawValue)
-            return bytes.count == 4 && bytes[0] == 100 && (bytes[1] & 0xC0) == 64
-        case .ipv6(let address):
-            let bytes = [UInt8](address.rawValue)
-            return bytes.count == 16 && bytes[0] == 0xFD && bytes[1] == 0x7A && bytes[2] == 0x11 && bytes[3] == 0x5C
-                && bytes[4] == 0xA1 && bytes[5] == 0xE0
-        default:
-            return false
-        }
-    }
-
     // MARK: Controller → host uploads
 
-    private func partURL(_ fileId: String) -> URL { incomingDirectory.appending(path: "\(fileId).part") }
-    private func metaURL(_ fileId: String) -> URL { incomingDirectory.appending(path: "\(fileId).json") }
+    // An old handler may still be opening its reserved URL when a new controller
+    // starts an upload with the same file ID. Never reuse a retired path.
+    private func partURL(_ fileId: String) -> URL { incomingDirectory.appending(path: "\(transferEpoch)-\(fileId).part") }
+    private func metaURL(_ fileId: String) -> URL { incomingDirectory.appending(path: "\(transferEpoch)-\(fileId).json") }
 
     private func readMeta(_ fileId: String) -> IncomingMeta? {
         guard let data = try? Data(contentsOf: metaURL(fileId)) else { return nil }
@@ -309,16 +318,17 @@ actor PeerFileHost {
     }
 
     /// `HEAD`: bytes held for `fileId` (the full size once it completed in this session, 0 when unknown).
-    func uploadedOffset(fileId: String) -> Int {
+    func uploadedOffset(fileId: String, epoch: UInt64) -> Int? {
+        guard epoch == transferEpoch else { return nil }
         if let done = completed[fileId] { return done.size }
         guard readMeta(fileId) != nil else { return 0 }
         return localFileSize(partURL(fileId)) ?? 0
     }
 
     /// Validates a `PUT` against what the host holds and reserves `fileId` for this request.
-    func beginUpload(fileId: String, lease: String, name: String, size: Int, sha256: String, offset: Int,
+    func beginUpload(fileId: String, epoch: UInt64, name: String, size: Int, sha256: String, offset: Int,
                      bodyLength: Int?, maxBytes: Int) -> UploadStart {
-        guard lease == self.lease else { return .invalid }
+        guard epoch == transferEpoch, lease != nil, transfer != nil else { return .invalid }
         if size > maxBytes { return .tooLarge }
         if let done = completed[fileId] {
             guard done.size == size, done.sha256 == sha256 else { return .invalid }
@@ -353,26 +363,25 @@ actor PeerFileHost {
     }
 
     /// The request ended without the whole file: keep the `.part` for `HEAD` and a resumed `PUT`.
-    func pauseUpload(fileId: String) {
+    func pauseUpload(fileId: String, epoch: UInt64) {
+        guard epoch == transferEpoch else { return }
         activeUploads.remove(fileId)
     }
 
     /// SHA-256 mismatch: delete the temporary file.
-    func discardUpload(fileId: String) {
+    func discardUpload(fileId: String, epoch: UInt64) {
+        guard epoch == transferEpoch else { return }
         activeUploads.remove(fileId)
         try? FileManager.default.removeItem(at: partURL(fileId))
         try? FileManager.default.removeItem(at: metaURL(fileId))
     }
 
-    /// Verified upload: saved like a relayed file. Returns nil when the session ended meanwhile.
-    func finishUpload(fileId: String, lease: String, name: String, size: Int, sha256: String) -> URL? {
+    /// Verified direct upload. Returns nil when the session ended meanwhile.
+    func finishUpload(fileId: String, epoch: UInt64, name: String, size: Int, sha256: String) -> URL? {
+        guard epoch == transferEpoch, activeUploads.contains(fileId) else { return nil }
         activeUploads.remove(fileId)
         let part = partURL(fileId)
         defer { try? FileManager.default.removeItem(at: metaURL(fileId)) }
-        guard lease == self.lease else {
-            try? FileManager.default.removeItem(at: part)
-            return nil
-        }
         do {
             try FileManager.default.createDirectory(at: HostDownloads.directory, withIntermediateDirectories: true)
             let target = HostDownloads.destination(for: name)
@@ -388,23 +397,24 @@ actor PeerFileHost {
 
     // MARK: Host → controller
 
-    func offeredFile(fileId: String, lease: String) -> Offered? {
-        guard lease == self.lease else { return nil }
+    func offeredFile(fileId: String, epoch: UInt64) -> Offered? {
+        guard epoch == transferEpoch else { return nil }
         return offered[fileId]
     }
 
-    /// Offers the file for direct download when the session allows it and the listener is up; otherwise (or when
-    /// the offer is refused) uploads it through the resumable relay.
-    func send(fileURL: URL) async {
+    /// Offers are bound to the exact session that queued them, even across a rapid reconnect.
+    func send(fileURL: URL, requestedLease: String, generation: UInt64) async {
         let name = fileURL.lastPathComponent
-        guard let lease else {
-            agentLog("当前没有进行中的远控会话，未发送「\(name)」。")
+        guard generation == self.generation, let lease, requestedLease.lowercased() == lease,
+              DeskPeerTransferPlan.hostShouldOffer(transfer: transfer, listening: listenerReady) else {
+            agentLog("当前没有可用的文件直连通道，未发送「\(name)」。")
             return
         }
         guard let size = localFileSize(fileURL), size > 0 else {
             agentLog("无法读取要发送的文件「\(name)」。")
             return
         }
+        let epoch = transferEpoch
         let digest: String
         do {
             digest = try await offloadedSHA256(of: fileURL)
@@ -412,7 +422,7 @@ actor PeerFileHost {
             agentLog("读取「\(name)」失败：\(error.localizedDescription)")
             return
         }
-        guard self.lease == lease else { return }
+        guard self.lease == lease, self.generation == generation, epoch == transferEpoch else { return }
         if DeskPeerTransferPlan.hostShouldOffer(transfer: transfer, listening: listenerReady) {
             let fileId = UUID().uuidString.lowercased()
             // Registered before the offer is announced: the controller may ask for it the moment the event arrives.
@@ -423,30 +433,7 @@ actor PeerFileHost {
                 return
             } catch {
                 offered.removeValue(forKey: fileId)
-                agentLog("无法提供直连下载「\(name)」，改用服务器中转：\(error.localizedDescription)")
-            }
-        }
-        startRelay(key: UUID().uuidString.lowercased(), lease: lease, fileURL: fileURL, sha256: digest)
-    }
-
-    /// `file-relay-requested`: the controller could not download an offer directly.
-    func relayRequested(lease: String, fileId: String) {
-        let lease = lease.lowercased()
-        guard let id = DeskPeerTransferPlan.normalizedFileID(fileId), lease == self.lease,
-              let file = offered[id] else { return }
-        startRelay(key: id, lease: lease, fileURL: file.url, sha256: file.sha256)
-    }
-
-    private func startRelay(key: String, lease: String, fileURL: URL, sha256: String) {
-        guard relayUploads[key] == nil else { return }
-        let api = api
-        relayUploads[key] = Task.detached {
-            do {
-                let sent = try await api.uploadSessionFileResumable(lease: lease, fileURL: fileURL, sha256: sha256)
-                agentLog("已通过服务器中转发送「\(sent.name)」。")
-            } catch is CancellationError {
-            } catch {
-                agentLog("中转发送「\(fileURL.lastPathComponent)」失败：\(error.localizedDescription)")
+                agentLog("无法提供直连下载「\(name)」，已取消发送：\(error.localizedDescription)")
             }
         }
     }
@@ -508,6 +495,7 @@ final class PeerConnectionIO: @unchecked Sendable {
 struct PeerRequestHandler: Sendable {
     let host: PeerFileHost
     let io: PeerConnectionIO
+    let epoch: UInt64
 
     private static let idleLimit: Duration = .seconds(60)
 
@@ -571,7 +559,7 @@ struct PeerRequestHandler: Sendable {
         }
         let lease: String
         let transfer: DeskHostTransfer
-        switch await host.authorize(head.header("authorization")) {
+        switch await host.authorize(head.header("authorization"), epoch: epoch) {
         case .forbidden:
             await error(403, "TRANSFER_UNAVAILABLE")
             return
@@ -586,14 +574,14 @@ struct PeerRequestHandler: Sendable {
         case .ping:
             await respond(DeskHTTPResponse.json(status: 200, ["ok": true]))
         case .uploadStatus(let fileId):
-            let offset = await host.uploadedOffset(fileId: fileId)
+            guard let offset = await host.uploadedOffset(fileId: fileId, epoch: epoch) else { return }
             await respond(DeskHTTPResponse.head(status: 200, headers: [
                 ("X-Desk-Offset", String(offset)), ("Content-Length", "0"), ("Cache-Control", "no-store"),
             ]))
         case .upload(let fileId):
             await upload(fileId: fileId, lease: lease, transfer: transfer, head: head, leftover: leftover)
         case .download(let fileId):
-            await download(fileId: fileId, lease: lease, head: head)
+            await download(fileId: fileId, head: head)
         case .notFound, .methodNotAllowed:
             break
         }
@@ -621,7 +609,7 @@ struct PeerRequestHandler: Sendable {
             await error(411, "LENGTH_REQUIRED")
             return
         }
-        let start = await host.beginUpload(fileId: fileId, lease: lease, name: name, size: size, sha256: sha256,
+        let start = await host.beginUpload(fileId: fileId, epoch: epoch, name: name, size: size, sha256: sha256,
                                            offset: offset, bodyLength: bodyLength, maxBytes: transfer.maxBytes)
         let part: URL
         switch start {
@@ -651,6 +639,7 @@ struct PeerRequestHandler: Sendable {
                 try handle.seek(toOffset: 0)
                 var remaining = offset
                 while remaining > 0, let block = try handle.read(upToCount: min(4 << 20, remaining)), !block.isEmpty {
+                    guard await host.transferEpoch == epoch else { try? handle.close(); return }
                     hasher.update(data: block)
                     remaining -= block.count
                 }
@@ -659,7 +648,7 @@ struct PeerRequestHandler: Sendable {
             try handle.truncate(atOffset: UInt64(offset))
             try handle.seek(toOffset: UInt64(offset))
         } catch {
-            await host.discardUpload(fileId: fileId)
+            await host.discardUpload(fileId: fileId, epoch: epoch)
             await self.error(500, "STORAGE_FAILED")
             return
         }
@@ -699,40 +688,40 @@ struct PeerRequestHandler: Sendable {
             }
         } catch BodyError.overflow, BodyError.malformed {
             try? handle.close()
-            await host.pauseUpload(fileId: fileId)
+            await host.pauseUpload(fileId: fileId, epoch: epoch)
             await self.error(400, "INVALID_BODY", extra: ["offset": written])
             return
         } catch {
             try? handle.close()
-            await host.pauseUpload(fileId: fileId)
+            await host.pauseUpload(fileId: fileId, epoch: epoch)
             await self.error(500, "STORAGE_FAILED")
             return
         }
         try? handle.close()
         guard finished else {
             // Connection dropped mid-body: keep the `.part` for HEAD and a resumed PUT.
-            await host.pauseUpload(fileId: fileId)
+            await host.pauseUpload(fileId: fileId, epoch: epoch)
             return
         }
         guard written == size else {
-            await host.pauseUpload(fileId: fileId)
+            await host.pauseUpload(fileId: fileId, epoch: epoch)
             await respond(DeskHTTPResponse.json(status: 200, ["complete": false, "offset": written]))
             return
         }
         let digest = hasher.finalize().map { String(format: "%02x", $0) }.joined()
         guard digest == sha256 else {
-            await host.discardUpload(fileId: fileId)
+            await host.discardUpload(fileId: fileId, epoch: epoch)
             await self.error(422, "SHA256_MISMATCH")
             return
         }
-        guard let saved = await host.finishUpload(fileId: fileId, lease: lease, name: name, size: size,
+        guard let saved = await host.finishUpload(fileId: fileId, epoch: epoch, name: name, size: size,
                                                   sha256: digest) else {
             await self.error(403, "TRANSFER_UNAVAILABLE")
             return
         }
         await respond(DeskHTTPResponse.json(status: 200, ["complete": true, "sha256": digest]))
         agentLog("已直连接收文件「\(saved.lastPathComponent)」。")
-        // Direct deliveries are audited through `delivered` (the relay records its own transfers).
+        // Direct deliveries are audited through `delivered`.
         let api = host.api
         Task.detached {
             do {
@@ -746,8 +735,8 @@ struct PeerRequestHandler: Sendable {
 
     // MARK: GET
 
-    private func download(fileId: String, lease: String, head: DeskHTTPRequestHead) async {
-        guard let file = await host.offeredFile(fileId: fileId, lease: lease),
+    private func download(fileId: String, head: DeskHTTPRequestHead) async {
+        guard let file = await host.offeredFile(fileId: fileId, epoch: epoch),
               localFileSize(file.url) == file.size,
               let handle = try? FileHandle(forReadingFrom: file.url) else {
             await error(404, "FILE_NOT_FOUND")
@@ -786,7 +775,8 @@ struct PeerRequestHandler: Sendable {
             try handle.seek(toOffset: UInt64(start))
             var remaining = end - start + 1
             while remaining > 0 {
-                guard let block = try handle.read(upToCount: min(1 << 20, remaining)), !block.isEmpty else { return }
+                guard await host.transferEpoch == epoch,
+                      let block = try handle.read(upToCount: min(1 << 20, remaining)), !block.isEmpty else { return }
                 remaining -= block.count
                 try await io.send(block, final: remaining == 0)
             }

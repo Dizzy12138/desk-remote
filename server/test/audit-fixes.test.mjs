@@ -1,15 +1,15 @@
-// Regression tests for the control-server audit: export filters, session capabilities, clipboard size, realtime
-// revocation notices, organization deletion, SSE lifecycle, sweeper serialisation, brute-force windows and spool errors.
+// Regression tests for the control-server audit: export filters, session capabilities, clipboard rejection, realtime
+// revocation notices, organization deletion, SSE lifecycle, sweeper serialisation, brute-force windows and deployment lock ordering.
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import pg from 'pg';
 import { createDeskServer } from '../src/app.mjs';
 import { createClusterBus } from '../src/providers/redis.mjs';
 import { toCsv } from '../src/services/billing.mjs';
 import { sweepSessions } from '../src/services/sessions.mjs';
+import { hash } from '../src/util.mjs';
 import { admin, startServer } from './helpers.mjs';
 
 function fakeNetwork() {
@@ -57,6 +57,173 @@ async function startAssigned(request, device, ctrl) {
   return session.data;
 }
 
+test('assignment never grants permanent mesh access, including during a replacement consent request', async context => {
+  let clock = Date.now();
+  const network = fakeNetwork();
+  let grants = [];
+  network.publish = async (_, rows) => { grants = rows; };
+  const { request, device, ctrl, hostCred } = await assignedSession(context, { network, now: () => clock });
+  network.table.set(`tag:desk-host-${device.id}`, '100.64.0.20');
+  network.table.set(`tag:desk-controller-${ctrl.id}`, '100.64.0.21');
+  const local = async () => (await request('GET', '/v1/local-device', hostCred)).data;
+  assert.deepEqual(grants, []);
+  for (const reason of ['release', 'relay', 'timeout']) {
+    const { lease, expires } = await startAssigned(request, device, ctrl);
+    const path = `/v1/sessions/${lease}`;
+    assert.equal(expires, clock + 45_000);
+    assert.equal((await local()).activeSession.expires, expires);
+    assert.equal((await request('GET', path, ctrl.key)).data.streamPath, null);
+    assert.deepEqual(grants, [{ controller: ctrl.id, device: device.id }], 'allow first probe after acquire');
+    clock += 1_000;
+    const renewed = await request('PATCH', path, ctrl.key);
+    assert.equal(renewed.data.expires, clock + 45_000);
+    assert.equal((await local()).activeSession.expires, renewed.data.expires);
+    assert.equal((await request('GET', path, ctrl.key)).data.expires, renewed.data.expires);
+    if (reason === 'release') {
+      assert.equal((await request('DELETE', path, ctrl.key)).status, 200);
+    } else if (reason === 'relay') {
+      assert.equal((await request('POST', path + '/stream', ctrl.key, { path: 'relay' })).data.code, 'DIRECT_REQUIRED');
+    } else {
+      await request('PATCH', '/v1/admin/organization', admin, { requireHostConsent: true });
+      assert.equal(grants.length, 1);
+      clock = renewed.data.expires;
+      const pending = await startAssigned(request, device, ctrl);
+      assert.equal(pending.state, 'pending');
+      assert.equal((await local()).pendingSession.lease, pending.lease);
+    }
+    assert.equal((await local()).activeSession, null);
+    assert.deepEqual(grants, [], reason);
+  }
+});
+
+test('a committed password rotation remains usable if mesh withdrawal needs a retry', async context => {
+  const network = fakeNetwork();
+  let unavailable = false;
+  network.publish = async () => {
+    if (unavailable) throw new Error('mock policy service unavailable');
+  };
+  const { app, request, device, ctrl, hostCred, events } = await assignedSession(context, { network });
+  network.table.set(`tag:desk-host-${device.id}`, '100.64.0.20');
+  network.table.set(`tag:desk-controller-${ctrl.id}`, '100.64.0.21');
+  const { code } = (await request('GET', '/v1/local-device', hostCred)).data;
+  const rotate = password => request('POST', '/v1/connection-password', hostCred, { passwordHash: hash(password) });
+  const connect = password => request('POST', '/v1/direct-session', ctrl.key, { code, passwordHash: hash(password) });
+  assert.equal((await rotate('first-test-password')).status, 200);
+  const first = await connect('first-test-password');
+  assert.equal(first.status, 200);
+  unavailable = true;
+  const updated = await rotate('second-test-password');
+  assert.equal(updated.status, 200);
+  assert.deepEqual(updated.data, { ok: true, policySyncPending: true });
+  assert.ok(events.some(e => e.channel === `lease:${first.data.lease}` && e.event.type === 'revoked'));
+  assert.equal((await request('PATCH', `/v1/sessions/${first.data.lease}`, ctrl.key)).status, 409);
+  assert.equal((await request('GET', '/v1/pairing', hostCred)).data.job, null);
+  unavailable = false;
+  await app.desk.publishPolicy();
+  assert.equal((await connect('first-test-password')).status, 403);
+  assert.equal((await connect('second-test-password')).status, 200);
+});
+
+test('an in-flight connection using the old password cannot outlive rotation while queued for quota', async context => {
+  const network = fakeNetwork();
+  const { app, request, device, ctrl, hostCred } = await assignedSession(context, { network });
+  network.table.set(`tag:desk-host-${device.id}`, '100.64.0.20');
+  network.table.set(`tag:desk-controller-${ctrl.id}`, '100.64.0.21');
+  const { code } = (await request('GET', '/v1/local-device', hostCred)).data;
+  const rotate = password => request('POST', '/v1/connection-password', hostCred, { passwordHash: hash(password) });
+  await rotate('initial-test-password');
+  const blocker = await app.desk.db.connect();
+  let queued;
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [app.desk.defaultOrgId]);
+    queued = request('POST', '/v1/direct-session', ctrl.key, { code, passwordHash: hash('initial-test-password') });
+    let waiting = false;
+    for (let i = 0; i < 100 && !waiting; i++) {
+      await delay(10);
+      waiting = (await app.desk.db.query(`
+        SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+      `)).rowCount > 0;
+    }
+    assert.ok(waiting, 'session queued for the organization lock after initial verification');
+    assert.equal((await rotate('replacement-test-password')).status, 200);
+  } finally {
+    await blocker.query('ROLLBACK');
+    blocker.release();
+  }
+  assert.equal((await queued).data.code, 'ACCESS_REVOKED');
+  assert.equal((await request('GET', '/v1/local-device', hostCred)).data.activeSession, null);
+  assert.equal((await request('GET', '/v1/pairing', hostCred)).data.job, null);
+});
+
+test('startup replaces legacy standing mesh grants before the first API request', async context => {
+  const network = fakeNetwork();
+  let grants = [{ controller: 'old-controller', device: 'old-host' }];
+  network.publish = async (_, rows) => { grants = rows; };
+  await startServer(context, { network });
+  assert.deepEqual(grants, []);
+});
+
+test('a failed automatic PIN write does not leave an active lease or occupy the host', async context => {
+  const network = fakeNetwork();
+  const { app, request, device, ctrl, hostCred } = await assignedSession(context, { network });
+  network.table.set(`tag:desk-host-${device.id}`, '100.64.0.20');
+  network.table.set(`tag:desk-controller-${ctrl.id}`, '100.64.0.21');
+  // Fail just this write on the throwaway database, after policy publication.
+  await app.desk.db.query('ALTER TABLE pairing_jobs ADD CONSTRAINT fail_insert CHECK (false)');
+  const failed = await request('POST', `/v1/devices/${device.id}/session`, ctrl.key);
+  assert.ok(failed.status >= 500);
+  assert.equal((await request('GET', '/v1/local-device', hostCred)).data.activeSession, null);
+  assert.equal((await request('GET', '/v1/pairing', hostCred)).data.job, null);
+  await app.desk.db.query('ALTER TABLE pairing_jobs DROP CONSTRAINT fail_insert');
+  const retry = await startAssigned(request, device, ctrl);
+  assert.equal((await request('GET', '/v1/pairing', hostCred)).data.job.lease, retry.lease);
+});
+
+test('approval commits cleanup if the assignment disappeared while consent was pending', async context => {
+  const { app, request, device, ctrl, hostCred, events } = await assignedSession(context);
+  await request('PATCH', '/v1/admin/organization', admin, { requireHostConsent: true });
+  const { lease, state } = await startAssigned(request, device, ctrl);
+  assert.equal(state, 'pending');
+  await app.desk.db.query('DELETE FROM assignments WHERE controller_id = $1', [ctrl.id]);
+  const approval = await request('POST', `/v1/host/sessions/${lease}/decision`, hostCred, { approve: true });
+  assert.equal(approval.data.code, 'ACCESS_REVOKED');
+  assert.equal((await request('GET', '/v1/local-device', hostCred)).data.pendingSession, null);
+  assert.equal((await request('GET', `/v1/sessions/${lease}`, ctrl.key)).status, 409);
+  assert.ok(events.some(e => e.channel === `lease:${lease}` && e.event.type === 'revoked'));
+  assert.equal((await request('GET', '/v1/admin/sessions', admin)).data.sessions[0].endReason, 'access-revoked');
+});
+
+test('a failed policy withdrawal still signals both peers after either side disconnects', async context => {
+  const network = fakeNetwork();
+  let unavailable = false;
+  network.publish = async () => {
+    if (unavailable) throw new Error('mock policy service unavailable');
+  };
+  const { app, request, device, ctrl, hostCred, events } = await assignedSession(context, { network });
+  network.table.set(`tag:desk-host-${device.id}`, '100.64.0.20');
+  network.table.set(`tag:desk-controller-${ctrl.id}`, '100.64.0.21');
+  await request('PATCH', '/v1/admin/organization', admin, { requireHostConsent: true });
+  for (const by of ['host', 'controller', 'admin']) {
+    const { lease } = await startAssigned(request, device, ctrl);
+    const approval = await request('POST', `/v1/host/sessions/${lease}/decision`, hostCred, { approve: true });
+    assert.equal(approval.data.state, 'active');
+    events.length = 0;
+    unavailable = true;
+    const ended = by === 'host'
+      ? await request('DELETE', `/v1/host/sessions/${lease}`, hostCred)
+      : by === 'controller' ? await request('DELETE', `/v1/sessions/${lease}`, ctrl.key)
+        : await request('PATCH', `/v1/admin/controllers/${ctrl.id}`, admin, { disabled: true });
+    assert.equal(ended.data.code, 'NETWORK_SYNC_FAILED');
+    assert.ok(events.some(e => e.channel === `host:${device.id}` && e.event.lease === lease), by);
+    assert.ok(events.some(e => e.channel === `lease:${lease}`), by);
+    assert.equal((await request('GET', '/v1/local-device', hostCred)).data.activeSession, null);
+    assert.equal((await app.desk.db.query('SELECT 1 FROM pairing_jobs WHERE lease = $1', [lease])).rowCount, 0);
+    unavailable = false;
+    await app.desk.publishPolicy();
+  }
+});
+
 /** Reads SSE frames from `response` until the server ends the stream or `timeoutMs` passes. */
 async function readSse(response, timeoutMs = 3_000) {
   const reader = response.body.getReader();
@@ -100,7 +267,7 @@ test('session and audit exports honour from, to and limit query parameters', asy
   assert.equal((await request('GET', '/v1/admin/audit/export?limit=abc', admin)).status, 400);
 });
 
-test('session start reports privacy screen and remote lock capabilities from organization policy', async context => {
+test('legacy policies can still be switched off and remain unavailable in session capabilities', async context => {
   const { request, device, ctrl } = await assignedSession(context);
   await request('PATCH', '/v1/admin/organization', admin, { allowPrivacyScreen: false, allowRemoteLock: false });
   const session = await startAssigned(request, device, ctrl);
@@ -110,16 +277,12 @@ test('session start reports privacy screen and remote lock capabilities from org
   assert.deepEqual(polled.data.capabilities, session.capabilities);
 });
 
-test('clipboard accepts large multi-byte text up to the advertised limit', async context => {
-  const { request, device, ctrl, hostCred } = await assignedSession(context);
+test('clipboard rejects oversized requests before the normal JSON body parser', async context => {
+  const { request, device, ctrl } = await assignedSession(context);
   const { lease } = await startAssigned(request, device, ctrl);
-  const text = '中'.repeat(60_000); // ~180 KB of UTF-8, well under 262,144 characters
-  const pushed = await request('POST', `/v1/sessions/${lease}/clipboard`, ctrl.key, { text });
-  assert.equal(pushed.status, 200, JSON.stringify(pushed.data));
-  const read = await request('GET', `/v1/sessions/${lease}/clipboard`, hostCred);
-  assert.equal(read.data.text.length, 60_000);
-  const tooLong = await request('POST', `/v1/sessions/${lease}/clipboard`, ctrl.key, { text: 'a'.repeat(262_145) });
-  assert.equal(tooLong.status, 400);
+  const pushed = await request('POST', `/v1/sessions/${lease}/clipboard`, ctrl.key, { text: '中'.repeat(60_000) });
+  assert.equal(pushed.status, 410);
+  assert.equal(pushed.data.code, 'RELAY_DISABLED');
 });
 
 test('revoking access in the console tells the host and the controller at once', async context => {
@@ -208,6 +371,30 @@ test('event streams end when the session or the device is gone', async context =
   assert.equal(hostResult.frames.at(-1).event, 'ended');
 });
 
+test('a disconnect between the initial SSE read and first frame is never lost', async context => {
+  const { app, base, request, device, ctrl, hostCred } = await assignedSession(context);
+  const { lease, expires } = await startAssigned(request, device, ctrl);
+  const db = app.desk.db;
+  const query = db.query.bind(db);
+  let disconnected = false;
+  db.query = async (...args) => {
+    const result = await query(...args);
+    if (!disconnected && args[0].includes('l.stream_tier AS quality')) {
+      disconnected = true;
+      await request('DELETE', `/v1/host/sessions/${lease}`, hostCred);
+    }
+    return result;
+  };
+  const response = await fetch(`${base}/v1/controller/events?lease=${lease}`, {
+    headers: { authorization: `Bearer ${ctrl.key}` },
+  });
+  const { frames } = await readSse(response);
+  assert.ok(disconnected);
+  assert.equal(frames[0].data.expires, expires);
+  assert.equal(frames.at(-1).event, 'ended');
+  assert.equal(frames.at(-1).data.code, 'SESSION_DISCONNECTED');
+});
+
 test('open event streams are ended on shutdown', async context => {
   const { app, base, hostCred } = await assignedSession(context);
   const hostStream = await fetch(`${base}/v1/host/events`, { headers: { authorization: `Bearer ${hostCred}` } });
@@ -239,6 +426,38 @@ test('only one sweeper runs at a time across instances', async context => {
   assert.equal((await app.desk.db.query('SELECT 1 FROM leases WHERE id = $1', [lease])).rowCount, 0);
 });
 
+test('a sweep waiting on a concurrent renewal never closes history for the surviving lease', async context => {
+  let clock = 1_000_000;
+  const { request, app, device, ctrl } = await assignedSession(context, { now: () => clock });
+  const { lease } = await startAssigned(request, device, ctrl);
+  const db = app.desk.db;
+  const renewal = await db.connect();
+  let sweep;
+  try {
+    await renewal.query('BEGIN');
+    // The old expiry passes after the renewal took the lease lock but before it commits.
+    await renewal.query('UPDATE leases SET expires = $1 WHERE id = $2', [clock + 75_000, lease]);
+    clock += 46_000;
+    sweep = sweepSessions(db, clock);
+    let blocked = false;
+    for (let i = 0; i < 100 && !blocked; i++) {
+      await delay(10);
+      blocked = (await db.query(`
+        SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+      `)).rowCount > 0;
+    }
+    assert.ok(blocked, 'sweep reached the locked lease');
+    await renewal.query('COMMIT');
+  } finally {
+    await renewal.query('ROLLBACK');
+    renewal.release();
+    await sweep;
+  }
+  assert.equal((await request('GET', `/v1/sessions/${lease}`, ctrl.key)).data.state, 'active');
+  const history = await db.query('SELECT ended_at, end_reason FROM sessions_history WHERE id = $1', [lease]);
+  assert.deepEqual(history.rows, [{ ended_at: null, end_reason: null }]);
+});
+
 test('device-code password guessing is budgeted over fifteen minutes, not one', async context => {
   let clock = Date.UTC(2026, 11, 8, 4, 0, 0);
   const network = fakeNetwork();
@@ -268,37 +487,49 @@ test('device-code password guessing is budgeted over fifteen minutes, not one', 
 });
 
 test('a realtime bus outage does not fail the request that changed the database', async () => {
-  const bus = await createClusterBus({ redisUrl: 'redis://127.0.0.1:6379', keyPrefix: `desk-test-${process.pid}` });
+  const bus = await createClusterBus({
+    redisUrl: process.env.DESK_TEST_REDIS_URL ?? 'redis://127.0.0.1:6379',
+    keyPrefix: `desk-test-${process.pid}`,
+  });
   await bus.close();
   await bus.emit('host:x', { type: 'changed' });
 });
 
-test('a transferred file missing from this instance spool answers 404, not 500', async context => {
-  const spoolDir = await mkdtemp(join(tmpdir(), 'desk-audit-'));
-  context.after(() => rm(spoolDir, { recursive: true, force: true }));
-  const { request, base, device, ctrl, hostCred } = await assignedSession(context, { fileSpoolDir: spoolDir });
-  const { lease } = await startAssigned(request, device, ctrl);
-  const uploaded = await fetch(`${base}/v1/sessions/${lease}/files`, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${ctrl.key}`, 'content-type': 'application/octet-stream', 'x-desk-file-name': 'a.txt' },
-    body: 'hello',
-  });
-  assert.equal(uploaded.status, 200);
-  const file = await uploaded.json();
-  await rm(join(spoolDir, lease), { recursive: true, force: true });
-  const download = await request('GET', `/v1/sessions/${lease}/files/${file.id}`, hostCred);
-  assert.equal(download.status, 404);
-  assert.equal(download.data.code, 'FILE_NOT_FOUND');
-
-  const created = await request('POST', `/v1/sessions/${lease}/uploads`, ctrl.key, { name: 'b.bin', size: 4, sha256: 'a'.repeat(64) });
-  await rm(join(spoolDir, lease), { recursive: true, force: true });
-  const chunk = await fetch(`${base}/v1/sessions/${lease}/uploads/${created.data.id}`, {
-    method: 'PUT',
-    headers: { authorization: `Bearer ${ctrl.key}`, 'content-type': 'application/octet-stream', 'x-desk-offset': '0' },
-    body: 'abcd',
-  });
-  assert.equal(chunk.status, 409);
-  assert.equal((await chunk.json()).code, 'UPLOAD_STORAGE_UNAVAILABLE');
+test('tenant deletion can cascade to tickets while enrollment waits for the organization lock', async context => {
+  const { request, app } = await startServer(context);
+  const org = (await request('POST', '/v1/platform/organizations', admin, { name: 'Queue', slug: 'queue' })).data;
+  const ticket = (await request('POST', '/v1/admin/deployments', org.token, { limit: 3 })).data;
+  const invite = (await request('POST', '/v1/invitations', org.token)).data;
+  // Reproduce the exact point at which DELETE /v1/platform/organizations/:id holds the
+  // parent row, then let both registration paths queue. Neither may lock its child row.
+  const client = await app.desk.db.connect();
+  const work = [];
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT id FROM organizations WHERE id = $1 FOR UPDATE', [org.id]);
+    for (const [path, invitation] of [['deploy', ticket.invitation], ['enroll', invite.invitation]]) {
+      work.push(request('POST', `/v1/${path}`, null, {
+        invitation, id: randomUUID(), name: path, credential: randomUUID().replaceAll('-', ''),
+      }));
+    }
+    let waiting = 0;
+    for (let i = 0; i < 100 && waiting < work.length; i++) {
+      await delay(20);
+      const activity = await app.desk.db.query(`
+        SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+      `);
+      waiting = activity.rowCount;
+    }
+    assert.equal(waiting, work.length);
+    await client.query("SET LOCAL lock_timeout = '500ms'");
+    await client.query('DELETE FROM organizations WHERE id = $1', [org.id]);
+    await client.query('COMMIT');
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+  }
+  const responses = await Promise.all(work);
+  assert.deepEqual(responses.map(r => r.data.code), ['DEPLOYMENT_INVALID', 'INVITATION_INVALID']);
 });
 
 test('signup refuses before storing anything when verification mail cannot be linked safely', async context => {

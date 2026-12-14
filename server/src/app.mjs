@@ -1,8 +1,6 @@
+import packageInfo from '../package.json' with { type: 'json' };
 import { timingSafeEqual } from 'node:crypto';
-import { mkdtempSync } from 'node:fs';
-import { readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { readFile } from 'node:fs/promises';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
 import rateLimit from '@fastify/rate-limit';
@@ -27,7 +25,7 @@ import clientRoutes from './routes/client.mjs';
 import controllerRoutes from './routes/controller.mjs';
 import directAuthRoutes from './routes/direct-auth.mjs';
 import eventRoutes from './routes/events.mjs';
-import experienceRoutes, { sweepSessionFiles } from './routes/experience.mjs';
+import experienceRoutes from './routes/experience.mjs';
 import groupRoutes from './routes/groups.mjs';
 import hostRoutes from './routes/host.mjs';
 import meRoutes from './routes/me.mjs';
@@ -36,7 +34,6 @@ import platformRoutes from './routes/platform.mjs';
 import publicRoutes from './routes/public.mjs';
 import registrationRoutes from './routes/registration.mjs';
 import userRoutes from './routes/users.mjs';
-import { spoolForwarding } from './services/spool-forward.mjs';
 
 export const DEFAULT_ORG_ID = 'default';
 
@@ -73,15 +70,11 @@ const adminHeaders = {
  * @param options.mailer       MailerProvider instance (or built from `mailWebhookUrl` / `mailWebhookToken`)
  * @param options.sms          SmsProvider instance, or `log => SmsProvider` factory (receives the app logger)
  * @param options.smsAllowedPrefixes  E.164 prefixes SMS codes may be sent to (`DESK_SMS_ALLOWED_PREFIXES`, default `+86`)
- * @param options.streamLimits  `{ relayMaxTier, relayMaxKbps }` caps for relayed streams (`DESK_RELAY_MAX_TIER`, `DESK_RELAY_MAX_KBPS`)
  * @param options.allowSelfSignup  enable public self-service 14-day trial registration (`DESK_ALLOW_SELF_SIGNUP`, default `true`)
  * @param options.baseDomain   parent domain for `<slug>.<baseDomain>` subdomain organization routing (`DESK_BASE_DOMAIN`)
  * @param options.billingWebhookSecret  HMAC-SHA256 secret for `POST /v1/platform/billing/webhooks` (`DESK_BILLING_WEBHOOK_SECRET`)
  * @param options.region       deployment region identifier (`cn` | `global`, `DESK_REGION`)
  * @param options.compliance   optional `{ icpNumber, psbNumber }` displayed on Mainland China public pages
- * @param options.fileSpoolDir temporary spool directory for active session file transfers (`DESK_FILE_SPOOL_DIR`)
- * @param options.spoolNode    this replica's in-cluster `ip:port` (`DESK_SPOOL_NODE`); enables cross-replica spool forwarding
- * @param options.internalKey  shared key marking forwarded requests (`DESK_INTERNAL_KEY`; derived from the data key if unset)
  * @param options.now          clock in epoch milliseconds (tests inject a fake clock)
  * @param options.logger       Fastify logger option
  * @param options.trustProxy   Fastify trustProxy option (set behind a reverse proxy so request.ip is the client)
@@ -93,15 +86,13 @@ const adminHeaders = {
  */
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, redisUrl = null,
   redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, mailer = null, mailWebhookUrl = null,
-  mailWebhookToken = null, mailFrom = null, sms = null, smsAllowedPrefixes = ['+86'], streamLimits = {}, allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
-  region = 'cn', compliance = {}, fileSpoolDir = null, spoolNode = null, internalKey = null, now = Date.now,
+  mailWebhookToken = null, mailFrom = null, sms = null, smsAllowedPrefixes = ['+86'], allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
+  region = 'cn', compliance = {}, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
   publicUrl = null, oidcAllowPrivate = false, oidcFetch = null, productName = 'Desk Remote', clientReleases = {} }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
   const db = pool ?? createPool(databaseUrl);
   const ownsPool = !pool;
-  const ownsSpoolDir = !fileSpoolDir;
-  const resolvedSpoolDir = fileSpoolDir || mkdtempSync(join(tmpdir(), 'desk-spool-'));
   await migrate(db);
   await db.query(`
     INSERT INTO organizations (id, name, slug, created_at) VALUES ($1, $2, $1, $3) ON CONFLICT (id) DO NOTHING
@@ -135,14 +126,12 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     mailer: resolvedMailer,
     sms: resolvedSms,
     smsAllowedPrefixes,
-    streamLimits: { relayMaxTier: streamLimits.relayMaxTier ?? '1080p60', relayMaxKbps: streamLimits.relayMaxKbps ?? 12_000 },
-    fileSpoolDir: resolvedSpoolDir,
-    spoolForwarding: spoolForwarding({ node: spoolNode, key: internalKey, dataKey: dataKey || adminKey }),
     now,
     adminHash: Buffer.from(hash(adminKey), 'hex'),
     defaultOrgId: DEFAULT_ORG_ID,
     durations, productName, oidcAllowPrivate,
     region,
+    version: packageInfo.version,
     allowSelfSignup: Boolean(allowSelfSignup),
     baseDomain: baseDomain ? baseDomain.trim().toLowerCase().replace(/^\./, '') : null,
     billingWebhookSecret: billingWebhookSecret || null,
@@ -158,10 +147,12 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     }),
     clientReleases: {
       enabled: clientReleases.enabled ?? true,
-      latestVersion: clientReleases.latestVersion ?? '1.0.0',
+      latestVersion: clientReleases.latestVersion ?? packageInfo.version,
       minVersion: clientReleases.minVersion ?? '0.6.0',
       macosDownloadUrl: clientReleases.macosDownloadUrl ?? null,
       windowsDownloadUrl: clientReleases.windowsDownloadUrl ?? null,
+      windowsExeDownloadUrl: clientReleases.windowsExeDownloadUrl ?? null,
+      windowsMsiDownloadUrl: clientReleases.windowsMsiDownloadUrl ?? null,
       macosSparkleFeedUrl: clientReleases.macosSparkleFeedUrl ?? null,
       sparkleEdSignature: clientReleases.sparkleEdSignature ?? null,
       macosDownloadLength: clientReleases.macosDownloadLength ?? null,
@@ -171,7 +162,10 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
 
   await app.register(swagger, {
     openapi: {
-      info: { title: 'Desk Remote API', version: '1.0.0' },
+      info: {
+        title: 'Desk Remote API', version: packageInfo.version,
+        description: 'Control plane only. Sessions require direct peer connectivity (capabilities.directOnly=true, relayAllowed=false). Clipboard and server uploads are disabled. File signaling is available only for direct P2P transfer. stream.relay is a disabled zero-value placeholder for legacy decoders; ladder.relay is empty.',
+      },
       components: { securitySchemes: { bearer: { type: 'http', scheme: 'bearer' } } },
       security: [{ bearer: [] }],
     },
@@ -224,10 +218,13 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
 
   app.get('/healthz', { schema: { tags: ['health'], summary: 'Liveness probe', security: [] } }, async () => ({ ok: true }));
   app.get('/readyz', {
-    schema: { tags: ['health'], summary: 'Readiness probe (database and Redis cluster bus reachable)', security: [] },
+    schema: { tags: ['health'], summary: 'Readiness probe (database, cluster bus and configured mesh policy publishers)', security: [] },
   }, async () => {
     await db.query('SELECT 1');
     if (!await bus.ping()) throw issue(503, 'REDIS_UNAVAILABLE', 'Redis 集群总线不可用');
+    if (!app.desk.publishPolicy.isReady()) {
+      throw issue(503, 'NETWORK_SYNC_FAILED', '直连策略未同步，请检查 Headscale 地址、凭据和策略服务。');
+    }
     return { ok: true };
   });
   app.get('/metrics', {
@@ -269,7 +266,6 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     sweeping = true;
     sweepSessions(db, now(), bus)
       .then(changed => (changed ? app.desk.publishPolicy() : undefined))
-      .then(() => sweepSessionFiles(db, resolvedSpoolDir))
       .then(() => db.query(`
         WITH a AS (DELETE FROM web_sessions WHERE expires_at <= $1 OR last_seen_at <= $1 - $2),
              b AS (DELETE FROM oidc_states WHERE expires <= $1)
@@ -279,6 +275,16 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
       .finally(() => { sweeping = false; });
   }, sweepInterval);
   sweep.unref();
+  // Upgrades can inherit the previous release's standing assignment grants.
+  // Reconcile before the first request instead of waiting for the 30 s timer.
+  app.addHook('onReady', async () => {
+    // Do not wait for the first periodic sweep to retire legacy relay leases.
+    await sweepSessions(db, now(), bus);
+    if (!shardedNetwork) return;
+    await app.desk.publishPolicy(null, { force: true }).catch(error => {
+      app.log.warn({ err: error }, 'startup mesh policy refresh failed; scheduled refresh will retry');
+    });
+  });
   const republish = shardedNetwork && setInterval(() => {
     void app.desk.publishPolicy(null, { force: true }).catch(() => {});
   }, 30_000);
@@ -289,7 +295,6 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     if (republish) clearInterval(republish);
     await bus.close();
     if (ownsPool) await db.end();
-    if (ownsSpoolDir) await rm(resolvedSpoolDir, { recursive: true, force: true }).catch(() => {});
   });
   return app;
 }

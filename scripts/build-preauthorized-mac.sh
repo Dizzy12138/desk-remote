@@ -2,6 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+if [[ "${DESK_BUILD_MODE:-release}" != test ]]; then
+    echo '仅允许将预授权试点包用于内部测试（DESK_BUILD_MODE=test）。正式分发请使用 package-mac.sh。' >&2
+    exit 1
+fi
 umask 077
 temp_dir="$(mktemp -d "${TMPDIR:-/tmp}/desk-enrollment.XXXXXX")"
 trap 'rm -rf "$temp_dir"' EXIT
@@ -11,8 +15,9 @@ export DESK_DEPLOY_LIMIT="${DESK_DEPLOY_LIMIT:-3}"
 export DESK_ENROLLMENT_PROFILE="$temp_dir/enrollment.json"
 export DESK_APP_OUTPUT="${DESK_APP_OUTPUT:-$PWD/local/Desk Remote.app}"
 vendor="${DESK_VENDOR_DIR:-}"
-network="${DESK_MAC_NETWORK_DIR:-$PWD/local/network-bin}"
+network="${DESK_MAC_NETWORK_DIR:-$PWD/local/direct-mac}"
 if [[ -n "$vendor" && -n "${DESK_PKG_OUTPUT:-}" ]]; then
+    python3 scripts/verify-direct-network.py "$network" macos
     test -x "$network/tailscale" && test -x "$network/tailscaled" && test -s "$network/LICENSE"
 fi
 for component in Sunshine Moonlight; do
@@ -71,6 +76,8 @@ if [[ -n "${DESK_PKG_OUTPUT:-}" ]]; then
     components="$temp_dir/desk-components.plist"
     /usr/bin/pkgbuild --analyze --root "$stage_root" "$components"
     /usr/bin/plutil -replace 0.BundleIsRelocatable -bool NO "$components"
+    /usr/bin/plutil -replace 0.BundleHasStrictIdentifier -bool NO "$components"
+    /usr/bin/plutil -replace 0.BundleOverwriteAction -string upgrade "$components"
     /usr/bin/pkgbuild --root "$stage_root" --component-plist "$components" --install-location /Applications \
       --ownership recommended --identifier local.deskremote.app --version "$version" --scripts scripts/host-package "$desk_pkg"
     if [[ -z "$vendor" ]]; then
@@ -85,6 +92,8 @@ if [[ -n "${DESK_PKG_OUTPUT:-}" ]]; then
         /usr/bin/install -m 644 "$network/LICENSE" "$network_root/Application Support/DeskRemoteNetwork/LICENSE"
         /usr/bin/install -m 644 scripts/network-package/local.deskremote.network.plist \
           "$network_root/LaunchDaemons/local.deskremote.network.plist"
+        /usr/bin/install -m 755 scripts/network-package/operator.sh "$network_root/PrivilegedHelperTools/local.deskremote.operator"
+        /usr/bin/install -m 644 scripts/network-package/local.deskremote.operator.plist "$network_root/LaunchDaemons/local.deskremote.operator.plist"
         /usr/bin/plutil -lint "$network_root/LaunchDaemons/local.deskremote.network.plist"
         /usr/bin/pkgbuild --root "$network_root" --install-location /Library --ownership recommended \
           --identifier local.deskremote.network-agent --version "$version" --scripts scripts/network-package "$network_pkg"

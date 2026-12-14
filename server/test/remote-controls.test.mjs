@@ -1,18 +1,12 @@
-// Privacy screen / remote lock controls, mobile pairing PIN, path reports and resumable uploads.
+// Privacy screen / remote lock controls, mobile pairing PIN, direct-only path reports and lease renewal.
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import test from 'node:test';
-import { parseRange } from '../src/routes/experience.mjs';
+import { sweepSessions } from '../src/services/sessions.mjs';
 import { admin, startServer } from './helpers.mjs';
 
 async function activeSession(context, options = {}) {
-  const spoolDir = await mkdtemp(join(tmpdir(), 'desk-remote-'));
-  context.after(() => rm(spoolDir, { recursive: true, force: true }));
   const events = [];
-  const server = await startServer(context, { fileSpoolDir: spoolDir, ...options });
+  const server = await startServer(context, options);
   const { bus } = server.app.desk;
   const emit = bus.emit.bind(bus);
   bus.emit = async (channel, event) => {
@@ -33,48 +27,42 @@ async function activeSession(context, options = {}) {
   return { ...server, events, hostCred, device, ctrl, session: session.data, lease: session.data.lease };
 }
 
-test('parseRange handles open, bounded, suffix and invalid ranges', () => {
-  assert.equal(parseRange(undefined, 10), null);
-  assert.deepEqual(parseRange('bytes=4-', 10), { start: 4, end: 9 });
-  assert.deepEqual(parseRange('bytes=2-5', 10), { start: 2, end: 5 });
-  assert.deepEqual(parseRange('bytes=-3', 10), { start: 7, end: 9 });
-  assert.deepEqual(parseRange('bytes=2-99', 10), { start: 2, end: 9 });
-  assert.equal(parseRange('bytes=10-', 10), 'invalid');
-  assert.equal(parseRange('bytes=5-2', 10), 'invalid');
-  assert.equal(parseRange('bytes=0-1,4-5', 10), null);
-});
-
-test('controller toggles privacy screen and lock; host sees controls; policy can forbid them', async context => {
-  const { request, events, lease, hostCred, ctrl, device, session } = await activeSession(context);
-  assert.equal(session.capabilities.privacyScreen, true);
-  assert.equal(session.capabilities.remoteLock, true);
+test('unsupported host controls cannot be enabled or announced, even with previous settings', async context => {
+  const { app, request, events, lease, hostCred, ctrl, session } = await activeSession(context);
+  const off = { privacyScreen: false, blockInput: false, lockOnEnd: false };
+  for (const key of [...Object.keys(off), 'remoteLock']) assert.equal(session.capabilities[key], false);
+  const org = (await request('GET', '/v1/admin/organization', admin)).data;
+  for (const key of ['allowPrivacyScreen', 'allowRemoteLock']) {
+    assert.equal(org[key], false);
+    assert.equal((await request('PATCH', '/v1/admin/organization', admin, { [key]: true })).status, 403);
+  }
 
   const byHost = await request('PUT', `/v1/sessions/${lease}/controls`, hostCred, { privacyScreen: true });
-  assert.equal(byHost.status, 403);
-
-  const on = await request('PUT', `/v1/sessions/${lease}/controls`, ctrl.key, { privacyScreen: true, lockOnEnd: true });
-  assert.equal(on.status, 200);
-  assert.deepEqual(on.data.controls, { privacyScreen: true, blockInput: false, lockOnEnd: true });
-  const pushed = events.find(e => e.event.type === 'controls-changed');
-  assert.equal(pushed.channel, `host:${device.id}`);
-  assert.equal(pushed.event.controls.privacyScreen, true);
-
-  const local = await request('GET', '/v1/local-device', hostCred);
-  assert.deepEqual(local.data.activeSession.controls, { privacyScreen: true, blockInput: false, lockOnEnd: true });
-
-  const inspected = await request('GET', `/v1/sessions/${lease}`, ctrl.key);
-  assert.equal(inspected.data.controls.lockOnEnd, true);
-
+  assert.equal(byHost.data.code, 'SESSION_FORBIDDEN');
+  for (const key of Object.keys(off)) {
+    const denied = await request('PUT', `/v1/sessions/${lease}/controls`, ctrl.key, { [key]: true });
+    assert.equal(denied.status, 403);
+    assert.equal(denied.data.code, key === 'lockOnEnd' ? 'REMOTE_LOCK_DISABLED' : 'PRIVACY_SCREEN_DISABLED');
+  }
   const lock = await request('POST', `/v1/sessions/${lease}/lock`, ctrl.key);
-  assert.equal(lock.status, 200);
-  assert.ok(events.some(e => e.event.type === 'lock-requested' && e.channel === `host:${device.id}`));
+  assert.equal(lock.status, 403);
+  assert.equal(lock.data.code, 'REMOTE_LOCK_DISABLED');
+  assert.ok(!events.some(e => ['controls-changed', 'lock-requested'].includes(e.event.type)));
 
-  await request('PATCH', '/v1/admin/organization', admin, { allowPrivacyScreen: false, allowRemoteLock: false });
-  const denied = await request('PUT', `/v1/sessions/${lease}/controls`, ctrl.key, { blockInput: true });
-  assert.equal(denied.data.code, 'PRIVACY_SCREEN_DISABLED');
-  const off = await request('PUT', `/v1/sessions/${lease}/controls`, ctrl.key, { privacyScreen: false });
-  assert.equal(off.status, 200, 'turning protection off is always allowed');
-  assert.equal((await request('POST', `/v1/sessions/${lease}/lock`, ctrl.key)).data.code, 'REMOTE_LOCK_DISABLED');
+  // Host and controller both see safe values even if the lease was issued before the upgrade.
+  await app.desk.db.query('UPDATE leases SET controls = $2::jsonb WHERE id = $1',
+    [lease, JSON.stringify({ privacyScreen: true, blockInput: true, lockOnEnd: true })]);
+  const local = await request('GET', '/v1/local-device', hostCred);
+  assert.deepEqual(local.data.activeSession.controls, off);
+  const inspected = await request('GET', `/v1/sessions/${lease}`, ctrl.key);
+  assert.deepEqual(inspected.data.controls, off);
+  assert.deepEqual(inspected.data.capabilities, session.capabilities);
+  const reset = await request('PUT', `/v1/sessions/${lease}/controls`, ctrl.key, { privacyScreen: false });
+  assert.equal(reset.status, 200);
+  assert.deepEqual(reset.data.controls, off);
+  assert.deepEqual(events.find(e => e.event.type === 'controls-changed').event.controls, off);
+  const persisted = await app.desk.db.query('SELECT controls FROM leases WHERE id = $1', [lease]);
+  assert.deepEqual(persisted.rows[0].controls, off);
 });
 
 function fakeNetwork() {
@@ -103,8 +91,46 @@ test('mobile pairing PIN replaces the server PIN for the host', async context =>
   assert.equal((await request('GET', `/v1/sessions/${lease}`, ctrl.key)).data.pin, '4321');
 });
 
-test('stream path report returns the profile for the path', async context => {
-  const { app, request, lease, ctrl, hostCred } = await activeSession(context);
+test('renewals preserve pending pairing across sweeps without bringing a completed PIN back', async context => {
+  let now = 1_000_000;
+  const { app, request, lease, ctrl, hostCred, session } = await activeSession(context, {
+    network: fakeNetwork(), now: () => now,
+  });
+  const path = `/v1/sessions/${lease}`;
+  const pairing = async () => (await request('GET', '/v1/pairing', hostCred)).data.job;
+  now += 30_000;
+  assert.equal((await request('PATCH', path, ctrl.key)).status, 200);
+  now += 20_000; // Slow first desktop pairing, past the initial lease.
+  await sweepSessions(app.desk.db, now);
+  assert.equal((await pairing())?.pin, session.pin);
+  assert.equal((await request('PATCH', path, ctrl.key, { holdSeconds: 600 })).status, 200);
+  now += 90_000; // The mobile controller switched to Moonlight and is now returning with a PIN.
+  await sweepSessions(app.desk.db, now);
+  assert.equal((await request('PUT', path + '/pairing-pin', ctrl.key, { pin: '4351' })).status, 200);
+  assert.equal((await pairing())?.pin, '4351');
+  assert.equal((await request('POST', path + '/pairing-complete', ctrl.key)).status, 200);
+  assert.equal((await request('PATCH', path, ctrl.key)).status, 200);
+  assert.equal(await pairing(), null);
+  assert.equal((await request('PUT', path + '/pairing-pin', ctrl.key, { pin: '4351' })).status, 409);
+});
+
+test('repeated mobile holds do not keep a stale PIN alive past ten minutes', async context => {
+  let now = 1_000_000;
+  const { request, lease, ctrl, hostCred } = await activeSession(context, { network: fakeNetwork(), now: () => now });
+  const path = `/v1/sessions/${lease}`;
+  const renew = () => request('PATCH', path, ctrl.key, { holdSeconds: 600 });
+  assert.equal((await renew()).status, 200);
+  now += 590_000;
+  assert.equal((await renew()).status, 200);
+  assert.equal((await request('GET', '/v1/pairing', hostCred)).data.job.expires, 1_600_000);
+  now += 10_000;
+  assert.equal((await renew()).status, 200);
+  assert.equal((await request('GET', '/v1/pairing', hostCred)).data.job, null);
+  assert.equal((await request('PUT', path + '/pairing-pin', ctrl.key, { pin: '3210' })).status, 409);
+});
+
+test('direct/local stream reports receive a profile; relay revokes the lease and pairing job', async context => {
+  const { app, request, lease, ctrl, hostCred, events } = await activeSession(context, { network: fakeNetwork() });
   await request('POST', '/v1/heartbeat', hostCred, {
     ready: true, address: '100.64.0.20',
     displays: [{ index: 0, name: 'Main', width: 3840, height: 2160, primary: true }],
@@ -113,79 +139,23 @@ test('stream path report returns the profile for the path', async context => {
   const direct = await request('POST', `/v1/sessions/${lease}/stream`, ctrl.key, { path: 'direct', tier: '2160p60' });
   assert.equal(direct.status, 200, JSON.stringify(direct.data));
   assert.equal(direct.data.profile.tier, '2160p60');
+  const local = await request('POST', `/v1/sessions/${lease}/stream`, ctrl.key, { path: 'local' });
+  assert.equal(local.status, 200);
+  assert.deepEqual(local.data.profile, direct.data.profile);
+  assert.equal(local.data.stream.directOnly, true);
+  assert.equal((await app.desk.db.query('SELECT 1 FROM pairing_jobs WHERE lease = $1', [lease])).rowCount, 1);
   const relay = await request('POST', `/v1/sessions/${lease}/stream`, ctrl.key, { path: 'relay', latencyMs: 80 });
-  assert.ok(relay.data.profile.bitrateKbps <= 12000);
-  const { rows } = await app.desk.db.query("SELECT detail FROM audit_events WHERE action = 'session.path-changed'");
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].detail.to, 'relay');
-  const pending = await request('PUT', `/v1/sessions/${lease}/pairing-pin`, ctrl.key, { pin: '1234' });
-  assert.equal(pending.data.code, 'PAIRING_NOT_PENDING');
-});
-
-test('resumable upload survives an interrupted chunk and verifies SHA-256; downloads honour Range', async context => {
-  const { base, request, lease, ctrl, hostCred, events } = await activeSession(context);
-  const payload = Buffer.alloc(300_000);
-  for (let i = 0; i < payload.length; i += 1) payload[i] = (i * 31) % 251;
-  const sha256 = createHash('sha256').update(payload).digest('hex');
-
-  const created = await request('POST', `/v1/sessions/${lease}/uploads`, ctrl.key, { name: '../大文件.bin', size: payload.length, sha256 });
-  assert.equal(created.status, 200, JSON.stringify(created.data));
-  assert.equal(created.data.name, '大文件.bin');
-  const url = `${base}/v1/sessions/${lease}/uploads/${created.data.id}`;
-  const put = (offset, body, key = ctrl.key) => fetch(url, {
-    method: 'PUT',
-    headers: { authorization: `Bearer ${key}`, 'content-type': 'application/octet-stream', 'x-desk-offset': String(offset) },
-    body,
-  });
-
-  const first = await put(0, payload.subarray(0, 100_000));
-  assert.equal(first.status, 200);
-  assert.equal((await first.json()).offset, 100_000);
-
-  const wrongOffset = await put(50_000, payload.subarray(50_000, 60_000));
-  assert.equal(wrongOffset.status, 409);
-  assert.equal((await wrongOffset.json()).offset, 100_000);
-
-  const otherParty = await put(100_000, payload.subarray(100_000, 110_000), hostCred);
-  assert.equal(otherParty.status, 404, 'the other participant cannot write into this upload');
-
-  const status = await request('GET', `/v1/sessions/${lease}/uploads/${created.data.id}`, ctrl.key);
-  assert.equal(status.data.offset, 100_000);
-
-  const overflow = await put(100_000, Buffer.concat([payload.subarray(100_000), Buffer.alloc(10)]));
-  assert.equal(overflow.status, 413);
-
-  const resumed = await request('GET', `/v1/sessions/${lease}/uploads/${created.data.id}`, ctrl.key);
-  const done = await put(resumed.data.offset, payload.subarray(resumed.data.offset));
-  const doneBody = await done.json();
-  assert.equal(done.status, 200, JSON.stringify(doneBody));
-  assert.equal(doneBody.complete, true);
-  assert.equal(doneBody.sha256, sha256);
-  assert.ok(events.some(e => e.event.type === 'file-transferred' && e.event.fileId === doneBody.id));
-
-  const gone = await request('GET', `/v1/sessions/${lease}/uploads/${created.data.id}`, ctrl.key);
-  assert.equal(gone.status, 404);
-
-  const ranged = await fetch(`${base}/v1/sessions/${lease}/files/${doneBody.id}`, {
-    headers: { authorization: `Bearer ${hostCred}`, range: 'bytes=299990-' },
-  });
-  assert.equal(ranged.status, 206);
-  assert.equal(ranged.headers.get('content-range'), `bytes 299990-299999/${payload.length}`);
-  assert.deepEqual(Buffer.from(await ranged.arrayBuffer()), payload.subarray(299_990));
-
-  const full = await fetch(`${base}/v1/sessions/${lease}/files/${doneBody.id}`, { headers: { authorization: `Bearer ${hostCred}` } });
-  assert.equal(createHash('sha256').update(Buffer.from(await full.arrayBuffer())).digest('hex'), sha256);
-
-  const tooBig = await request('POST', `/v1/sessions/${lease}/uploads`, ctrl.key, { name: 'x', size: 60 * 1024 * 1024 * 1024, sha256 });
-  assert.equal(tooBig.data.code, 'FILE_TOO_LARGE');
-
-  const bad = await request('POST', `/v1/sessions/${lease}/uploads`, ctrl.key, { name: 'bad.bin', size: 4, sha256 });
-  const badPut = await fetch(`${base}/v1/sessions/${lease}/uploads/${bad.data.id}`, {
-    method: 'PUT',
-    headers: { authorization: `Bearer ${ctrl.key}`, 'content-type': 'application/octet-stream', 'x-desk-offset': '0' },
-    body: Buffer.from('nope'),
-  });
-  assert.equal((await badPut.json()).code, 'FILE_CHECKSUM_MISMATCH');
+  assert.equal(relay.status, 409);
+  assert.equal(relay.data.code, 'DIRECT_REQUIRED');
+  assert.equal(relay.data.profile, undefined);
+  assert.equal((await request('PATCH', `/v1/sessions/${lease}`, ctrl.key)).status, 409);
+  assert.equal((await app.desk.db.query('SELECT 1 FROM pairing_jobs WHERE lease = $1', [lease])).rowCount, 0);
+  const history = await app.desk.db.query('SELECT end_reason FROM sessions_history WHERE id = $1', [lease]);
+  assert.equal(history.rows[0].end_reason, 'direct-required');
+  const { rows } = await app.desk.db.query("SELECT detail FROM audit_events WHERE action = 'session.relay-blocked'");
+  assert.deepEqual(rows.map(row => row.detail), [{ from: 'local', to: 'relay' }]);
+  assert.ok(events.some(e => e.event.type === 'session-revoked' && e.event.lease === lease));
+  assert.ok(events.some(e => e.event.type === 'revoked' && e.channel === `lease:${lease}`));
 });
 
 test('mobile controllers can hold a lease while suspended, bounded to 10 minutes', async context => {
@@ -200,4 +170,27 @@ test('mobile controllers can hold a lease while suspended, bounded to 10 minutes
   assert.equal((await request('GET', `/v1/sessions/${lease}`, ctrl.key)).data.state, 'active');
   now += 120_000;
   assert.equal((await request('GET', `/v1/sessions/${lease}`, ctrl.key)).status, 409);
+});
+
+test('previously relayed sessions cannot renew or expose an old pairing PIN after an upgrade', async context => {
+  const { app, request, lease, ctrl, hostCred } = await activeSession(context, { network: fakeNetwork() });
+  await app.desk.db.query("UPDATE leases SET stream_path = 'relay' WHERE id = $1", [lease]);
+  assert.equal((await request('PUT', `/v1/sessions/${lease}/pairing-pin`, ctrl.key, { pin: '9876' })).status, 409);
+  assert.equal((await request('POST', `/v1/sessions/${lease}/pairing-complete`, ctrl.key)).status, 409);
+  assert.equal((await request('GET', '/v1/local-device', hostCred)).data.activeSession, null);
+  assert.equal((await request('PATCH', `/v1/sessions/${lease}`, ctrl.key, { holdSeconds: 600 })).status, 409);
+  const inspected = await request('GET', `/v1/sessions/${lease}`, ctrl.key);
+  assert.equal(inspected.data.code, 'DIRECT_REQUIRED');
+  assert.equal((await app.desk.db.query('SELECT 1 FROM leases WHERE id = $1', [lease])).rowCount, 0);
+  assert.equal((await app.desk.db.query('SELECT 1 FROM pairing_jobs WHERE lease = $1', [lease])).rowCount, 0);
+});
+
+test('reporting direct on an inherited relay lease cannot reactivate its pending PIN', async context => {
+  const { app, request, lease, ctrl, hostCred } = await activeSession(context, { network: fakeNetwork() });
+  await app.desk.db.query("UPDATE leases SET stream_path = 'relay' WHERE id = $1", [lease]);
+  const result = await request('POST', `/v1/sessions/${lease}/stream`, ctrl.key, { path: 'direct' });
+  assert.equal(result.status, 409);
+  assert.equal(result.data.code, 'DIRECT_REQUIRED');
+  assert.equal((await request('GET', '/v1/pairing', hostCred)).data.job, null);
+  assert.equal((await request('PATCH', `/v1/sessions/${lease}`, ctrl.key)).status, 409);
 });

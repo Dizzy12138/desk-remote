@@ -19,6 +19,7 @@ test('direct phone and email registration, login without organization slug, and 
   const opts = await request('GET', '/v1/auth/options');
   assert.equal(opts.status, 200);
   assert.equal(opts.data.emailPassword, true);
+  assert.equal(opts.data.emailCodeRequired, false);
   assert.equal(opts.data.phonePassword, true);
   assert.equal(opts.data.smsEnabled, false);
 
@@ -225,4 +226,18 @@ test('pluggable Aliyun SMS and Webhook SMS providers support SMS code registrati
   // Admin key still functions unaffected
   const orgs = await request('GET', '/v1/platform/organizations', admin);
   assert.equal(orgs.status, 200);
+});
+
+test('auth options advertise email verification and the advertised registration flow completes', async context => {
+  const outbox = [];
+  const { request } = await startServer(context, { mailer: { mode: 'webhook', async send(message) { outbox.push(message); } } });
+  assert.equal((await request('GET', '/v1/auth/options')).data.emailCodeRequired, true);
+  const account = 'person@example.test';
+  const body = { account, password: 'StrongPassword#2026', controllerName: 'Home' };
+  const missing = await request('POST', '/v1/auth/direct/register', null, body);
+  assert.equal(missing.data.code, 'EMAIL_CODE_REQUIRED');
+  assert.equal((await request('POST', '/v1/auth/email/send', null, { email: account })).status, 200);
+  const emailCode = outbox[0].text.match(/\d{6}/)[0];
+  const success = await request('POST', '/v1/auth/direct/register', null, { ...body, emailCode });
+  assert.equal(success.status, 200);
 });

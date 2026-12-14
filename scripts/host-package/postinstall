@@ -1,13 +1,81 @@
-#!/bin/bash
+#!/bin/bash -p
 set -euo pipefail
 
-# Installation on a different volume or without a signed-in user uses first-launch enrollment.
-[[ "${3:-/}" == / ]] || exit 0
+# Installation without a signed-in user uses first-launch enrollment.
+[[ "${3:-/}" == / ]] || exit 1
+app="/Applications/Desk Remote.app"
+info="$app/Contents/Info.plist"
+[[ ! -L "$app" && -d "$app" && ! -L "$app/Contents" && -f "$info" && ! -L "$info" &&
+    "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$info")" == com.deskremote.app &&
+    "$(/usr/bin/plutil -extract CFBundleVersion raw "$info")" == 1001 ]] || {
+    echo "未找到刚安装的 Desk Remote 1.0.1，已停止以避免启用旧代理。" >&2
+    exit 1
+}
+# Validate the installed payload even for unattended installs without a console user.
+resources="$app/Contents/Resources"
+for folder in "$app/Contents/MacOS" "$resources" "$resources/Vendor" \
+    "$resources/Vendor/"{Sunshine,Moonlight}.app{,/Contents,/Contents/MacOS}; do
+    [[ -d "$folder" && ! -L "$folder" ]] || { echo "组件目录异常，请用完整安装包重新安装 Desk Remote。" >&2; exit 1; }
+done
+for binary in "$app/Contents/MacOS/DeskController" "$resources/desk-agent" "$resources/install-agent.sh" \
+    "$resources/Vendor/Sunshine.app/Contents/MacOS/Sunshine" "$resources/Vendor/Moonlight.app/Contents/MacOS/Moonlight"; do
+    [[ -f "$binary" && ! -L "$binary" && -s "$binary" && -x "$binary" ]] || {
+        echo "内置组件不可用：${binary##*/}。请重新安装完整的 Desk Remote。" >&2
+        exit 1
+    }
+done
+# Also recover from 1.0.1 being installed in a numbered wrapper before its
+# postinstall failed. Never touch later builds, links or unrelated files.
+backup=""
+for wrapper in /Applications/"Desk Remote.localized" /Applications/"Desk Remote-"[0-9]*.localized; do
+    previous="$wrapper/Desk Remote.app"
+    plist="$previous/Contents/Info.plist"
+    [[ "$wrapper" =~ ^/Applications/Desk\ Remote(-[0-9]+)?\.localized$ &&
+        -d "$previous" && ! -L "$wrapper" && ! -L "$previous" && ! -L "$previous/Contents" &&
+        -f "$plist" && ! -L "$plist" ]] || continue
+    [[ "$(/usr/bin/plutil -extract CFBundleIdentifier raw "$plist" 2>/dev/null)" == com.deskremote.app &&
+        "$(/usr/bin/plutil -extract CFBundleExecutable raw "$plist" 2>/dev/null)" == DeskController ]] || continue
+    old_version="$(/usr/bin/plutil -extract CFBundleShortVersionString raw "$plist" 2>/dev/null || true)"
+    if [[ "$old_version" == 1.0.1 ]]; then
+        [[ "$(/usr/bin/plutil -extract CFBundleVersion raw "$plist" 2>/dev/null)" == 1001 ]] || continue
+    elif [[ ! "$old_version" =~ ^(0\.[0-9]+\.[0-9]+|1\.0\.0)$ ]]; then
+        continue
+    fi
+    if [[ -z "$backup" ]]; then
+        backup="$(/usr/bin/mktemp -d '/Library/Application Support/DeskRemote-Previous.XXXXXX')"
+        printf '旧版副本备份位置 %s\n' "$backup"
+    fi
+    /bin/mv "$previous" "$backup/${wrapper##*/}.previous"
+    /bin/rmdir "$wrapper/.localized" 2>/dev/null || true
+    /bin/rmdir "$wrapper" 2>/dev/null || true
+done
 login_user="$(/usr/bin/stat -f %Su /dev/console)"
-[[ "$login_user" != root && "$login_user" != loginwindow && "$login_user" != _mbsetupuser ]] || exit 0
+[[ "$login_user" != root && "$login_user" != loginwindow && "$login_user" != _* && "$login_user" != Guest ]] || exit 0
 uid="$(/usr/bin/id -u "$login_user")"
-resources="/Applications/Desk Remote.app/Contents/Resources"
+[[ "$uid" =~ ^[1-9][0-9]*$ && "$uid" -ge 501 ]] || exit 0
+# Even an empty identity or a dangling link is evidence of an existing installation. Only an
+# explicit "absent" result may enter managed enrollment. A failed user-context check must not.
+identity_status="$(/usr/bin/sudo -H -u "$login_user" /bin/bash -c '
+    dir="$HOME/Library/Application Support/DeskRemote"
+    if [[ -e "$dir/agent.json" || -L "$dir/agent.json" || -L "$dir" ]]; then
+        echo existing
+    elif [[ -d "$dir" && ! -x "$dir" ]]; then
+        exit 78
+    else
+        echo absent
+    fi
+')" || {
+    echo "无法核对原设备身份，已停止自动登记。请检查本机文件权限。" >&2
+    exit 78
+}
+if [[ "$identity_status" == existing ]]; then
+    /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$login_user" \
+      /usr/bin/env "DESK_AGENT_BINARY=$resources/desk-agent" \
+      /bin/bash "$resources/install-agent.sh" --upgrade-existing
+    exit 0
+fi
 
+[[ "$identity_status" == absent ]] || exit 78
 if [[ -f "/Library/Managed Preferences/com.deskremote.plist" || -f "/Library/Application Support/DeskRemote/enrollment.json" ]]; then
     if ! /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$login_user" \
       /usr/bin/env "DESK_AGENT_BINARY=$resources/desk-agent" \
@@ -15,9 +83,12 @@ if [[ -f "/Library/Managed Preferences/com.deskremote.plist" || -f "/Library/App
         printf '%s\n' 'Desk Remote will retry managed device enrollment on first launch.'
     fi
 elif [[ -f "$resources/enrollment.json" ]]; then
-    # Shipped root:wheel 0600; only the enrolling console user may read the embedded invitation.
-    /usr/sbin/chown "$login_user" "$resources/enrollment.json"
-    /bin/chmod 600 "$resources/enrollment.json"
+    # Legacy preauthorized builds only. Never chmod an app-controlled path or
+    # follow a symlink or hard link when passing the invitation to the user.
+    invitation="$resources/enrollment.json"
+    [[ ! -L "$invitation" && -O "$invitation" && "$(/usr/bin/stat -f %l "$invitation")" == 1 &&
+        "$(/usr/bin/stat -f %Lp "$invitation")" == 600 ]] || exit 78
+    /usr/sbin/chown -h "$uid" "$invitation"
     if ! /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$login_user" \
       /usr/bin/env "DESK_AGENT_BINARY=$resources/desk-agent" \
       /bin/bash "$resources/install-agent.sh" "$resources/enrollment.json"; then

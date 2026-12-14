@@ -310,11 +310,10 @@
             <label class="check"><input id="org-external" type="checkbox">允许其他组织临时协助</label>
             <label class="check"><input id="org-require-consent" type="checkbox">要求被控端本机确认才允许连接（跨组织临时协助始终要求本机确认）</label>
             <label class="check"><input id="org-require-totp" type="checkbox">要求所有成员启用两步验证</label>
-            <label class="check"><input id="org-allow-clipboard" type="checkbox">允许远控会话双向同步剪贴板（DLP 策略）</label>
-            <label class="check"><input id="org-allow-file-transfer" type="checkbox">允许远控会话双向传输文件（DLP 策略，自动记录 SHA-256 审计）</label>
-            <label class="check"><input id="org-allow-privacy-screen" type="checkbox">允许控制端开启隐私屏与屏蔽被控端本机输入</label>
-            <label class="check"><input id="org-allow-remote-lock" type="checkbox">允许控制端远程锁屏及会话结束后自动锁屏</label>
-            <label for="org-max-file-mb">单文件传输上限（MB，1–102400，大文件支持断点续传）</label>
+            <p class="hint">服务器只协调设备直连，不中转文件或剪贴板内容。</p>
+            <label class="check"><input id="org-allow-file-transfer" type="checkbox">允许设备间直连传输文件（记录 SHA-256 供审计）</label>
+            <p class="hint">当前版本暂不支持隐私屏、屏蔽本地键鼠、远程锁屏和断开后锁屏。</p>
+            <label for="org-max-file-mb">直连单文件上限（MiB，1–102400）</label>
             <input id="org-max-file-mb" type="number" min="1" max="102400" step="1" value="50" required>
             <div class="actions"><button class="primary">保存设置</button></div>
           </fieldset>

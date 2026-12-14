@@ -5,6 +5,60 @@ import { admin, startServer } from './helpers.mjs';
 
 const credential = 'c'.repeat(32);
 
+test('identity recovery exposes an id only for the active controller of that dual-role deployment', async context => {
+  const { request, app } = await startServer(context);
+  const org = (await request('POST', '/v1/platform/organizations', admin, { name: 'Recovery', slug: 'recovery' })).data;
+  const { invitation } = (await request('POST', '/v1/admin/deployments', org.token, { limit: 2, hostOnly: false })).data;
+  const first = { id: '11111111-1111-4111-8111-111111111111', invitation, name: 'Mac', credential, controllerKey: 'm'.repeat(32) };
+  const other = { id: '22222222-2222-4222-8222-222222222222', invitation, name: 'Other',
+    credential: 'w'.repeat(32), controllerKey: 'o'.repeat(32) };
+  const controller = key => request('GET', '/v1/controller-request', key);
+  const host = () => request('GET', '/v1/device-request', first.credential);
+  const denied = (response, status) => {
+    assert.equal(response.status, status);
+    assert.equal(response.data.id, undefined);
+  };
+  for (const item of [first, other]) {
+    assert.equal((await request('POST', '/v1/deploy', null, item)).status, 200);
+    assert.deepEqual((await controller(item.controllerKey)).data, { state: 'approved', id: item.id });
+  }
+  // Installations from before 003 have deployment_devices but no deployed flag.
+  await app.desk.db.query('UPDATE devices SET deployed = FALSE WHERE id = $1', [first.id]);
+  assert.deepEqual((await controller(first.controllerKey)).data, { state: 'approved', id: first.id });
+  assert.deepEqual((await host()).data, { state: 'approved', id: first.id });
+  denied(await controller(null), 401);
+  denied(await controller('z'.repeat(32)), 410);
+  denied(await controller(first.credential), 410);
+
+  const bind = (key, deviceCredential) => request('POST', '/v1/network/controller/bind-host', key, { deviceCredential });
+  const user = (await request('POST', '/v1/admin/users', org.token, { email: 'owner@example.org', name: 'Owner', role: 'member' })).data;
+  const key = 'p'.repeat(32);
+  const { code } = (await request('POST', '/v1/controller-request', key, { name: 'Personal' })).data;
+  assert.equal((await request('POST', '/v1/admin/controller-requests/approve', org.token, { code, userID: user.id })).status, 200);
+  assert.equal((await bind(key, first.credential)).status, 200);
+  assert.deepEqual((await controller(key)).data, { state: 'approved' });
+  assert.equal((await request('PATCH', '/v1/admin/users/' + user.id, org.token, { disabled: true })).status, 200);
+  denied(await controller(key), 403);
+  assert.equal((await bind(first.controllerKey, other.credential)).status, 200);
+  assert.deepEqual((await controller(first.controllerKey)).data, { state: 'approved' });
+  assert.equal((await bind(first.controllerKey, first.credential)).status, 200);
+  assert.deepEqual((await controller(first.controllerKey)).data, { state: 'approved', id: first.id });
+
+  const setDisabled = async (type, disabled) => {
+    assert.equal((await request('PATCH', '/v1/admin/' + type + '/' + first.id, org.token, { disabled })).status, 200);
+  };
+  await setDisabled('controllers', true);
+  denied(await controller(first.controllerKey), 403);
+  await setDisabled('controllers', false);
+  await setDisabled('devices', true);
+  denied(await controller(first.controllerKey), 403);
+  denied(await host(), 403);
+  await setDisabled('devices', false);
+  assert.equal((await request('PATCH', '/v1/platform/organizations/' + org.id, admin, { disabled: true })).status, 200);
+  denied(await controller(first.controllerKey), 403);
+  denied(await host(), 403);
+});
+
 test('registration without a routable address and isolation across controllers', async context => {
   let now = 1_000_000;
   const { base, request } = await startServer(context, { now: () => now });
@@ -161,13 +215,14 @@ test('preauthorized controllers and managed pairing are scoped to assigned devic
   assert.ok(policy.tags.includes(hostTag));
   const sessionRoute = `/v1/devices/${device}/session`;
   await request('PATCH', `/v1/admin/controllers/${controller}`, admin, { deviceIDs: [device] });
-  assert.deepEqual(policy.assignments.map(row => ({ ...row })), [{ controller, device }]);
+  assert.deepEqual(policy.assignments, []);
   await request('POST', '/v1/heartbeat', credential, { ready: true, address: '100.64.0.42' });
   nodes.set(hostTag, '100.64.0.42');
   assert.equal((await request('POST', sessionRoute, controllerKey)).status, 409);
   assert.equal((await request('POST', sessionRoute, other.key)).status, 404);
   nodes.set(controllerTag, '100.64.0.43');
   const { data: { lease, pin } } = await request('POST', sessionRoute, controllerKey);
+  assert.deepEqual(policy.assignments.map(row => ({ ...row })), [{ controller, device }]);
   assert.match(pin, /^\d{4}$/);
   const { data: { job } } = await request('GET', '/v1/pairing', credential);
   assert.equal(job.pin, pin);
@@ -225,11 +280,12 @@ test('one deployment registers two bidirectional Macs with one network identity 
   }
   await request('PATCH', `/v1/admin/controllers/${first.id}`, admin, { deviceIDs: [second.id] });
   await request('PATCH', `/v1/admin/controllers/${second.id}`, admin, { deviceIDs: [first.id] });
-  assert.deepEqual(new Set(sources), new Set(nodes.flatMap(node => node.tags)));
+  assert.deepEqual(sources, []);
   const firstSession = await request('POST', `/v1/devices/${second.id}/session`, first.controllerKey);
   const secondSession = await request('POST', `/v1/devices/${first.id}/session`, second.controllerKey);
   assert.equal(firstSession.status, 200);
   assert.equal(secondSession.status, 200);
+  assert.deepEqual(new Set(sources), new Set(nodes.flatMap(node => node.tags)));
   assert.equal((await request('GET', '/v1/pairing', second.credential)).data.job.source, '100.64.0.42');
   const code = (await request('GET', '/v1/local-device', second.credential)).data.code;
   const otherCode = (await request('GET', '/v1/local-device', first.credential)).data.code;

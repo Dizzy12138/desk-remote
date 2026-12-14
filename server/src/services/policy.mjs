@@ -5,6 +5,9 @@ import { hash } from '../util.mjs';
 import { controllerHostMap } from './devices.mjs';
 
 const policyLockNamespace = 7_315_202;
+// Policy is refreshed every 30 s. A stuck publisher must eventually cease
+// reporting a synchronized mesh even if its request never rejects.
+const syncLifetimeMs = 75_000;
 
 /**
  * Publishes network access policies per Headscale shard.
@@ -19,7 +22,7 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
   function stateFor(shardId) {
     let state = shardStates.get(shardId);
     if (!state) {
-      state = { running: Promise.resolve(), queued: null, lastDigest: null, lastPublishedAt: 0 };
+      state = { running: Promise.resolve(), queued: null, readyUntil: 0 };
       shardStates.set(shardId, state);
     }
     return state;
@@ -43,22 +46,19 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
       `, [shardId])).map(({ id }) => nodeTag('host', id));
 
       const tags = [...new Set([...controllers, ...hosts])].sort();
+      // Assignment permits requesting a lease, never permanent access to a
+      // previously paired host. The first direct probe needs this grant, so
+      // NULL (not measured yet) is allowed while a reported relay never is.
       const assignments = await all(client, `
-        SELECT c.id AS controller, d.id AS device FROM effective_assignments a
-        JOIN controllers c ON c.id = a.controller_id JOIN devices d ON d.id = a.device_id
-        JOIN organizations co ON co.id = c.org_id JOIN organizations dor ON dor.id = d.org_id
-        LEFT JOIN users u ON u.id = c.user_id
-        WHERE co.network_shard = $1 AND dor.network_shard = $1
-          AND NOT c.disabled AND NOT d.disabled AND NOT co.disabled AND NOT dor.disabled AND c.id <> d.id
-          AND (c.user_id IS NULL OR NOT u.disabled) AND NOT dor.require_host_consent
-          AND NOT ((dor.expires_at IS NOT NULL AND COALESCE(dor.grace_until, dor.expires_at) <= $2)
-            OR (dor.billing_status = 'canceled' AND (dor.expires_at IS NULL OR dor.expires_at <= $2)))
-        UNION
-        SELECT l.controller_id, l.device_id FROM leases l
+        SELECT l.controller_id AS controller, l.device_id AS device FROM leases l
         JOIN controllers c ON c.id = l.controller_id JOIN devices d ON d.id = l.device_id
         JOIN organizations co ON co.id = c.org_id JOIN organizations dor ON dor.id = d.org_id
         WHERE co.network_shard = $1 AND dor.network_shard = $1
           AND l.state = 'active' AND l.expires > $2 AND NOT c.disabled AND NOT d.disabled
+          AND l.source_address IS NOT NULL AND l.stream_path IS DISTINCT FROM 'relay'
+          AND c.id <> d.id AND (l.temporary OR EXISTS (
+            SELECT 1 FROM effective_assignments a WHERE a.controller_id = c.id AND a.device_id = d.id
+          ))
           AND NOT co.disabled AND NOT dor.disabled
           AND (c.user_id IS NULL OR NOT EXISTS (SELECT 1 FROM users lu WHERE lu.id = c.user_id AND lu.disabled))
           AND NOT ((dor.expires_at IS NOT NULL AND COALESCE(dor.grace_until, dor.expires_at) <= $2)
@@ -75,7 +75,8 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
       // this pod's own last write: otherwise pod A can skip withdrawing a grant that pod B published in between.
       const shared = (await client.query(
         'SELECT digest, published_at FROM network_policy_state WHERE shard_id = $1', [shardId])).rows[0];
-      if (!force && shared?.digest === digest && timestamp - Number(shared.published_at) < 25_000) {
+      if (!force && state.readyUntil > Date.now() && shared?.digest === digest &&
+          timestamp - Number(shared.published_at) < 25_000) {
         metrics?.recordPolicyPublish(shardId, 'unchanged');
         return;
       }
@@ -85,8 +86,7 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
         INSERT INTO network_policy_state (shard_id, digest, published_at) VALUES ($1, $2, $3)
         ON CONFLICT (shard_id) DO UPDATE SET digest = excluded.digest, published_at = excluded.published_at
       `, [shardId, digest, timestamp]);
-      state.lastDigest = digest;
-      state.lastPublishedAt = timestamp;
+      state.readyUntil = Date.now() + syncLifetimeMs;
       metrics?.recordPolicyPublish(shardId, 'published');
     } catch (error) {
       metrics?.recordPolicyPublish(shardId, 'failed');
@@ -109,7 +109,14 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
         await new Promise(resolve => setTimeout(resolve, debounceMs));
       }
       state.queued = null;
-      return publishShardOnce(shardId, options);
+      try {
+        await publishShardOnce(shardId, options);
+      } catch (error) {
+        // A previous digest in PostgreSQL cannot prove this pod still has a
+        // valid API key, or that Headscale accepted the latest withdrawal.
+        state.readyUntil = 0;
+        throw error;
+      }
     });
     state.queued = next;
     state.running = next;
@@ -119,9 +126,11 @@ export function createPolicyPublisher({ db, network, now, log, metrics = null, d
   /**
    * Publishes policies for a specific shard, or all configured shards when `shardId` is omitted.
    */
-  return async function publishPolicy(shardId = null, options = {}) {
+  async function publishPolicy(shardId = null, options = {}) {
     if (!network) return;
     const targets = shardId ? [shardId] : network.shardIds();
     await Promise.all(targets.map(id => scheduleShard(id, options)));
-  };
+  }
+  publishPolicy.isReady = () => !network || network.shardIds().every(id => stateFor(id).readyUntil > Date.now());
+  return publishPolicy;
 }

@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <OutputType>WinExe</OutputType>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>DeskRemote-Windows-Readiness</AssemblyName>
+    <Version>1.0.1</Version>
+    <PublishSingleFile>true</PublishSingleFile>
+    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
+    <DebugType>none</DebugType>
+    <ApplicationIcon>../../assets/DeskRemote.ico</ApplicationIcon>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Remove="tests/**" />
+    <Compile Include="../../Sources/DeskWindows/DirectPolicy.cs" Link="DirectPolicy.cs" />
+    <Compile Include="../../Sources/DeskWindows/InstallationFiles.cs" Link="InstallationFiles.cs" />
+    <Compile Include="$(ProbeInputs)/Layout.g.cs" Link="Layout.g.cs" />
+    <EmbeddedResource Include="../../assets/desk-remote-mark.png" LogicalName="Desk.Brand.Mark.png" />
+    <EmbeddedResource Include="$(ProbeInputs)/digests.json" LogicalName="Probe.Digests" />
+    <EmbeddedResource Include="$(ProbeInputs)/Sunshine.zip" LogicalName="Probe.Sunshine" />
+  </ItemGroup>
+</Project>

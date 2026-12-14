@@ -427,11 +427,11 @@ export default async function billingRoutes(app) {
       });
 
       if (!outcome.duplicate && outcome.shard) {
-        await app.desk.publishPolicy(outcome.shard);
         for (const lease of outcome.revokedLeases) {
           await notify(app.desk.bus, `host:${lease.device_id}`, { type: 'session-revoked', lease: lease.id }, app.log);
           await notify(app.desk.bus, `lease:${lease.id}`, { type: 'revoked' }, app.log);
         }
+        await app.desk.publishPolicy(outcome.shard);
       }
       return { ok: true, duplicate: outcome.duplicate, ...(outcome.stale ? { stale: true } : {}) };
     });

@@ -1,0 +1,29 @@
+#!/bin/bash -p
+# PackageKit checks the destination before this script runs. Keep the old
+# app in place until the installer's atomic bundle replacement.
+set -euo pipefail
+[[ "${3:-/}" == / ]] || { echo "请安装到当前 Mac 的启动磁盘。" >&2; exit 1; }
+app="/Applications/Desk Remote.app"
+if [[ -L "$app" ]]; then echo "安装目标不能是符号链接。" >&2; exit 1; fi
+[[ -e "$app" ]] || exit 0
+info="$app/Contents/Info.plist"
+[[ -d "$app" && ! -L "$app/Contents" && -f "$info" && ! -L "$info" ]] || exit 1
+identifier="$(/usr/bin/plutil -extract CFBundleIdentifier raw "$info")"
+[[ "$(/usr/bin/plutil -extract CFBundleExecutable raw "$info")" == DeskController ]] || exit 1
+case "$identifier" in
+    com.deskremote.app)
+        build="$(/usr/bin/plutil -extract CFBundleVersion raw "$info")"
+        [[ "$build" =~ ^[0-9]+$ && "$build" -le 1001 ]] || {
+            echo "已安装更新或无法识别的构建，已停止以防降级。" >&2
+            exit 1
+        }
+        exit 0 ;;
+    local.deskremote.controller)
+        umask 077
+        rollback="$(/usr/bin/mktemp -d '/Library/Application Support/DeskRemote-Legacy.XXXXXX')"
+        /usr/bin/ditto "$app" "$rollback/Desk Remote.previous"
+        /usr/bin/cmp -s "$info" "$rollback/Desk Remote.previous/Contents/Info.plist"
+        printf '旧版程序已备份到 %s\n' "$rollback"
+        ;;
+    *) echo "目标位置由其他应用占用，已停止安装。" >&2; exit 1 ;;
+esac

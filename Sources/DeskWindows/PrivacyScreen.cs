@@ -73,7 +73,7 @@ internal sealed class SessionGuard : IDisposable
     /// </summary>
     internal void Update(HostSessionInfo? session, SessionControls? pushed = null)
     {
-        if (disposed) return;
+        if (disposed || !ClientPolicy.SessionControlsEnabled) return;
         lastSnapshotUtc = DateTime.UtcNow;
         if (session is null)
         {
@@ -90,7 +90,7 @@ internal sealed class SessionGuard : IDisposable
     /// <summary>Handles <c>lock-requested</c> from the controller.</summary>
     internal void LockNow(string? lease)
     {
-        if (disposed || (lease is not null && activeLease is not null && lease != activeLease)) return;
+        if (!ClientPolicy.SessionControlsEnabled || disposed || activeLease is null || lease != activeLease) return;
         LockWorkstation();
     }
 

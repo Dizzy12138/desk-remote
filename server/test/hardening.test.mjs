@@ -120,7 +120,7 @@ test('approval codes lock out after repeated misses', async context => {
   assert.equal(locked.data.code, 'TOO_MANY_ATTEMPTS');
 });
 
-test('sessions carry a negotiated 4K60 profile for direct paths and a capped one for relays', async context => {
+test('sessions carry a negotiated 4K60 profile for direct paths and only an inert legacy relay placeholder', async context => {
   const { request } = await startServer(context);
   const { devices: [device], controller } = await hostsWithController(request, 1);
   const heartbeat = await request('POST', '/v1/heartbeat', device.credential, {
@@ -136,8 +136,9 @@ test('sessions carry a negotiated 4K60 profile for direct paths and a capped one
   assert.equal(session.status, 200);
   const { stream } = session.data;
   assert.deepEqual(stream.direct, { tier: '2160p60', width: 3840, height: 2160, fps: 60, codec: 'hevc', bitrateKbps: 50_000 });
-  assert.equal(stream.relay.tier, '1080p60');
-  assert.ok(stream.relay.bitrateKbps <= 12_000);
+  assert.equal(stream.directOnly, true);
+  assert.deepEqual(stream.relay, { disabled: true, tier: 'disabled', width: 0, height: 0, fps: 0, codec: 'hevc', bitrateKbps: 0 });
+  assert.deepEqual(stream.ladder.relay, []);
   assert.deepEqual(stream.ladder.direct.map(step => step.tier), ['2160p60', '1440p60', '1080p60', '1080p30']);
   const inspected = await request('GET', `/v1/sessions/${session.data.lease}`, controller.key);
   assert.equal(inspected.data.stream.direct.tier, '2160p60');
