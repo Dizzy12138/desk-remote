@@ -2,7 +2,7 @@ name: clients
 
 on:
   push:
-    branches: [main]
+    branches: [main, 'claude/**']
     paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
   pull_request:
     paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
