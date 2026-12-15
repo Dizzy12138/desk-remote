@@ -94,7 +94,7 @@ fn captured_encrypted_h264() {
     let mut bad = Reassembler::new(Config::new(1392, Some([0x43; 16]))).unwrap();
     let mut out = Vec::new();
     feed(&mut bad, &pk, &mut out);
-    assert!(out.is_empty());
+    assert_eq!(out.len(), 0, "no frame may be delivered");
     assert_eq!(bad.counters().invalid, pk.len() as u64);
 }
 
@@ -164,7 +164,7 @@ fn timeout_declares_stalled_frame_lost() {
     let mut r = Reassembler::new(Config::new(1392, None)).unwrap();
     let mut out = Vec::new();
     feed(&mut r, &f1[..5], &mut out);
-    assert!(out.is_empty());
+    assert_eq!(out.len(), 0, "no frame may be delivered");
     r.poll(10_000, |ev| {
         if let Event::FramesLost { first, last } = ev {
             out.push(Out::Lost(first, last));
