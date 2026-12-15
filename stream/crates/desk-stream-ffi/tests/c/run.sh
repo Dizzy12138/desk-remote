@@ -17,9 +17,10 @@ profile=${PROFILE:-debug}
 out_dir=${OUT_DIR:-$stream_dir/target/c-smoke}
 mkdir -p "$out_dir"
 
-cargo_flags=(--quiet --manifest-path "$stream_dir/Cargo.toml" -p desk-stream-ffi --lib --crate-type staticlib)
+cargo_flags=(--quiet --color never --manifest-path "$stream_dir/Cargo.toml" -p desk-stream-ffi --lib --crate-type staticlib)
 [[ "$profile" == release ]] && cargo_flags+=(--release)
 # rustc prints the system libraries a staticlib needs; use them instead of guessing per OS.
+# --color never: CARGO_TERM_COLOR=always (CI) would wrap the note in ANSI escapes and corrupt the last flag.
 read -r -a native <<<"$(cargo rustc "${cargo_flags[@]}" -- --print native-static-libs 2>&1 \
   | sed -n 's/.*native-static-libs: //p' | tail -n 1)"
 if (( ${#native[@]} == 0 )); then # cargo did not replay the note; fall back to the usual set
