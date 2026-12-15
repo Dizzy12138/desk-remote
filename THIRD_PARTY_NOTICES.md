@@ -28,3 +28,12 @@
 | Redis 7 | 跨 Pod 实时消息扇出与共享限流缓存 | BSD-3-Clause |
 | Headscale | 自建 WireGuard 控制平面 | BSD-3-Clause |
 | .NET 10 Runtime / Windows Forms (`DeskWindows`) | Windows 客户端桌面界面与服务管理 | MIT |
+
+## 3. 自研串流客户端（`stream/`，Rust）引用的第三方代码
+
+自研串流核心（`desk-stream-*` crates）不包含任何 GPL 代码，也未参考 Sunshine / Moonlight 源码（洁净室实现，见 `docs/stream/protocol/provenance.md`、`docs/stream/protocol/resolutions.md`）。crates.io 依赖的许可证由 `stream/deny.toml` 约束（仅 MIT / Apache-2.0 / BSD / ISC / Zlib / Unicode），CI 中 `cargo deny check` 强制执行。以下两项需特别保留声明：
+
+| 组件 | 版本 / 来源 | 许可证 | 集成方式 | 修改状态 | 合规要求 |
+| --- | --- | --- | --- | --- | --- |
+| **nanors**（Reed-Solomon FEC） | `github.com/sleepybishop/nanors` | MIT（Copyright (c) 2021 Joseph Calderon） | 算法移植为 Rust：`stream/crates/desk-stream-proto/src/fec.rs`（GF(2^8) 0x11D、Cauchy 矩阵构造） | 重新实现，非逐行复制 | 保留 MIT 版权与许可声明，原文见 `stream/licenses/nanors-MIT.txt` |
+| **rusty_enet**（ENet 1.3.18 的 Rust 转译） | crates.io `rusty_enet 0.4.1`，`github.com/jabuwu/rusty_enet` | MIT（Copyright (c) 2002-2020 Lee Salzman） | 静态链接的 Rust 依赖，控制流 ENet 传输 | 未修改 | 保留 MIT 版权与许可声明，原文见 `stream/licenses/rusty_enet-ENet-MIT.txt` |

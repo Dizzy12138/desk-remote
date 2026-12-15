@@ -1,0 +1,19 @@
+[package]
+name = "desk-stream-ffi"
+description = "Desk Stream C ABI (desk_stream.h)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "desk_stream"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+desk-stream-proto.workspace = true
+desk-stream-session.workspace = true
+
+[lints]
+workspace = true

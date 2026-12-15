@@ -1,0 +1,19 @@
+[package]
+name = "desk-stream-probe"
+description = "Desk Stream probe CLI: pairing, streaming and diagnostics against a host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "desk-stream-probe"
+path = "src/main.rs"
+
+[dependencies]
+desk-stream-proto.workspace = true
+desk-stream-session.workspace = true
+
+[lints]
+workspace = true

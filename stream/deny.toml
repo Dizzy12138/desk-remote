@@ -1,0 +1,63 @@
+# cargo-deny policy for the Desk Stream client (architecture.md §3.3).
+# Run: cargo deny check   (CI job `stream-core`)
+
+[graph]
+# Lint every target we ship to.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-apple-ios",
+    "aarch64-linux-android",
+    "armv7-linux-androideabi",
+    "x86_64-linux-android",
+]
+
+[advisories]
+version = 2
+yanked = "deny"
+ignore = [
+    # Marvin attack: timing side channel in the `rsa` crate's *private-key operations*
+    # (decryption/signing). We use `rsa` only to generate the client key once; every RSA
+    # signature (pairing and TLS) is made by `ring`, which is constant-time. No fixed
+    # version exists. Re-evaluate when rsa 0.10 ships or if we start signing with it.
+    { id = "RUSTSEC-2023-0071", reason = "rsa is used only for key generation; signing uses ring" },
+]
+
+[licenses]
+version = 2
+# Permissive licences only (no GPL/LGPL/AGPL). MPL-2.0 is allowed by policy for unmodified
+# dependencies but nothing needs it today, so it stays off until required.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+]
+confidence-threshold = 0.93
+# The list is a policy, not an inventory: allowed licences need not be in use today.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# Our own crates are proprietary and unpublished (publish = false).
+ignore = true
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # Never pull in OpenSSL or GPL-licensed bindings by accident.
+    { name = "openssl-sys" },
+    { name = "openssl" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

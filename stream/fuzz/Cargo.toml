@@ -1,0 +1,51 @@
+[package]
+name = "desk-stream-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+license = "LicenseRef-DeskRemote-Proprietary"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+desk-stream-proto = { path = "../crates/desk-stream-proto" }
+
+# Keep this crate out of the main workspace (it needs nightly for sanitizers).
+[workspace]
+
+[[bin]]
+name = "video_datagram"
+path = "fuzz_targets/video_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rtsp"
+path = "fuzz_targets/rtsp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fec"
+path = "fuzz_targets/fec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nvhttp"
+path = "fuzz_targets/nvhttp.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control"
+path = "fuzz_targets/control.rs"
+test = false
+doc = false
+bench = false

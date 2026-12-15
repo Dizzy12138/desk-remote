@@ -1,0 +1,20 @@
+[package]
+name = "desk-stream-proto"
+description = "Desk Stream wire protocol: sans-I/O codecs, crypto, FEC and frame reassembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+ring.workspace = true
+roxmltree.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

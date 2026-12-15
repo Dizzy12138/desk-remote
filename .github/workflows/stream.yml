@@ -79,3 +79,109 @@ jobs:
             ${{ runner.temp }}/desk-remote-sunshine/config/sunshine.conf
             ${{ runner.temp }}/desk-remote-sunshine/config/apps.json
           if-no-files-found: warn
+
+  stream-core:
+    # Rust stream client: lint, unit/property tests, licence policy, ABI header drift, fuzz-target build, and the
+    # end-to-end integration test (pair + 10 s H.264, HEVC and encrypted streams) against the pinned headless Sunshine.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      SUNSHINE_CACHE_DIR: ${{ github.workspace }}/.cache/sunshine
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_DENY_VERSION: 0.22.3
+      CBINDGEN_VERSION: 0.29.4
+    defaults:
+      run:
+        working-directory: stream
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set state dir
+        run: echo "SUNSHINE_STATE_DIR=$RUNNER_TEMP/desk-remote-sunshine" >> "$GITHUB_ENV"
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          rustc --version
+
+      - name: Cache cargo registry, tools and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cargo/bin/cargo-deny
+            ~/.cargo/bin/cbindgen
+            stream/target/
+            stream/fuzz/target/
+          key: stream-cargo-${{ runner.os }}-${{ hashFiles('stream/Cargo.lock', 'stream/fuzz/Cargo.lock') }}-deny${{ env.CARGO_DENY_VERSION }}-cbindgen${{ env.CBINDGEN_VERSION }}
+          restore-keys: |
+            stream-cargo-${{ runner.os }}-
+
+      - name: Install cargo-deny and cbindgen
+        run: |
+          set -euo pipefail
+          cargo deny --version 2>/dev/null | grep -qF "$CARGO_DENY_VERSION" \
+            || cargo install --locked --force cargo-deny --version "$CARGO_DENY_VERSION"
+          cbindgen --version 2>/dev/null | grep -qF "$CBINDGEN_VERSION" \
+            || cargo install --locked --force cbindgen --version "$CBINDGEN_VERSION"
+
+      - name: Format
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Unit and property tests
+        run: cargo test --locked
+
+      - name: Licence, advisory, ban and source policy
+        run: cargo deny check
+
+      - name: C header is up to date
+        working-directory: stream/crates/desk-stream-ffi
+        run: |
+          cbindgen --config cbindgen.toml --crate desk-stream-ffi --output include/desk_stream.h
+          git diff --exit-code -- include/desk_stream.h
+
+      - name: Fuzz targets build (stable check)
+        run: cargo check --manifest-path fuzz/Cargo.toml --bins
+
+      - name: Cache Sunshine release
+        uses: actions/cache@v4
+        with:
+          path: .cache/sunshine
+          key: sunshine-${{ hashFiles('stream/tests/sunshine/run-headless.sh') }}
+
+      - name: Install Sunshine, ffprobe and headless dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg
+          tests/sunshine/run-headless.sh install
+          sunshine --version 2>&1 | grep -F 'Sunshine version: 2026.914.233613'
+
+      - name: Integration test (pair, H.264, HEVC, encrypted)
+        run: |
+          shellcheck tests/integration.sh
+          OUT_DIR="$RUNNER_TEMP/desk-stream-it" tests/integration.sh
+
+      - name: Stop headless Sunshine
+        if: always()
+        run: tests/sunshine/run-headless.sh stop || true
+
+      - name: Upload logs and stream artefacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: stream-core-integration
+          path: |
+            ${{ runner.temp }}/desk-remote-sunshine/logs/
+            ${{ runner.temp }}/desk-stream-it/*.json
+            ${{ runner.temp }}/desk-stream-it/*.err
+          if-no-files-found: warn
