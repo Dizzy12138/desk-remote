@@ -1,0 +1,81 @@
+name: stream
+
+on:
+  push:
+    branches: [main, 'claude/**']
+    paths: ['stream/**', '.github/workflows/stream.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  stream-sunshine-smoke:
+    # The pinned Sunshine .deb is the Ubuntu 24.04 build, so pin the runner image
+    # to 24.04 rather than ubuntu-latest (which will move to a newer release).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      SUNSHINE_CACHE_DIR: ${{ github.workspace }}/.cache/sunshine
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set state dir
+        # The runner context is not available in job-level env.
+        run: echo "SUNSHINE_STATE_DIR=$RUNNER_TEMP/desk-remote-sunshine" >> "$GITHUB_ENV"
+
+      - name: Lint the harness
+        run: |
+          bash -n stream/tests/sunshine/run-headless.sh
+          shellcheck stream/tests/sunshine/run-headless.sh
+          python3 -m py_compile stream/tests/sunshine/pair_smoke.py
+
+      - name: Cache Sunshine release
+        uses: actions/cache@v4
+        with:
+          path: .cache/sunshine
+          # Key on the script: it holds the pinned version and SHA-256.
+          key: sunshine-${{ hashFiles('stream/tests/sunshine/run-headless.sh') }}
+
+      - name: Install Sunshine and headless dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-cryptography
+          stream/tests/sunshine/run-headless.sh install
+          sunshine --version 2>&1 | grep -F 'Sunshine version: 2026.914.233613'
+
+      - name: Allow virtual input devices (best effort)
+        run: |
+          sudo modprobe uinput || true
+          sudo modprobe uhid || true
+          ls -l /dev/uinput /dev/uhid || true
+          sudo chmod 0666 /dev/uinput /dev/uhid 2>/dev/null || true
+
+      - name: Start headless Sunshine
+        run: stream/tests/sunshine/run-headless.sh start
+
+      - name: Check serverinfo, encoder and pairing approval
+        run: |
+          set -euo pipefail
+          s=stream/tests/sunshine/run-headless.sh
+          $s status
+          $s serverinfo | tee "$SUNSHINE_STATE_DIR/logs/serverinfo-http.xml"
+          grep -q '<state>SUNSHINE_SERVER_FREE</state>' "$SUNSHINE_STATE_DIR/logs/serverinfo-http.xml"
+          $s serverinfo-https | tee "$SUNSHINE_STATE_DIR/logs/serverinfo-https.xml"
+          grep -q 'Found H.264 encoder' "$SUNSHINE_STATE_DIR/logs/sunshine.log"
+          python3 stream/tests/sunshine/pair_smoke.py 4321
+
+      - name: Stop headless Sunshine
+        if: always()
+        run: stream/tests/sunshine/run-headless.sh stop
+
+      - name: Upload Sunshine logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sunshine-headless-logs
+          path: |
+            ${{ runner.temp }}/desk-remote-sunshine/logs/
+            ${{ runner.temp }}/desk-remote-sunshine/config/sunshine.conf
+            ${{ runner.temp }}/desk-remote-sunshine/config/apps.json
+          if-no-files-found: warn
