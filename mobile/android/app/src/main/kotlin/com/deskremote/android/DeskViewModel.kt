@@ -21,13 +21,14 @@ import com.deskremote.core.Device
 import com.deskremote.core.DirectLoginRequest
 import com.deskremote.core.DirectTransferException
 import com.deskremote.core.LinkQuality
-import com.deskremote.core.NetworkTicket
+import com.deskremote.core.MeshPath
 import com.deskremote.core.OrganizationChoice
 import com.deskremote.core.ControllerEvents
 import com.deskremote.core.DownloadProgress
 import com.deskremote.core.FileTransfers
 import com.deskremote.core.OfferedFile
 import com.deskremote.core.PartFiles
+import com.deskremote.core.PathVerdict
 import com.deskremote.core.SessionUpdate
 import com.deskremote.core.ServerUrl
 import com.deskremote.core.SessionEnd
@@ -78,13 +79,6 @@ sealed interface DownloadUi {
     data class Failed(val name: String, val message: String) : DownloadUi
 }
 
-sealed interface MeshUi {
-    data object Unknown : MeshUi
-    data object NotManaged : MeshUi
-    data object AlreadyEnrolled : MeshUi
-    data class Ticket(val ticket: NetworkTicket) : MeshUi
-}
-
 class DeskViewModel(app: Application) : AndroidViewModel(app) {
     private val store = SecureStore(app)
     private val http = AppServices.http
@@ -115,6 +109,8 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     // ---- devices / mesh / code
     var devices by mutableStateOf<List<Device>>(emptyList())
         private set
+
+    /** The embedded mesh node ([MeshManager]); the only user step is Android's VPN consent ([MeshUi.NeedsConsent]). */
     var mesh by mutableStateOf<MeshUi>(MeshUi.Unknown)
         private set
     var codeInput by mutableStateOf("")
@@ -145,9 +141,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     var profileChanged by mutableStateOf(false)
         private set
 
-    // ---- companion apps (re-checked on every resume, so the buttons never say "install" for an installed app)
-    var tailscaleInstalled by mutableStateOf(false)
-        private set
+    // ---- companion app (re-checked on every resume, so the buttons never say "install" for an installed app)
     var moonlightInstalled by mutableStateOf(false)
         private set
 
@@ -155,16 +149,46 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     private var sessionJob: Job? = null
     private var uploadJob: Job? = null
     private var serverCheckJob: Job? = null
+    private var meshJob: Job? = null
+
+    /** What to resume after the user granted the VPN consent (the connect that needed it). */
+    private var afterConsent: (() -> Unit)? = null
 
     init {
         refreshInstalledApps()
-        if (api != null) refreshDevices()
+        viewModelScope.launch { MeshManager.state.collect { mesh = it } }
+        if (api != null) {
+            refreshDevices()
+            prepareMesh()
+        }
     }
 
     fun refreshInstalledApps() {
         val app = getApplication<Application>()
-        tailscaleInstalled = ExternalApps.isInstalled(app, ExternalApps.TAILSCALE)
+        val wasInstalled = moonlightInstalled
         moonlightInstalled = ExternalApps.isInstalled(app, ExternalApps.MOONLIGHT)
+        // The VPN admits Moonlight only if it was installed when the VPN interface was built: rebuild it now.
+        if (moonlightInstalled && !wasInstalled && mesh is MeshUi.Running) {
+            viewModelScope.launch(Dispatchers.IO) { MeshManager.reconfigure() }
+        }
+    }
+
+    /** MainActivity.onResume: re-check Moonlight and bring the mesh back if the app had stopped it. */
+    fun onResume() {
+        refreshInstalledApps()
+        if (api != null && mesh !is MeshUi.Running) prepareMesh()
+    }
+
+    /**
+     * MainActivity.onStop. With a session: hold its lease (Moonlight is in front now) and keep the mesh, Moonlight
+     * streams over it. Without one: stop the mesh, so no VPN stays up while the app is not used.
+     */
+    fun onBackground() {
+        holdSessionInBackground()
+        if (session == null) {
+            meshJob?.cancel()
+            AppServices.scope.launch { MeshManager.stop(getApplication()) }
+        }
     }
 
     private fun restoreApi(): ControllerApi? {
@@ -215,6 +239,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
             DeskApiException.NETWORK_NOT_READY -> {
                 screen = Screen.Mesh
                 message = str(R.string.mesh_not_ready)
+                prepareMesh()
             }
             else -> message = e.message
         }
@@ -225,7 +250,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         store.signOut()
         api = null
         devices = emptyList()
-        mesh = MeshUi.Unknown
+        stopMesh()
         screen = Screen.Login
         message = reason
     }
@@ -237,7 +262,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
 
     fun navigate(to: Screen) {
         message = null
-        if (to == Screen.Mesh && mesh == MeshUi.Unknown) loadMesh()
+        if (to == Screen.Mesh && mesh !is MeshUi.Running) prepareMesh()
         screen = to
     }
 
@@ -321,8 +346,8 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
             totpNeeded = false
             organizations = emptyList()
             organization = null
-            mesh = MeshUi.Unknown
             screen = Screen.Devices
+            prepareMesh()
             refreshDevicesNow()
         } catch (e: DeskApiException) {
             when (e.code) {
@@ -346,7 +371,7 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         store.signOut()
         api = null
         devices = emptyList()
-        mesh = MeshUi.Unknown
+        stopMesh()
         screen = Screen.Login
     }
 
@@ -359,24 +384,87 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         devices = io { api.devices() }
     }
 
-    fun loadMesh() = launchBusy {
-        val api = requireApi()
-        if (!io { api.networkStatus() }.managed) {
-            mesh = MeshUi.NotManaged
-            return@launchBusy
+    /** Starts (or re-checks) the embedded mesh node in the background; the mesh card follows [MeshManager.state]. */
+    fun prepareMesh() {
+        val api = api ?: return
+        if (meshJob?.isActive == true) return
+        meshJob = viewModelScope.launch {
+            try {
+                MeshManager.ensure(getApplication(), api)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: DeskApiException) {
+                if (e.code == DeskApiException.CONTROLLER_UNAUTHORIZED) forceSignOut(e.message)
+            } catch (e: Exception) {
+                // Offline or server unreachable: the card stays as it is and the next connect tries again.
+            }
         }
-        mesh = try {
-            MeshUi.Ticket(io { api.networkEnroll() })
-        } catch (e: DeskApiException) {
-            if (e.code == DeskApiException.NETWORK_NODE_EXISTS) MeshUi.AlreadyEnrolled else throw e
+    }
+
+    /** "开启安全连接": the result of Android's VPN consent dialog. */
+    fun onVpnConsent(granted: Boolean) {
+        val retry = afterConsent
+        afterConsent = null
+        if (!granted) {
+            message = str(R.string.mesh_consent_denied)
+            return
         }
+        if (retry != null) retry() else prepareMesh()
+    }
+
+    private fun stopMesh() {
+        meshJob?.cancel()
+        afterConsent = null
+        AppServices.scope.launch { MeshManager.stop(getApplication()) }
+    }
+
+    /**
+     * Waits for the mesh before a session starts (the server refuses one with `NETWORK_NOT_READY` while this
+     * controller's node is offline). Returns false, with the reason on screen, when the session cannot start yet;
+     * [retry] runs again once a missing VPN consent was granted.
+     */
+    private suspend fun meshReady(api: ControllerApi, retry: () -> Unit): Boolean {
+        meshJob?.cancel()
+        return when (val result = MeshManager.ensure(getApplication(), api)) {
+            MeshUi.NeedsConsent -> {
+                afterConsent = retry
+                message = str(R.string.mesh_consent_needed)
+                false
+            }
+            MeshUi.NodeExists -> {
+                screen = Screen.Mesh
+                false
+            }
+            is MeshUi.Failed -> {
+                message = str(R.string.mesh_failed, result.message)
+                false
+            }
+            // Running, NotManaged (no mesh needed), Unavailable (built without the node: the server decides).
+            else -> true
+        }
+    }
+
+    /**
+     * Creates a session right after the mesh came up. The server reads node presence from Headscale through a
+     * cache of a few seconds, so a node that has only just come online can still read as `NETWORK_NOT_READY`: retry
+     * that once.
+     */
+    private suspend fun startAfterMesh(create: () -> SessionState): SessionState = try {
+        io(create)
+    } catch (e: DeskApiException) {
+        if (e.code != DeskApiException.NETWORK_NOT_READY || MeshManager.state.value !is MeshUi.Running) throw e
+        delay(NODE_CACHE_GRACE_MS)
+        io(create)
     }
 
     // ================================================================ sessions
 
-    fun connect(device: Device) = launchBusy {
-        val api = requireApi()
-        begin(api, io { api.startSession(device.id) })
+    fun connect(device: Device) {
+        launchBusy {
+            val api = requireApi()
+            if (!meshReady(api) { connect(device) }) return@launchBusy
+            begin(api, startAfterMesh { api.startSession(device.id) })
+        }
     }
 
     fun connectByCode() {
@@ -388,7 +476,8 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         }
         launchBusy {
             val api = requireApi()
-            val state = io { api.directSession(code, password) }
+            if (!meshReady(api) { connectByCode() }) return@launchBusy
+            val state = startAfterMesh { api.directSession(code, password) }
             codePasswordInput = ""
             begin(api, state)
         }
@@ -466,17 +555,29 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /**
-     * Every 15 s: TCP connect latency to the host's Sunshine port over the mesh.
-     * - The first successful connect confirms the direct path and reports `direct` once. Nothing is reported from a
-     *   latency guess and nothing on a failed probe: reporting `relay` would make the server end the session
-     *   (409 `DIRECT_REQUIRED`), and slow 4G or cross-city links are still direct.
+     * Every 15 s: a disco ping to the host through the embedded mesh node (the desktop clients' `tailscale ping`).
+     * - A direct pong reports `direct` (or `local` for a LAN endpoint) once per value.
+     * - A relayed pong is refused: reported as `relay`, which makes the server end the session (409
+     *   `DIRECT_REQUIRED`). The direct-only node never opens DERP, so this is a safety net.
+     * - No pong reports nothing: the renewals decide whether the session is still alive.
      * - Latency only adjusts the recommended Moonlight profile (one rung lower while it stays high).
+     * A build without the node falls back to the TCP connect time to Sunshine's port, which proves reachability only.
      */
     private suspend fun probePath(api: ControllerApi, lease: String, address: String) {
         val advisor = StreamAdvisor(initialPath = path)
         var firstQuality = true
         while (true) {
-            val measured = io { connectLatency(address, SUNSHINE_PORT) }
+            val sample: Pair<StreamPath, Double?>? = if (MeshManager.available) {
+                when (val verdict = MeshPath.verdict(MeshManager.ping(address))) {
+                    is PathVerdict.Direct -> verdict.path to verdict.latencyMs
+                    is PathVerdict.Relayed -> refuseRelay(api, lease)
+                    is PathVerdict.Unknown -> null
+                }
+            } else {
+                io { connectLatency(address, SUNSHINE_PORT) }?.let { StreamPath.DIRECT to it }
+            }
+            val reachedPath = sample?.first
+            val measured = sample?.second
             if (measured != null) {
                 latencyMs = measured
                 advisor.onLatency(measured)?.let { quality ->
@@ -490,10 +591,12 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     firstQuality = false
                 }
-                advisor.onReachable()?.let { reached ->
+            }
+            if (reachedPath != null) {
+                advisor.onReachable(reachedPath)?.let { reached ->
                     path = reached
                     try {
-                        io { api.reportStream(lease, StreamReport(reached.wire, recommended?.tier, measured.coerceAtMost(60_000.0))) }
+                        io { api.reportStream(lease, StreamReport(reached.wire, recommended?.tier, measured?.coerceAtMost(60_000.0))) }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: DeskApiException) {
@@ -506,6 +609,26 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
             }
             delay(PROBE_INTERVAL_MS)
         }
+    }
+
+    /**
+     * A relayed path: Desk Remote is direct-only. Report it (the server revokes the lease and answers 409
+     * `DIRECT_REQUIRED` with its guidance) and end the session with that answer.
+     */
+    private suspend fun refuseRelay(api: ControllerApi, lease: String): Nothing {
+        val error = try {
+            io { api.reportStream(lease, StreamReport("relay")) }
+            null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: DeskApiException) {
+            e
+        } catch (e: Exception) {
+            null
+        }
+        throw SessionEndedException(
+            SessionEnd.Failed(error ?: DeskApiException(409, DeskApiException.DIRECT_REQUIRED, str(R.string.mesh_relay_refused))),
+        )
     }
 
     private fun connectLatency(host: String, port: Int): Double? = try {
@@ -601,8 +724,39 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /**
+     * Opens Moonlight for the session after confirming a direct path to the host with the embedded node (up to five
+     * pings, like the desktop's `tailscale ping --c 5`). A relayed path ends the session; an unconfirmed one keeps the
+     * user here with advice. Builds without the node, and opening the store when Moonlight is missing, skip the check.
+     */
+    fun launchMoonlight(launch: () -> Unit) {
+        val current = session
+        val address = current?.address
+        val client = api
+        if (!MeshManager.available || address == null || client == null || !moonlightInstalled) {
+            holdThenLaunch(launch)
+            return
+        }
+        launchBusy {
+            when (val verdict = MeshPath.awaitDirect { MeshManager.ping(address, 2_500) }) {
+                is PathVerdict.Direct -> {
+                    verdict.latencyMs?.let { latencyMs = it }
+                    holdThenLaunch(launch)
+                }
+                is PathVerdict.Relayed -> {
+                    runCatching { io { client.reportStream(current.lease, StreamReport("relay")) } }
+                    if (session?.lease == current.lease) {
+                        endSession()
+                        message = str(R.string.mesh_relay_refused)
+                    }
+                }
+                is PathVerdict.Unknown -> message = str(R.string.mesh_direct_unconfirmed)
+            }
+        }
+    }
+
     /** Called when the app goes to the background (usually behind Moonlight): hold the lease for 10 minutes. */
-    fun holdSessionInBackground() {
+    private fun holdSessionInBackground() {
         val lease = session?.lease ?: return
         if (session?.isActive != true) return
         val client = api ?: return
@@ -806,5 +960,6 @@ class DeskViewModel(app: Application) : AndroidViewModel(app) {
         const val PROBE_INTERVAL_MS = 15_000L
         const val SERVER_CHECK_DEBOUNCE_MS = 600L
         const val HOLD_SECONDS = 600
+        const val NODE_CACHE_GRACE_MS = 2_500L
     }
 }

@@ -9,12 +9,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
     <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />
-    <!-- Android 13+: show the ongoing-session notification. -->
+    <!-- Android 13+: show the ongoing-session and secure-connection notifications. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- MeshVpnService (embedded mesh node): Android 14+ requires a foreground-service type. systemExempted is the type
+         for an app that holds VPN consent (the Tailscale app uses it for its VpnService too). Normal permission. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
 
-    <!-- Android 11+ package visibility: detect and launch Tailscale and Moonlight, open the store page. -->
+    <!-- Android 11+ package visibility: detect and launch Moonlight, open the store page. MeshVpnService also needs
+         to see Moonlight to admit it to the VPN (addAllowedApplication). -->
     <queries>
-        <package android:name="com.tailscale.ipn" />
         <package android:name="com.limelight" />
         <intent>
             <action android:name="android.intent.action.VIEW" />
@@ -46,5 +49,16 @@
             android:name=".SessionService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+
+        <!-- Embedded mesh node: VPN interface for the mesh ranges only, admitted apps: this one and Moonlight. -->
+        <service
+            android:name=".MeshVpnService"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

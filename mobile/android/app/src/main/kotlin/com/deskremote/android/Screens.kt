@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -76,6 +77,15 @@ fun DeskApp(model: DeskViewModel) {
     // Android 13+: the ongoing-session notification of SessionService needs the notification permission. Ask once
     // per launch when a session starts; the session works without it (the notification is just hidden).
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
+    // Android's VPN consent for the embedded mesh ("开启安全连接"). Registered here, always in composition, so the
+    // result is delivered even if the card that launched it is gone by then.
+    val vpnConsent = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        model.onVpnConsent(result.resultCode == Activity.RESULT_OK)
+    }
+    val requestVpn: () -> Unit = {
+        val intent = VpnService.prepare(context)
+        if (intent == null) model.onVpnConsent(true) else vpnConsent.launch(intent)
+    }
     var notificationAsked by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(model.screen) {
         val inSession = model.screen == Screen.Waiting || model.screen == Screen.Session
@@ -123,11 +133,11 @@ fun DeskApp(model: DeskViewModel) {
             if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             when (model.screen) {
                 Screen.Login -> LoginScreen(model)
-                Screen.Devices -> DevicesScreen(model)
-                Screen.Code -> CodeScreen(model)
-                Screen.Mesh -> Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) { MeshCard(model) }
+                Screen.Devices -> DevicesScreen(model, requestVpn)
+                Screen.Code -> CodeScreen(model, requestVpn)
+                Screen.Mesh -> MeshScreen(model, requestVpn)
                 Screen.Waiting -> WaitingScreen(model)
-                Screen.Session -> SessionScreen(model)
+                Screen.Session -> SessionScreen(model, requestVpn)
             }
         }
     }
@@ -200,8 +210,9 @@ private fun LoginScreen(model: DeskViewModel) {
 }
 
 @Composable
-private fun DevicesScreen(model: DeskViewModel) {
+private fun DevicesScreen(model: DeskViewModel, requestVpn: () -> Unit) {
     Column(Modifier.fillMaxSize()) {
+        MeshConsentCard(model, requestVpn, Modifier.padding(horizontal = 16.dp))
         Row(Modifier.padding(16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button(onClick = { model.navigate(Screen.Code) }) { Text(stringResource(R.string.devices_connect_code)) }
             OutlinedButton(onClick = { model.navigate(Screen.Mesh) }) { Text(stringResource(R.string.devices_mesh)) }
@@ -237,8 +248,9 @@ private fun DeviceRow(device: Device, enabled: Boolean, onConnect: () -> Unit) {
 }
 
 @Composable
-private fun CodeScreen(model: DeskViewModel) {
+private fun CodeScreen(model: DeskViewModel, requestVpn: () -> Unit) {
     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        MeshConsentCard(model, requestVpn)
         OutlinedTextField(
             value = model.codeInput, onValueChange = { model.codeInput = it.filter(Char::isDigit).take(9) },
             label = { Text(stringResource(R.string.code_device_code)) }, singleLine = true,
@@ -287,8 +299,8 @@ private fun CopyRow(label: String, value: String, sensitive: Boolean = false) {
 }
 
 @Composable
-private fun StepCard(title: String, content: @Composable () -> Unit) {
-    Card(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+private fun StepCard(title: String, modifier: Modifier = Modifier, content: @Composable () -> Unit) {
+    Card(modifier.fillMaxWidth().padding(vertical = 6.dp)) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(title, style = MaterialTheme.typography.titleMedium)
             content()
@@ -296,30 +308,47 @@ private fun StepCard(title: String, content: @Composable () -> Unit) {
     }
 }
 
+/**
+ * The only mesh step left for the user: Android's one-time VPN consent for the embedded node. Shown only while it is
+ * missing; everything else (login server, one-time key, enrollment) happens without the user.
+ */
 @Composable
-private fun MeshCard(model: DeskViewModel) {
-    val context = LocalContext.current
-    StepCard(stringResource(R.string.mesh_title)) {
-        Text(stringResource(R.string.mesh_body))
-        Text(stringResource(R.string.mesh_steps), style = MaterialTheme.typography.bodySmall)
-        when (val mesh = model.mesh) {
-            MeshUi.Unknown -> OutlinedButton(onClick = model::loadMesh, enabled = !model.busy) { Text(stringResource(R.string.mesh_get_key)) }
-            MeshUi.NotManaged -> Text(stringResource(R.string.mesh_not_managed))
-            MeshUi.AlreadyEnrolled -> Text(stringResource(R.string.mesh_already_enrolled))
-            is MeshUi.Ticket -> {
-                CopyRow(stringResource(R.string.mesh_server), mesh.ticket.server)
-                CopyRow(stringResource(R.string.mesh_key), mesh.ticket.key, sensitive = true)
+private fun MeshConsentCard(model: DeskViewModel, requestVpn: () -> Unit, modifier: Modifier = Modifier) {
+    if (model.mesh != MeshUi.NeedsConsent) return
+    StepCard(stringResource(R.string.mesh_consent_title), modifier) {
+        Text(stringResource(R.string.mesh_consent_body))
+        Button(onClick = requestVpn, enabled = !model.busy) { Text(stringResource(R.string.mesh_consent_action)) }
+    }
+}
+
+/** "安全连接" screen: state of the embedded node, with the consent step or a retry when needed. */
+@Composable
+private fun MeshScreen(model: DeskViewModel, requestVpn: () -> Unit) {
+    Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+        MeshConsentCard(model, requestVpn)
+        StepCard(stringResource(R.string.mesh_title)) {
+            Text(stringResource(R.string.mesh_body), style = MaterialTheme.typography.bodySmall)
+            when (val mesh = model.mesh) {
+                is MeshUi.Running -> {
+                    Text(stringResource(R.string.mesh_running))
+                    CopyRow(stringResource(R.string.mesh_address), mesh.address)
+                }
+                MeshUi.Unknown, MeshUi.Starting -> Text(stringResource(R.string.mesh_starting))
+                MeshUi.NeedsConsent -> Text(stringResource(R.string.mesh_consent_needed))
+                MeshUi.NotManaged -> Text(stringResource(R.string.mesh_not_managed))
+                MeshUi.Unavailable -> Text(stringResource(R.string.mesh_unavailable))
+                MeshUi.NodeExists -> Text(stringResource(R.string.mesh_node_exists))
+                is MeshUi.Failed -> Text(stringResource(R.string.mesh_failed, mesh.message), color = MaterialTheme.colorScheme.error)
             }
-        }
-        val installed = model.tailscaleInstalled
-        Button(onClick = { ExternalApps.launchOrInstall(context, ExternalApps.TAILSCALE) }) {
-            Text(stringResource(if (installed) R.string.mesh_open_tailscale else R.string.mesh_install_tailscale))
+            if (model.mesh !is MeshUi.Running && model.mesh != MeshUi.NeedsConsent) {
+                OutlinedButton(onClick = model::prepareMesh) { Text(stringResource(R.string.action_retry)) }
+            }
         }
     }
 }
 
 @Composable
-private fun SessionScreen(model: DeskViewModel) {
+private fun SessionScreen(model: DeskViewModel, requestVpn: () -> Unit) {
     val session = model.session ?: return
     val context = LocalContext.current
     val caps = session.capabilities
@@ -327,13 +356,14 @@ private fun SessionScreen(model: DeskViewModel) {
         uri?.let(model::sendFile)
     }
     Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp)) {
-        MeshCard(model)
+        // Only if the VPN was turned off during the session (Settings, or another VPN app took over).
+        MeshConsentCard(model, requestVpn)
 
         StepCard(stringResource(R.string.session_moonlight_title)) {
             Text(stringResource(R.string.session_moonlight_body))
             session.address?.let { CopyRow(stringResource(R.string.session_host_address), it) }
             val installed = model.moonlightInstalled
-            Button(onClick = { model.holdThenLaunch { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) } }) {
+            Button(onClick = { model.launchMoonlight { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) } }, enabled = !model.busy) {
                 Text(stringResource(if (installed) R.string.session_open_moonlight else R.string.session_install_moonlight))
             }
         }
@@ -374,7 +404,7 @@ private fun SessionScreen(model: DeskViewModel) {
                 Text("${stringResource(R.string.session_path)}：${path.label}$latency$quality", style = MaterialTheme.typography.bodySmall)
             }
             if (model.profileChanged) Text(stringResource(R.string.session_path_changed), color = MaterialTheme.colorScheme.error)
-            Button(onClick = { model.holdThenLaunch { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) } }) {
+            Button(onClick = { model.launchMoonlight { ExternalApps.launchOrInstall(context, ExternalApps.MOONLIGHT) } }, enabled = !model.busy) {
                 Text(stringResource(R.string.session_launch_moonlight))
             }
         }

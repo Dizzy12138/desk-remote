@@ -23,6 +23,9 @@ jobs:
   android:
     # The runner image ships the Android SDK (ANDROID_HOME), so the app module is included and compiled here.
     runs-on: ubuntu-latest
+    env:
+      # Pinned NDK (r27c) for gomobile; installed below if the runner image lacks it.
+      ANDROID_NDK_VERSION: '27.2.12479018'
     defaults:
       run:
         working-directory: mobile/android
@@ -32,15 +35,25 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      # Same Go as the desktop network build (windows-network). Caches the Go module and build caches.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache-dependency-path: mobile/android/network/go.sum
       - uses: gradle/actions/setup-gradle@v4
-      - name: Accept SDK licenses and install the compile platform
+      - name: Accept SDK licenses and install the compile platform and NDK
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' > /dev/null
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-35' 'build-tools;35.0.0' \
+            "ndk;$ANDROID_NDK_VERSION" > /dev/null
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION" >> "$GITHUB_ENV"
       - name: Core unit tests
         run: ./gradlew --no-daemon :core:test
-      - name: Compile and unit-test the app
-        run: ./gradlew --no-daemon -PwithApp=true :app:assembleDebug :app:testDebugUnitTest
+      # Embedded mesh node: pinned tailscale + the desktop direct-only patch, gomobile bind into network/build.
+      - name: Build the direct-only network AAR
+        run: bash ../../scripts/build-android-network.sh
+      - name: Compile and unit-test the app (with the network AAR)
+        run: ./gradlew --no-daemon -PwithApp=true -PrequireMesh=true :app:assembleDebug :app:testDebugUnitTest
       - name: Upload debug APK
         uses: actions/upload-artifact@v4
         with:

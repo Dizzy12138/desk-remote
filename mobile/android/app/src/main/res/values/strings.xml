@@ -41,7 +41,7 @@
     <string name="device_occupied">正在被控制</string>
     <string name="device_connect">连接</string>
     <string name="devices_connect_code">用设备码连接</string>
-    <string name="devices_mesh">组网设置</string>
+    <string name="devices_mesh">安全连接</string>
 
     <!-- 设备码连接 -->
     <string name="code_title">用设备码连接</string>
@@ -54,34 +54,44 @@
     <string name="waiting_title">等待对方确认</string>
     <string name="waiting_body">已向对方发送连接请求，请让对方在被控电脑上点击「允许」。</string>
 
-    <!-- 组网 -->
-    <string name="mesh_title">第 1 步：加入私有网络</string>
-    <string name="mesh_body">手机需要通过 Tailscale 应用加入本组织的私有网络（自定义登录服务器）。</string>
-    <string name="mesh_steps">1. 打开 Tailscale，在右上角菜单或「设置 → 账户」中选择「使用其他服务器（Use an alternate server）」并填入下方登录服务器。\n2. 选择「使用认证密钥（Use an auth key）」，粘贴下方一次性密钥。\n3. 连接成功后回到本应用。</string>
-    <string name="mesh_server">登录服务器</string>
-    <string name="mesh_key">一次性密钥</string>
-    <string name="mesh_get_key">获取一次性密钥</string>
-    <string name="mesh_open_tailscale">打开 Tailscale</string>
-    <string name="mesh_install_tailscale">安装 Tailscale</string>
-    <string name="mesh_already_enrolled">本手机的控制端已经接入私有网络。如已重装 Tailscale，请联系管理员移除旧节点。</string>
+    <!-- 安全连接（内置直连组网） -->
+    <string name="mesh_title">安全连接</string>
+    <string name="mesh_body">本应用内置组网组件，自动加入本组织的私有网络，并且只在两台设备之间直接连接，不经任何服务器中转。它以系统 VPN 的形式运行，但只接管私有网络地址（100.64.0.0/10），且只对本应用和 Moonlight 生效，手机的其他上网流量不受影响。</string>
+    <string name="mesh_consent_title">开启安全连接</string>
+    <string name="mesh_consent_body">首次使用需要允许本应用创建 VPN 连接。系统会弹出确认框，点「确定」即可，只需一次。</string>
+    <string name="mesh_consent_action">开启安全连接</string>
+    <string name="mesh_consent_needed">请先点「开启安全连接」并在系统对话框中允许。</string>
+    <string name="mesh_consent_denied">未允许创建 VPN 连接，无法连接电脑。需要时可再点「开启安全连接」。</string>
+    <string name="mesh_starting">正在开启安全连接…</string>
+    <string name="mesh_running">安全连接已开启（仅直连）。</string>
+    <string name="mesh_address">本机私网地址</string>
+    <string name="mesh_failed">安全连接未能开启：%1$s</string>
+    <string name="mesh_unavailable">此安装包未包含组网组件，无法开启安全连接。请安装正式版本。</string>
+    <string name="mesh_node_exists">服务器上已有本控制端的旧组网节点（例如之前通过 Tailscale 应用加入，或本机组网数据已丢失），本手机无法替换它。请在网页控制台「我的控制端」中移除本手机后重新登录，或请管理员移除旧节点。</string>
     <string name="mesh_not_managed">服务器未启用自动组网，请联系管理员。</string>
-    <string name="mesh_not_ready">手机尚未接入私有网络，请先完成组网设置。</string>
+    <string name="mesh_not_ready">安全连接尚未就绪，正在重新开启，请稍后再连接。</string>
+    <string name="mesh_direct_unconfirmed">暂时无法确认与电脑的直连路径。请确认双方在线，切换网络或改用手机热点后重试；公司网络请联系 IT 放行 UDP。</string>
+    <string name="mesh_relay_refused">与电脑之间只有中继路径，本应用只支持直连，会话已结束。请检查双方网络后重新连接。</string>
+    <string name="mesh_vpn_session">Desk Remote 安全连接</string>
+    <string name="mesh_notification_channel">安全连接</string>
+    <string name="mesh_notification_title">安全连接已开启</string>
+    <string name="mesh_notification_body">仅用于连接你的电脑，不影响其他上网流量。点按返回应用。</string>
 
     <!-- 会话 -->
     <string name="session_title">远程会话</string>
-    <string name="session_moonlight_title">第 2 步：在 Moonlight 中添加电脑</string>
+    <string name="session_moonlight_title">第 1 步：在 Moonlight 中添加电脑</string>
     <string name="session_moonlight_body">打开 Moonlight，点击右上角「+」，输入下方地址添加电脑，然后点击该电脑开始配对。</string>
     <string name="session_host_address">被控电脑地址</string>
     <string name="session_open_moonlight">打开 Moonlight</string>
     <string name="session_install_moonlight">安装 Moonlight</string>
-    <string name="session_pin_title">第 3 步：输入配对 PIN</string>
+    <string name="session_pin_title">第 2 步：输入配对 PIN</string>
     <string name="session_pin_body">输入 Moonlight 显示的 4 位 PIN，被控电脑会自动接受配对。</string>
     <string name="session_pin">4 位 PIN</string>
     <string name="session_pin_submit">提交 PIN</string>
     <string name="session_pin_sent">PIN 已提交，请在 Moonlight 中等待配对完成</string>
     <string name="session_pin_done">配对已完成</string>
     <string name="session_pin_confirm_hint">在 Moonlight 中看到配对成功后，点下面的按钮。</string>
-    <string name="session_launch_title">第 4 步：开始远程控制</string>
+    <string name="session_launch_title">第 3 步：开始远程控制</string>
     <string name="session_launch_body">配对完成后，在 Moonlight 中点击该电脑，选择「Desktop」即可开始。</string>
     <string name="session_profile">推荐画质设置（请在 Moonlight 设置中选择）</string>
     <string name="session_path">当前链路</string>

@@ -15,6 +15,18 @@ val deskDefaultServer: String = (findProperty("deskDefaultServer") as String?)
     ?: System.getenv("DESK_DEFAULT_SERVER")
     ?: "https://183.195.251.174:44205"
 
+/**
+ * Embedded mesh node: the direct-only tailscale node built by `scripts/build-android-network.sh` into
+ * `network/build/deskmesh.aar` (gitignored). With the AAR, `src/mesh` wires the app to it; without it (an Android
+ * Studio build before running the script) `src/nomesh` compiles a stub that reports the component as missing, so the
+ * rest of the app still builds. CI passes `-PrequireMesh=true`, which fails the build when the AAR is absent.
+ */
+val meshAar = rootProject.file("network/build/deskmesh.aar")
+val meshNotices = rootProject.file("network/build/notices")
+if (findProperty("requireMesh") == "true" && !meshAar.isFile) {
+    throw GradleException("network/build/deskmesh.aar is missing: run scripts/build-android-network.sh first")
+}
+
 android {
     namespace = "com.deskremote.android"
     compileSdk = 35
@@ -49,6 +61,14 @@ android {
         buildConfig = true
     }
 
+    sourceSets {
+        getByName("main") {
+            java.srcDir(if (meshAar.isFile) "src/mesh/kotlin" else "src/nomesh/kotlin")
+            // Licences of the Go code inside the AAR (tailscale, Go), shipped in the APK as assets.
+            if (meshNotices.isDirectory) assets.srcDir(meshNotices)
+        }
+    }
+
     packaging {
         resources.excludes += setOf("META-INF/AL2.0", "META-INF/LGPL2.1", "META-INF/*.kotlin_module")
     }
@@ -56,6 +76,7 @@ android {
 
 dependencies {
     implementation(project(":core"))
+    if (meshAar.isFile) implementation(files(meshAar))
 
     val composeBom = platform("androidx.compose:compose-bom:2024.12.01")
     implementation(composeBom)

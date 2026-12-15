@@ -19,3 +19,9 @@
 -dontwarn javax.annotation.**
 -dontwarn com.google.api.client.http.**
 -dontwarn org.joda.time.**
+
+# Embedded mesh node (gomobile): the Go side calls these classes and the Kotlin Platform implementation through JNI.
+-keep class go.** { *; }
+-keep class com.deskremote.network.** { *; }
+-keep class * implements com.deskremote.network.deskmesh.Platform { *; }
+-dontwarn com.deskremote.network.**

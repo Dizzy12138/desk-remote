@@ -24,13 +24,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // Tailscale or Moonlight may have been installed or removed while the app was in the background.
-        model.refreshInstalledApps()
+        // Moonlight may have been installed or removed meanwhile; the mesh may have been stopped in the background.
+        model.onResume()
     }
 
     override fun onStop() {
         super.onStop()
-        model.holdSessionInBackground()
+        model.onBackground()
     }
 }
 

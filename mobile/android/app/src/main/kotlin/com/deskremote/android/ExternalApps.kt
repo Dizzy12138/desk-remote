@@ -10,7 +10,6 @@ import android.os.Build
 import android.os.PersistableBundle
 
 object ExternalApps {
-    const val TAILSCALE = "com.tailscale.ipn"
     const val MOONLIGHT = "com.limelight"
 
     fun isInstalled(context: Context, pkg: String): Boolean =
