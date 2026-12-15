@@ -5,6 +5,9 @@
 #   SKIP_HEVC=1 SKIP_ENCRYPTED=1 stream/tests/integration.sh
 #
 # A third case restarts Sunshine with lan_encryption_mode = 2 (encrypted video) unless SKIP_ENCRYPTED is set.
+# The C ABI case (unless SKIP_C_ABI) builds the C11 smoke test (crates/desk-stream-ffi/tests/c) and pairs, streams
+# and reports a decode failure through desk_stream.h. The last case cancels a pairing nobody approves
+# (`probe pair --timeout`) and checks it returns `cancelled` promptly.
 #
 # Steps: build desk-stream-probe (release), start headless Sunshine (tests/sunshine/run-headless.sh),
 # pair with a fresh identity while approving the PIN in parallel, stream 10 s of 1280x720@60, then check
@@ -12,7 +15,7 @@
 # stage timings were reported. Needs: cargo, python3, ffprobe, and whatever run-headless.sh install needs.
 #
 # Env: PROBE (prebuilt probe binary), SECONDS_TO_STREAM (10), FPS (60), WIDTH/HEIGHT (1280/720),
-#      PIN (4321), SKIP_HEVC, SKIP_ENCRYPTED, KEEP_SUNSHINE (do not stop Sunshine at the end), OUT_DIR.
+#      PIN (4321), SKIP_HEVC, SKIP_ENCRYPTED, SKIP_C_ABI, KEEP_SUNSHINE (do not stop Sunshine at the end), OUT_DIR.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -118,6 +121,22 @@ PY
 
 run_case h264 h264 h264
 
+if [[ -z "${SKIP_C_ABI:-}" ]]; then
+  # A fresh identity paired through ds_pair_begin/ds_pair_wait, then a stream pinned by the PEM alone.
+  log "[c-abi] C11 smoke test: pair, stream 5 s, decode-failure report"
+  "$hs" approve-pin 5678 desk-stream-c-smoke >"$out_dir/c-approve.json" 2>"$out_dir/c-approve.err" &
+  approve_pid=$!
+  if ! PROFILE=release OUT_DIR="$out_dir/c-smoke" "$stream_dir/crates/desk-stream-ffi/tests/c/run.sh" \
+      127.0.0.1 47989 5678 5 2>"$out_dir/c-abi.err"; then
+    tail -n 30 "$out_dir/c-abi.err" >&2 || true
+    kill "$approve_pid" 2>/dev/null || true
+    fail "[c-abi] C ABI smoke test failed"
+  fi
+  wait "$approve_pid" || { cat "$out_dir/c-approve.err" >&2; fail "[c-abi] approve-pin failed"; }
+  grep -F '[c] aus=' "$out_dir/c-abi.err" >&2 || true
+  log "[c-abi] PASS"
+fi
+
 if [[ -z "${SKIP_HEVC:-}" ]]; then
   log "restarting Sunshine with hevc_mode = 2"
   SUNSHINE_EXTRA_CONFIG='hevc_mode = 2' "$hs" restart >&2
@@ -130,6 +149,19 @@ if [[ -z "${SKIP_ENCRYPTED:-}" ]]; then
   SUNSHINE_EXTRA_CONFIG='lan_encryption_mode = 2' "$hs" restart >&2
   run_case h264-encrypted h264 h264
 fi
+
+# --- cancelled pairing ---------------------------------------------------------------------------
+# Nobody enters this PIN: the client must give up promptly when cancelled. Runs last because the host
+# keeps the abandoned request pending (resolutions.md R-12), which would confuse a later approve-pin.
+log "[pair-cancel] pairing without approval, cancelled after 2 s"
+started=$SECONDS
+if "$PROBE" pair --host 127.0.0.1 --pin 9999 --identity-dir "$out_dir/identity-cancel" --name desk-stream-cancel \
+    --timeout 2 >"$out_dir/pair-cancel.json" 2>"$out_dir/pair-cancel.err"; then
+  fail "[pair-cancel] pairing unexpectedly succeeded"
+fi
+grep -q '"name":"cancelled"' "$out_dir/pair-cancel.json" || { cat "$out_dir/pair-cancel.json" >&2; fail "[pair-cancel] not cancelled"; }
+(( SECONDS - started <= 6 )) || fail "[pair-cancel] cancellation took $((SECONDS - started)) s"
+log "[pair-cancel] PASS ($((SECONDS - started)) s); host still lists: $("$hs" pending 2>/dev/null | tr -d '\n')"
 
 if [[ -n "${KEEP_SUNSHINE:-}" && ( -z "${SKIP_HEVC:-}" || -z "${SKIP_ENCRYPTED:-}" ) ]]; then
   "$hs" restart >&2 # back to the default configuration

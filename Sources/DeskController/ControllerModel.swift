@@ -1,6 +1,9 @@
 import DeskCore
 import Foundation
 import SwiftUI
+#if DESK_NATIVE_PLAYER
+import DeskStream
+#endif
 
 /// The operator key lives in a 0600 file inside a 0700 directory rather than the Keychain: the legacy
 /// Keychain prompts for the login password after every ad-hoc rebuild (see b094841), and the
@@ -139,6 +142,11 @@ final class ControllerModel {
     @ObservationIgnored private var playbackActivity: (any NSObjectProtocol)?
     private let runtime: ControllerRuntime
     @ObservationIgnored private var player: Process?
+    /// The native player (preview, DESK_NATIVE_PLAYER=1) in place of `player`; never both.
+    @ObservationIgnored private var nativePlayer: (any NativePlayback)?
+    /// Follows the native session's events until it terminates; not part of cancelSessionTasks(), because the
+    /// termination event is what hands the lease back (like the Moonlight process's terminationHandler).
+    @ObservationIgnored private var nativeEvents: Task<Void, Never>?
     @ObservationIgnored private var loweringForLoss = false
     @ObservationIgnored private var playerMonitor: Task<Void, Never>?
     @ObservationIgnored private var preparing: Task<Void, any Error>?
@@ -583,7 +591,10 @@ final class ControllerModel {
             busy = false
         }
         do {
-            let executable = try runtime.player()
+            // Preview: the native player replaces Moonlight only when explicitly requested.
+            let native = NativePlayerFlag.requested
+            if native { try NativePlayerFlag.requireAvailable() }
+            let executable: URL? = try native ? nil : runtime.player()
             let api = try DeskAPI(server: settings.server, key: settings.key) { [weak self] seconds in
                 guard let self, self.settings == settings else { throw CancellationError() }
                 try self.checkConnecting()
@@ -613,8 +624,13 @@ final class ControllerModel {
             // Keep ownership of the acquired lease outside the cancellable operation so cleanup
             // can still send DELETE even when the user cancels an in-flight pairing or approval.
             let task = Task {
-                try await self.preparePlayer(session, executable: executable, api: api, quality: quality,
-                                             deviceID: deviceID, identity: identity)
+                if let executable {
+                    try await self.preparePlayer(session, executable: executable, api: api, quality: quality,
+                                                 deviceID: deviceID, identity: identity)
+                } else {
+                    try await self.prepareNativePlayer(session, api: api, quality: quality, deviceID: deviceID,
+                                                       scope: scope)
+                }
             }
             preparing = task
             defer { preparing = nil; startingLease = nil }
@@ -883,6 +899,7 @@ final class ControllerModel {
         preparing?.cancel()
         cancelSessionTasks()
         if let player { stopPlayer(player) }
+        nativePlayer?.stop()
     }
 
     private func stopPlayer(_ process: Process) {
@@ -1176,6 +1193,10 @@ final class ControllerModel {
         runtime.trace(!released ? "release.failed" : hint == nil ? "resume.unavailable" : "resume.saved")
         reconnectAfter = released ? nil : .now + .seconds(3)
         player = nil
+        nativePlayer?.close()
+        nativePlayer = nil
+        nativeEvents?.cancel()
+        nativeEvents = nil
         activeDevice = nil
         activeLease = nil
         endRequested = false
@@ -1187,3 +1208,207 @@ final class ControllerModel {
         await refresh()
     }
 }
+
+// MARK: Native player (preview)
+
+#if DESK_NATIVE_PLAYER
+extension ControllerModel {
+    /// The native counterpart of preparePlayer(): same lease, consent, direct-path, pairing-job and negotiation
+    /// steps, then the stream core instead of a Moonlight process. Pairing uses the coordinator's PIN for this
+    /// lease (the host agent enters it), and the host certificate learnt then is pinned per host identity.
+    fileprivate func prepareNativePlayer(_ initial: DeskLease, api: DeskAPI, quality: StreamQuality,
+                                         deviceID: String?, scope: String) async throws {
+        try checkConnecting()
+        var session = initial
+        if initial.isPending {
+            waitingConsentLease = initial.lease
+            connectionStage = "等待对方在电脑上确认连接…"
+            session = try await Self.awaitHostConsent(api: api, lease: initial.lease)
+            try checkConnecting()
+            waitingConsentLease = nil
+        }
+        guard session.lease == initial.lease, session.state == "active", let address = session.address,
+              isTailnetIPv4(address) else { throw DeskError.response("未获取到有效的被控设备组网地址。") }
+        try session.requireDirectPolicy()
+        timeline?.bind(lease: session.lease)
+        timeline?.note("player", "native")
+        markTiming("lease")
+        startingLease = session.lease
+        keepAlive(api: api, lease: session.lease)
+        followSessionEvents(api: api, lease: session.lease)
+        connectionStage = "正在验证设备直连"
+        // The identity (RSA key generation on first use) loads while the first direct check runs.
+        let loading = Task.detached(priority: .userInitiated) {
+            try NativePlayerStore.loadOrCreateIdentity(scope: scope)
+        }
+        var path = await runtime.probe(address, true)
+        let identity: StreamIdentity
+        do {
+            try checkConnecting()
+            try path.requireDirect()
+            identity = try await withTaskCancellationHandler { try await loading.value } onCancel: { loading.cancel() }
+        } catch {
+            loading.cancel()
+            throw error
+        }
+        markTiming("direct")
+        // Pinned per host identity (the device id), so a changed tailnet address does not lose the pairing.
+        let hostKey = NativePlayerStore.hostKey(session.deviceID ?? deviceID ?? address)
+        var pinned = try NativePlayerStore.pinnedCertificate(scope: scope, host: hostKey)
+        if pinned == nil {
+            // A PIN is sent only now that the path is confirmed direct (same rule as the Moonlight path).
+            guard let pin = session.pin else {
+                throw DeskError.response("当前设备尚未配对，未收到配对授权。请重新连接。")
+            }
+            guard pin.utf8.count == 4, pin.utf8.allSatisfy({ (48...57).contains($0) }) else {
+                throw DeskError.response("管理服务返回了无效的配对信息。")
+            }
+            connectionStage = "正在配对"
+            runtime.trace("native.pair")
+            let host = try await Self.nativePair(identity: identity, address: address, pin: pin)
+            try checkConnecting()
+            try NativePlayerStore.savePinnedCertificate(host.certificatePEM, scope: scope, host: hostKey)
+            pinned = host.certificatePEM
+            timeline?.note("pairing", "pin")
+        } else {
+            timeline?.note("pairing", "skipped")
+        }
+        markTiming("paired")
+        try checkConnecting()
+        if session.pin != nil {
+            try await api.completePairing(lease: session.lease)
+        }
+        try checkConnecting()
+        connectionStage = "正在确认直连画质"
+        let negotiated = try await api.reportStreamPath(lease: session.lease, path: .direct,
+                                                        latencyMs: path.latencyMs, quality: quality)
+        try checkConnecting()
+        let profile = quality.capped(negotiated, direct: true)
+        path = await runtime.probe(address, false)
+        try checkConnecting()
+        try path.requireDirect()
+        connectionStage = "正在打开远程画面"
+        guard let certificate = pinned else { throw DeskError.response("当前设备尚未配对，请重新连接。") }
+        // No await from here on: the session starts and the lease becomes active in one main-actor step.
+        try launchNativePlayer(identity: identity, address: address, certificate: certificate, profile: profile, api: api,
+                               lease: session.lease, scope: scope, hostKey: hostKey)
+        activePath = path
+        activeProfile = profile
+        activeAddress = address
+        activeDevice = session.deviceID ?? deviceID ?? session.lease
+        activeLease = session.lease
+        activeDisplays = session.displays ?? []
+        selectedDisplayIndex = session.displayIndex ?? 0
+        activeCapabilities = session.capabilities
+        drainOffers(api: api, lease: session.lease)
+        watchDirectPath(lease: session.lease, address: address)
+    }
+
+    /// PIN pairing through the stream core, bounded like the Moonlight CLI pairing. Cancelling the connection
+    /// cancels the pairing at once.
+    nonisolated private static func nativePair(identity: StreamIdentity, address: String,
+                                               pin: String) async throws -> PairedHost {
+        let deviceName = String((Host.current().localizedName ?? "Mac").prefix(60))
+        let result = try await withThrowingTaskGroup(of: PairedHost?.self) { group in
+            group.addTask {
+                try await StreamPairing.pair(identity: identity, host: address, pin: pin, deviceName: deviceName)
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(30))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return try await group.next() ?? nil
+        }
+        guard let result else {
+            throw DeskError.response("自动配对超时。请确认被控设备的串流权限和组网状态。")
+        }
+        return result
+    }
+
+    private func launchNativePlayer(identity: StreamIdentity, address: String, certificate: Data,
+                                    profile: DeskStreamProfile, api: DeskAPI, lease: String, scope: String,
+                                    hostKey: String) throws {
+        guard (320...7680).contains(profile.width), (240...4320).contains(profile.height),
+              (1...240).contains(profile.fps), (500...500_000).contains(profile.bitrateKbps) else {
+            throw DeskError.response("管理服务返回了无效的画质配置。")
+        }
+        try checkConnecting()
+        var config = StreamSessionConfig(host: address, width: UInt32(profile.width), height: UInt32(profile.height),
+                                         fps: UInt32(profile.fps), bitrateKbps: UInt32(profile.bitrateKbps))
+        config.serverCertificatePEM = certificate
+        config.codecs = StreamCodec.preference(for: profile.codec)
+        let player = try NativeStreamPlayer(
+            identity: identity, config: config, title: "Desk Remote（预览版）",
+            onFirstFrame: { [weak self] instant in
+                guard let self, self.activeLease == lease || self.startingLease == lease else { return }
+                self.timeline?.mark("frame", at: instant)
+                self.finishTiming("frame")
+                if self.videoState != .rendering { self.videoState = .rendering }
+            },
+            onUserClose: { [weak self] in self?.disconnect() })
+        runtime.trace("native.started")
+        markTiming("player")
+        nativePlayer = player
+        if playbackActivity == nil {
+            playbackActivity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+                                                                     reason: "监测直连画面与会话续期")
+        }
+        loweringForLoss = false
+        videoLoss = false
+        videoState = .waiting
+        let events = player.session.events
+        nativeEvents = Task { [weak self] in
+            var lastLost: UInt64 = 0
+            for await event in events {
+                guard let self else { return }
+                switch event {
+                case .stage(let stage, _, let instant):
+                    switch stage {
+                    // The core's "launched" is where its RTSP handshake begins (Moonlight's "rtsp" milestone).
+                    case .launched: self.timeline?.mark("rtsp", at: instant)
+                    case .firstPacket:
+                        self.timeline?.mark("packet", at: instant)
+                        if self.videoState == .waiting { self.videoState = .packet }
+                    default: break
+                    }
+                case .stats(let stats):
+                    let lost = stats.framesLost > lastLost + 1
+                    lastLost = stats.framesLost
+                    if self.videoLoss != lost { self.videoLoss = lost }
+                case .terminated(let termination):
+                    await self.nativeTerminated(termination, player: player, api: api, lease: lease, scope: scope,
+                                                hostKey: hostKey)
+                    return
+                }
+            }
+        }
+    }
+
+    private func nativeTerminated(_ termination: StreamTermination, player: NativeStreamPlayer, api: DeskAPI,
+                                  lease: String, scope: String, hostKey: String) async {
+        guard nativePlayer === player, activeLease == lease else {
+            player.close()
+            return
+        }
+        runtime.trace("native.terminated")
+        finishTiming(endRequested ? "cancelled" : videoState == .rendering ? "exited" : "failed")
+        if case .failed(let error) = termination, error.code == .notPaired || error.code == .certificateMismatch {
+            // The host forgot this client or changed its certificate: pair again on the next connection.
+            NativePlayerStore.forgetPinnedCertificate(scope: scope, host: hostKey)
+        }
+        if !endRequested, sessionError == nil {
+            sessionError = termination.userMessage ?? "串流已结束。"
+        }
+        await finished(api: api, lease: lease, hint: nil)
+    }
+}
+#else
+extension ControllerModel {
+    /// Unreachable: startConnection() checks NativePlayerFlag.requireAvailable() first.
+    fileprivate func prepareNativePlayer(_ initial: DeskLease, api: DeskAPI, quality: StreamQuality,
+                                         deviceID: String?, scope: String) async throws {
+        try NativePlayerFlag.requireAvailable()
+    }
+}
+#endif

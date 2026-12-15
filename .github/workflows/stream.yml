@@ -81,8 +81,9 @@ jobs:
           if-no-files-found: warn
 
   stream-core:
-    # Rust stream client: lint, unit/property tests, licence policy, ABI header drift, fuzz-target build, and the
-    # end-to-end integration test (pair + 10 s H.264, HEVC and encrypted streams) against the pinned headless Sunshine.
+    # Rust stream client: lint, unit/property tests, licence policy, ABI header drift, C11 ABI test, fuzz-target
+    # build, and the end-to-end integration test (pair + 10 s H.264, HEVC and encrypted streams, the C ABI pairing and
+    # decode-failure path, a cancelled pairing) against the pinned headless Sunshine.
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     env:
@@ -149,6 +150,11 @@ jobs:
           cbindgen --config cbindgen.toml --crate desk-stream-ffi --output include/desk_stream.h
           git diff --exit-code -- include/desk_stream.h
 
+      - name: C ABI compile/link test (C11, header also checked as C++17)
+        run: |
+          shellcheck crates/desk-stream-ffi/tests/c/run.sh
+          crates/desk-stream-ffi/tests/c/run.sh
+
       - name: Fuzz targets build (stable check)
         run: cargo check --manifest-path fuzz/Cargo.toml --bins
 
@@ -166,7 +172,7 @@ jobs:
           tests/sunshine/run-headless.sh install
           sunshine --version 2>&1 | grep -F 'Sunshine version: 2026.914.233613'
 
-      - name: Integration test (pair, H.264, HEVC, encrypted)
+      - name: Integration test (pair, H.264, C ABI, HEVC, encrypted, cancelled pairing)
         run: |
           shellcheck tests/integration.sh
           OUT_DIR="$RUNNER_TEMP/desk-stream-it" tests/integration.sh

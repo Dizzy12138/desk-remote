@@ -3,9 +3,9 @@ name: clients
 on:
   push:
     branches: [main, 'claude/**']
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
   pull_request:
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
 
 permissions:
   contents: read
@@ -13,9 +13,34 @@ permissions:
 jobs:
   macos:
     runs-on: macos-15
+    env:
+      # Package.swift adds the native player (DeskStream) only when the stream core XCFramework exists; require
+      # it here so a broken build-apple.sh fails CI instead of silently building without the player.
+      DESK_REQUIRE_NATIVE_PLAYER: '1'
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
     steps:
       - uses: actions/checkout@v4
-      - name: Build and test Swift client & agent
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            stream/target
+          key: apple-cargo-${{ runner.os }}-${{ hashFiles('stream/Cargo.lock', 'stream/rust-toolchain.toml') }}
+          restore-keys: apple-cargo-${{ runner.os }}-
+      # stream/rust-toolchain.toml pins the toolchain: install it and add the Apple targets to it (from stream/).
+      - name: Install Rust toolchain and Apple targets for the stream core
+        working-directory: stream
+        run: |
+          rustup toolchain install "$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)" --profile minimal
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          rustup show active-toolchain
+      # Universal (arm64 + x86_64) static library + desk_stream.h packaged as stream/build/DeskStream.xcframework.
+      - name: Build the stream core XCFramework
+        run: DESK_STREAM_IOS=0 stream/build-apple.sh
+      - name: Build and test Swift client & agent (with the native player)
         run: |
           swift build
           swift test

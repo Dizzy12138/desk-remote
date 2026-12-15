@@ -6,7 +6,7 @@ HTTP/XML responses, decrypted RTSP responses, UDP datagrams captured by the clie
 `min_log_level = debug`. No Sunshine or Moonlight source was read. Each entry states what was observed, how, and the
 result. Entries reference the spec IDs in [00 §5](00-overview.md).
 
-Date of observation: 2026-12-15.
+Date of observation: 2026-12-15 (R-12: 2026-12-15, implementation team, ABI v2 work).
 
 ---
 
@@ -128,6 +128,20 @@ Date of observation: 2026-12-15.
   - SETUP responses: `Session: DEADBEEFCAFE;timeout = 90`, `Transport: server_port=<port>` (48000 audio / 47998 video
     / 47999 control by default), `X-SS-Ping-Payload` and `X-SS-Connect-Data`.
 - **Not tested:** SETUP without a `Transport` header (the client always sends the placeholder).
+
+## R-12 — A pairing abandoned by the client stays pending on the host (addition to 01 §3.3) — 实测
+
+- **How:** started `getservercert` with `desk-stream-probe pair --timeout 2` (the client closes its socket after 2 s,
+  nobody enters the PIN), then listed `GET /api/pin` and immediately started a second pairing with the same client
+  certificate (same `uniqueid`) while approving it with `approve-pin`.
+- **Observed:** the abandoned request is still listed by `GET /api/pin` (same `address` and `name`); the second
+  `getservercert` is answered at once with `status_code=409` "A pairing session with this uniqueid already exists";
+  `POST /api/pin` for the stale request returns `{"status":false}`. Closing the connection does not cancel the
+  pending session on the host.
+- **Result:** after a client-side cancel the host keeps the request until it expires (5 min, §3.3) or the operator
+  dismisses it (`DELETE /api/pin`). The client maps the 409 to `DS_ERR_BUSY`; the platform layer tells the user to
+  retry later. Host-side automation that requires exactly one pending request per source address (our agents do)
+  will also refuse to approve until the stale request is gone.
 
 ---
 
