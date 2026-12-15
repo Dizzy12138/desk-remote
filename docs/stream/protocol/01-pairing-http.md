@@ -298,14 +298,14 @@ Returns the cover image bytes with `Content-Type: image/png`. Only `appid` is re
 |---|---|---|---|
 | `appid` | **yes** | decimal | App id from `applist` |
 | `rikey` | **yes** | 32 hex chars (16 bytes) | **Session AES-128 key.** Keys encrypted RTSP, the control stream (GCM), video (GCM) and audio (CBC). Fresh random value for each launch or resume |
-| `rikeyid` | **yes** | decimal i32 (may be negative) | **Session key id.** Sets the audio IV base and the legacy input IV ([04 §6](04-audio.md), [05 §6](05-control.md)). Random value for each launch |
+| `rikeyid` | **yes** | decimal i32 (may be negative) | **Session key id.** Sets the audio IV base and the legacy input IV ([04 §A-6](04-audio.md), [05 §C-6](05-control.md)). Random value for each launch |
 | `localAudioPlayMode` | **yes** | `0`/`1` | `1`: also play audio on the host's speakers |
 | `mode` | no (default `0x0x0`) | `WIDTHxHEIGHTxFPS`, decimal integers | Requested display mode. Used to reconfigure the host display (when `sops=1` and the host is set up for it) and exported to the app as environment variables. **The encoded stream size comes from RTSP ANNOUNCE, not from here** |
 | `uniqueid` | no | string | Logged and used as the input-session key if no client certificate is known |
 | `sops` | no (0) | `0`/`1` | Allow the host to change its display resolution and refresh rate to `mode` |
 | `hdrMode` | no (0) | `0`/`1` | Ask the host to switch its display to HDR |
 | `surroundAudioInfo` | no (196610) | decimal u32 | Low 16 bits: channel count (2/6/8). High 16 bits: channel mask. The default `0x00030002` means stereo FL+FR |
-| `surroundParams` | no | ASCII digits | Custom Opus multistream layout ([04 §3.3](04-audio.md)) |
+| `surroundParams` | no | ASCII digits | Custom Opus multistream layout ([04 §A-3.3](04-audio.md)) |
 | `continuousAudio` | no (0) | `0`/`1` | Keep sending audio packets during silence |
 | `gcmap` | no (0) | decimal | Exported to the app environment only |
 | `corever` | no (0) | decimal | **`≥ 1` enables encrypted RTSP** (scheme `rtspenc://`). **Modern clients must send `corever=1`** |
@@ -358,3 +358,7 @@ second with success. The second client's RTSP then binds to the first client's k
 to decrypt and returns `400`). A pending launch ends when its control stream connects, or after `ping_timeout`
 (10 s). **Clients must retry `/resume` after a short back-off when RTSP fails right after a successful
 launch or resume.**
+
+## Provenance
+
+See [provenance.md](provenance.md) §01.

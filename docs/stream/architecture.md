@@ -78,6 +78,8 @@ docs/stream/
 2. **实现组**只依据规格与实测编写代码，**不得阅读** Sunshine 或任何 Moonlight 源码（moonlight-common-c、moonlight-qt/android/ios）。规格不明处提问规格组或用集成测试实测，不得自行查阅上述源码。
 3. 所有任务说明、规格修订和提问保留在仓库/工作记录中，备法律审查。
 4. Moonlight 源码在本项目任何阶段都不作为参考。
+5. **宽松许可的第三方库不受净室限制**（裁定 L-1、L-2，2026-12-15）：净室隔离针对 GPL 代码。Reed-Solomon 库 **nanors**（MIT）与 **ENet**（MIT）可以阅读、移植或直接使用，但必须取自它们**各自的上游仓库**（nanors：`sleepybishop/nanors`；ENet：`lsalzman/enet` 或 Sunshine 所用分支的独立仓库），不得经由 moonlight-common-c 目录获取，并在分发物中保留其 MIT 许可声明。
+6. **黑盒观测允许**：对无头 Sunshine 的实际报文做抓包、解密（使用本客户端自己协商的密钥）与比对，属于观测行为，可用于解决规格中的 `UNRESOLVED`/`VERIFY` 项。结论写入 `docs/stream/protocol/resolutions.md` 并注明“实测”。
 
 ### 3.5 兼容性
 - Sunshine 版本由本项目固定并随安装包发布，客户端与服务端同时受控。升级 Sunshine 时必须先通过 `stream` CI 中的互通集成测试（无头 Sunshine）与实机 60 FPS 测试。
@@ -106,3 +108,4 @@ docs/stream/
 ## 修订记录
 
 - 2026-12-15：初版。
+- 2026-12-15：裁定 L-1、L-2（MIT 库取自上游可用），允许黑盒观测解决规格未决项。
