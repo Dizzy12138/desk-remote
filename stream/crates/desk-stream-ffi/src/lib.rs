@@ -6,12 +6,33 @@
 //!   English message is available from [`ds_last_error_message`] on the same thread.
 //! - Handles ([`ds_identity`], [`ds_session`]) are opaque and owned by the caller once
 //!   returned; release them with their `_free` function exactly once.
-//! - Structs passed in start with a `size` field: set it to `sizeof(struct)`. The core reads
-//!   only the fields the given size covers, so later ABI versions can append fields.
+//! - Structs start with a `size` field; see "Struct versioning" below.
 //! - Buffers returned in a [`ds_buffer`] are owned by the caller and released with
 //!   [`ds_buffer_free`].
 //! - All functions are thread-safe. No function panics across the boundary: an internal
 //!   panic is caught and reported as `DS_ERR_INTERNAL`.
+//!
+//! # Struct versioning (forward compatibility)
+//!
+//! Every struct that crosses the boundary begins with `uint32_t size`. ABI versions only ever
+//! append fields, so a struct of a later version starts with the exact layout of every earlier
+//! one. The rules:
+//!
+//! - **Structs the caller passes in** (`ds_session_config`, `ds_callbacks`, `ds_pair_params`):
+//!   the caller sets `size = sizeof(struct)` as compiled against its header. The library reads
+//!   only the prefix it knows (`min(size, its own sizeof)`, rounded down to a whole version);
+//!   fields the caller's version lacks take their documented defaults, and bytes beyond what the
+//!   library knows are ignored. A `size` smaller than the struct's first (v1) layout is rejected
+//!   with `DS_ERR_INVALID_ARGUMENT`.
+//! - **Structs the caller passes out** (`ds_stats` for `ds_session_get_stats`,
+//!   `ds_pair_result`): the caller sets `size`; the library fills only that many bytes (whole
+//!   fields of the versions it knows), never writes beyond them, and stores the number of bytes
+//!   it filled back into `size`. Too small a `size` is rejected the same way.
+//! - **Structs the library passes to callbacks** (`ds_video_au`, `ds_stage_event`, `ds_stats`):
+//!   `size` holds the library's `sizeof`; read a field only if it lies within `size`.
+//!
+//! `ds_abi_version()` changes when this header changes (v1 → v2 added fields and functions
+//! without breaking v1 callers); an incompatible change would need a new major library name.
 //!
 //! # Safety
 //!
@@ -22,18 +43,28 @@
 
 use std::cell::RefCell;
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::mem::offset_of;
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use desk_stream_proto::identity::ClientIdentity;
 use desk_stream_proto::{Error, ErrorCode};
+use desk_stream_session::host::PairOutcome;
+use desk_stream_session::session::StatsSource;
 use desk_stream_session::{
-    host, identity, Codec, Handler, Session, SessionConfig, Stage, StageEvent, Stats, Termination, VideoFrame,
+    clock, host, identity, Cancel, Codec, Handler, Session, SessionConfig, Stage, StageEvent, Stats, Termination,
+    VideoFrame,
 };
 
-/// ABI version. Bumped on any incompatible change; appending struct fields is compatible.
-pub const DS_ABI_VERSION: u32 = 1;
+/// ABI version of this header. History: 1 = phase 0; 2 = cancellable pairing (`ds_pair_begin`
+/// …), PEM pinning, `ds_session_get_stats`, `ds_session_report_decode_failure`,
+/// `ds_clock_now_ns`, appended clock fields, and the struct versioning rule. v2 accepts v1
+/// callers unchanged.
+pub const DS_ABI_VERSION: u32 = 2;
+
+/// `ds_pair_wait` timeout meaning "wait until the pairing finishes".
+pub const DS_WAIT_FOREVER: u32 = u32::MAX;
 
 /// Status codes. Values are stable.
 #[repr(C)]
@@ -58,6 +89,8 @@ pub enum ds_status {
     DS_ERR_TERMINATED = 16,
     DS_ERR_INTERNAL = 17,
     DS_ERR_CANCELLED = 18,
+    /// `ds_pair_wait`: the operation is still running; wait again (v2).
+    DS_ERR_PENDING = 19,
 }
 
 fn status_of(code: ErrorCode) -> ds_status {
@@ -147,6 +180,40 @@ pub struct ds_identity {
 /// Opaque running session.
 pub struct ds_session {
     session: Mutex<Option<Session>>,
+    stats: StatsSource,
+}
+
+/// Opaque pairing operation (`ds_pair_begin`).
+pub struct ds_pair_op {
+    state: Arc<PairState>,
+    cancel: Cancel,
+}
+
+impl std::fmt::Debug for ds_pair_op {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ds_pair_op")
+    }
+}
+
+impl ds_pair_op {
+    /// Completes a still-running operation with `Cancelled` and interrupts its I/O.
+    fn cancel_now(&self) {
+        let mut g = match self.state.result.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if g.is_none() {
+            *g = Some(Err(Error::new(ErrorCode::Cancelled, "pairing cancelled")));
+            self.cancel.cancel();
+            self.state.done.notify_all();
+        }
+    }
+}
+
+#[derive(Default)]
+struct PairState {
+    result: Mutex<Option<Result<PairOutcome, Error>>>,
+    done: Condvar,
 }
 
 impl std::fmt::Debug for ds_session {
@@ -165,7 +232,7 @@ pub struct ds_buffer {
 
 /// Session parameters. Set `size = sizeof(ds_session_config)`.
 #[repr(C)]
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy)]
 pub struct ds_session_config {
     pub size: u32,
     /// Host address, NUL-terminated UTF-8 (IP literal or name).
@@ -174,7 +241,8 @@ pub struct ds_session_config {
     pub http_port: u16,
     /// HTTPS port (0 → `http_port - 5`).
     pub https_port: u16,
-    /// Pinned host certificate SHA-256 from `ds_pair` (32 bytes).
+    /// Pinned host certificate SHA-256 from pairing (32 bytes). All zero = not given; then
+    /// `server_cert_pem` (v2) must be set.
     pub server_fingerprint: [u8; 32],
     /// App to launch (0 → first app in the host's list).
     pub app_id: u32,
@@ -189,6 +257,36 @@ pub struct ds_session_config {
     pub packet_size: u32,
     /// `DS_FLAG_*` bits.
     pub flags: u32,
+    /// (v2) Pinned host certificate as PEM (from `ds_pair_result.server_cert_pem`), or NULL. When
+    /// both this and `server_fingerprint` are set they must agree. Default (v1 callers): NULL.
+    pub server_cert_pem: *const u8,
+    /// (v2) Length of `server_cert_pem` in bytes.
+    pub server_cert_pem_len: usize,
+}
+
+/// v1 layout of `ds_session_config` ends where the first v2 field starts.
+const SESSION_CONFIG_V1: usize = offset_of!(ds_session_config, server_cert_pem);
+
+impl ds_session_config {
+    fn defaults() -> Self {
+        Self {
+            size: 0,
+            host: std::ptr::null(),
+            http_port: 0,
+            https_port: 0,
+            server_fingerprint: [0; 32],
+            app_id: 0,
+            width: 0,
+            height: 0,
+            fps: 0,
+            bitrate_kbps: 0,
+            codecs: [0; 4],
+            packet_size: 0,
+            flags: 0,
+            server_cert_pem: std::ptr::null(),
+            server_cert_pem_len: 0,
+        }
+    }
 }
 
 /// `ds_session_config.flags`: also play audio on the host.
@@ -218,6 +316,8 @@ pub struct ds_video_au {
     /// Annex-B (H.264/HEVC) or OBU (AV1) bytes.
     pub data: *const u8,
     pub len: usize,
+    /// (v2) When the AU completed on the `ds_clock_now_ns()` clock.
+    pub received_ns: u64,
 }
 
 /// A stage event.
@@ -228,6 +328,8 @@ pub struct ds_stage_event {
     pub stage: ds_stage,
     /// µs since `ds_session_start` (monotonic).
     pub elapsed_us: u64,
+    /// (v2) When the stage was reached on the `ds_clock_now_ns()` clock.
+    pub at_ns: u64,
 }
 
 /// Statistics (totals since start; rates over the last interval).
@@ -251,6 +353,67 @@ pub struct ds_stats {
     pub fps: f64,
     pub bitrate_kbps: f64,
     pub rtt_ms: u32,
+    /// (v2) Session start on the `ds_clock_now_ns()` clock.
+    pub start_ns: u64,
+    /// (v2) Calls to `ds_session_report_decode_failure`.
+    pub decode_failures: u64,
+}
+
+/// v1 layout of `ds_stats`.
+const STATS_V1: usize = offset_of!(ds_stats, start_ns);
+
+fn stats_to_c(s: &Stats) -> ds_stats {
+    ds_stats {
+        size: size_of::<ds_stats>() as u32,
+        elapsed_us: micros(s.elapsed),
+        packets_received: s.packets_received,
+        packets_invalid: s.packets_invalid,
+        packets_recovered: s.packets_recovered,
+        packets_lost: s.packets_lost,
+        frames_delivered: s.frames_delivered,
+        frames_lost: s.frames_lost,
+        frames_dropped: s.frames_dropped,
+        idr_requests: s.idr_requests,
+        rfi_requests: s.rfi_requests,
+        au_bytes: s.au_bytes,
+        video_bytes: s.video_bytes,
+        audio_packets: s.audio_packets,
+        fps: s.fps,
+        bitrate_kbps: s.bitrate_kbps,
+        rtt_ms: s.rtt_ms,
+        start_ns: s.start_ns,
+        decode_failures: s.decode_failures,
+    }
+}
+
+/// Pairing parameters (v2). Set `size = sizeof(ds_pair_params)`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ds_pair_params {
+    pub size: u32,
+    /// Host address, NUL-terminated UTF-8.
+    pub host: *const c_char,
+    /// nvhttp base port (0 → 47989).
+    pub http_port: u16,
+    /// The 4-digit PIN, NUL-terminated. The caller chooses it and has the host operator (or the
+    /// host's agent) enter it.
+    pub pin: *const c_char,
+    /// Name the host shows for this client, NUL-terminated (1..128 bytes).
+    pub device_name: *const c_char,
+}
+
+/// Pairing result (v2). Set `size = sizeof(ds_pair_result)` before `ds_pair_wait`.
+#[repr(C)]
+#[derive(Debug)]
+pub struct ds_pair_result {
+    pub size: u32,
+    /// SHA-256 of the host certificate DER. Persist it per host.
+    pub server_fingerprint: [u8; 32],
+    /// HTTPS port reported by the host.
+    pub https_port: u16,
+    /// The host certificate as PEM. Owned by the caller: release with `ds_buffer_free`. Each
+    /// successful `ds_pair_wait` returns a fresh copy.
+    pub server_cert_pem: ds_buffer,
 }
 
 /// Callbacks. Set `size = sizeof(ds_callbacks)`. Any pointer may be NULL.
@@ -279,6 +442,19 @@ pub struct ds_callbacks {
             message: *const c_char,
         ),
     >,
+}
+
+impl ds_callbacks {
+    fn defaults() -> Self {
+        Self {
+            size: 0,
+            user_data: std::ptr::null_mut(),
+            on_video_au: None,
+            on_stage: None,
+            on_stats: None,
+            on_terminated: None,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -344,6 +520,52 @@ fn into_buffer(v: Vec<u8>) -> ds_buffer {
     let out = ds_buffer { data: b.as_mut_ptr(), len: b.len() };
     std::mem::forget(b);
     out
+}
+
+/// The number of bytes of a versioned struct to transfer for a caller `size`: the largest
+/// known version layout (`versions`, ascending, last = the library's `sizeof`) that fits.
+fn known_prefix(size: u32, versions: &[usize], what: &str) -> Result<usize, ds_status> {
+    let size = size as usize;
+    match versions.iter().rev().find(|&&v| v <= size) {
+        Some(&n) => Ok(n),
+        None => Err(invalid(&format!("{what}.size is too small (set it to sizeof({what}))"))),
+    }
+}
+
+/// Reads a caller struct under the versioning rule: `base` supplies defaults for fields the
+/// caller's version lacks.
+///
+/// # Safety
+/// `p` must point to a readable struct whose first field is `uint32_t size` and that is at least
+/// `size` bytes long.
+unsafe fn read_versioned<T: Copy>(p: *const T, base: T, versions: &[usize], what: &str) -> Result<T, ds_status> {
+    // SAFETY: caller guarantees `p` points to at least the `size` field.
+    let size = unsafe { std::ptr::read_unaligned(p.cast::<u32>()) };
+    let n = known_prefix(size, versions, what)?;
+    let mut out = base;
+    // SAFETY: `n <= size` bytes are readable at `p` (caller contract) and `n <= size_of::<T>()`;
+    // the prefix consists of whole fields of the caller's version, so every copied field holds a
+    // valid value of its type.
+    unsafe { std::ptr::copy_nonoverlapping(p.cast::<u8>(), (&raw mut out).cast::<u8>(), n) };
+    Ok(out)
+}
+
+/// Writes `value` to a caller struct under the versioning rule and stores the byte count in its
+/// `size` field. `value.size` is overwritten.
+///
+/// # Safety
+/// `p` must point to a writable struct whose first field is `uint32_t size`, at least `size`
+/// bytes long.
+unsafe fn write_versioned<T>(p: *mut T, mut value: T, versions: &[usize], what: &str) -> Result<(), ds_status> {
+    // SAFETY: caller guarantees `p` points to at least the `size` field.
+    let size = unsafe { std::ptr::read_unaligned(p.cast::<u32>()) };
+    let n = known_prefix(size, versions, what)?;
+    // SAFETY: `value` starts with a u32 `size` field (all callers' types are repr(C) and do).
+    unsafe { std::ptr::write_unaligned((&raw mut value).cast::<u32>(), n as u32) };
+    // SAFETY: `n` bytes are writable at `p` (caller contract) and readable from `value`.
+    unsafe { std::ptr::copy_nonoverlapping((&raw const value).cast::<u8>(), p.cast::<u8>(), n) };
+    std::mem::forget(value); // ownership of any buffers moved to the caller's copy
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -484,9 +706,17 @@ pub unsafe extern "C" fn ds_identity_free(id: *mut ds_identity) {
     }
 }
 
-/// PIN pairing ([01 §3]). Blocks until the operator enters `pin` on the host (up to ~5 min)
-/// and the handshake completes. On success writes the host certificate's SHA-256 to
-/// `out_fingerprint` (32 bytes); persist it and pass it to `ds_session_start`.
+/// Monotonic clock of the core, in nanoseconds from an arbitrary process-wide epoch. The same
+/// clock stamps `ds_stage_event.at_ns`, `ds_video_au.received_ns` and `ds_stats.start_ns`, so the
+/// platform layer can measure e.g. AU-completion-to-display latency.
+#[no_mangle]
+pub extern "C" fn ds_clock_now_ns() -> u64 {
+    clock::now_ns()
+}
+
+/// Blocking PIN pairing (v1). Prefer `ds_pair_begin` (cancellable, returns the PEM too).
+/// Blocks until the operator enters `pin` on the host (up to ~5 min) and the handshake
+/// completes. On success writes the host certificate's SHA-256 to `out_fingerprint` (32 bytes).
 ///
 /// # Safety
 /// Strings must be NUL-terminated; `out_fingerprint` must point to 32 writable bytes.
@@ -519,6 +749,180 @@ pub unsafe extern "C" fn ds_pair(
     })
 }
 
+fn pair_outcome_to_c(o: &PairOutcome) -> ds_pair_result {
+    ds_pair_result {
+        size: size_of::<ds_pair_result>() as u32,
+        server_fingerprint: o.server_fingerprint,
+        https_port: o.https_port,
+        server_cert_pem: into_buffer(o.server_cert_pem().into_bytes()),
+    }
+}
+
+/// Starts PIN pairing on a core thread and returns at once with an operation handle in `*out`.
+/// The caller chose `params->pin` and arranges for it to be entered on the host. Then call
+/// `ds_pair_wait` (from any thread) until it stops returning `DS_ERR_PENDING`, optionally
+/// `ds_pair_cancel`, and finally `ds_pair_free`.
+///
+/// # Safety
+/// `id` must be a live identity (it may be freed after this returns); `params` must point to a
+/// `ds_pair_params` with valid NUL-terminated strings; `out` must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn ds_pair_begin(
+    id: *const ds_identity,
+    params: *const ds_pair_params,
+    out: *mut *mut ds_pair_op,
+) -> ds_status {
+    guard(|| {
+        if id.is_null() || params.is_null() || out.is_null() {
+            return invalid("NULL argument");
+        }
+        let base = ds_pair_params {
+            size: 0,
+            host: std::ptr::null(),
+            http_port: 0,
+            pin: std::ptr::null(),
+            device_name: std::ptr::null(),
+        };
+        // SAFETY: `params` is a valid ds_pair_params per contract.
+        let p = match unsafe { read_versioned(params, base, &[size_of::<ds_pair_params>()], "ds_pair_params") } {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        // SAFETY: NUL-terminated strings per contract.
+        let (h, pin, name) = unsafe {
+            (c_str(p.host, "params.host"), c_str(p.pin, "params.pin"), c_str(p.device_name, "params.device_name"))
+        };
+        let (h, pin, name) = match (h, pin, name) {
+            (Ok(h), Ok(pin), Ok(name)) => (h.to_owned(), pin.to_owned(), name.to_owned()),
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return e,
+        };
+        if let Err(e) = desk_stream_proto::pairing::validate_pin(&pin) {
+            return fail(&e);
+        }
+        let port = if p.http_port == 0 { host::DEFAULT_HTTP_PORT } else { p.http_port };
+        // SAFETY: live identity per contract; cloned (refcount) so the caller may free it.
+        let identity = unsafe { (*id).inner.clone() };
+        let state = Arc::new(PairState::default());
+        let cancel = Cancel::new();
+        let (st, c) = (Arc::clone(&state), cancel.clone());
+        let spawned = std::thread::Builder::new().name("desk-stream-pair".into()).spawn(move || {
+            let r = catch_unwind(AssertUnwindSafe(|| host::pair_cancellable(&identity, &h, port, &pin, &name, &c)))
+                .unwrap_or_else(|_| Err(Error::new(ErrorCode::Internal, "internal error (panic) during pairing")));
+            if let Ok(mut g) = st.result.lock() {
+                // A cancellation may have completed the operation already; keep that outcome.
+                if g.is_none() {
+                    *g = Some(r);
+                }
+            }
+            st.done.notify_all();
+        });
+        if let Err(e) = spawned {
+            set_last_error(&format!("spawn pairing thread: {e}"));
+            return ds_status::DS_ERR_INTERNAL;
+        }
+        // SAFETY: `out` checked non-NULL.
+        unsafe { *out = Box::into_raw(Box::new(ds_pair_op { state, cancel })) };
+        ds_status::DS_OK
+    })
+}
+
+/// Waits up to `timeout_ms` (0 = just poll, `DS_WAIT_FOREVER` = until done) for the pairing to
+/// finish. Returns `DS_ERR_PENDING` if it is still running, otherwise its final status, which
+/// stays the same on later calls: `DS_OK` (then `*out` is filled if `out` is not NULL; set
+/// `out->size` first and free `out->server_cert_pem`), `DS_ERR_CANCELLED` after `ds_pair_cancel`,
+/// or the failure (e.g. `DS_ERR_PAIRING_REJECTED` for a wrong PIN, `DS_ERR_TIMEOUT` when nobody
+/// entered the PIN within ~5 min). May be called from several threads at once.
+///
+/// # Safety
+/// `op` must be a live operation handle; `out` NULL or a writable `ds_pair_result`.
+#[no_mangle]
+pub unsafe extern "C" fn ds_pair_wait(op: *mut ds_pair_op, timeout_ms: u32, out: *mut ds_pair_result) -> ds_status {
+    guard(|| {
+        if op.is_null() {
+            return invalid("pair operation is NULL");
+        }
+        // SAFETY: live handle per contract.
+        let op = unsafe { &*op };
+        let Ok(mut g) = op.state.result.lock() else { return ds_status::DS_ERR_INTERNAL };
+        let deadline =
+            (timeout_ms != DS_WAIT_FOREVER).then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
+        while g.is_none() {
+            let wait = match deadline {
+                None => Duration::from_secs(3600),
+                Some(d) => match d.checked_duration_since(Instant::now()) {
+                    Some(left) if !left.is_zero() => left,
+                    _ => break,
+                },
+            };
+            g = match op.state.done.wait_timeout(g, wait) {
+                Ok((g, _)) => g,
+                Err(_) => return ds_status::DS_ERR_INTERNAL,
+            };
+        }
+        match g.as_ref() {
+            None => {
+                set_last_error("pairing still in progress");
+                ds_status::DS_ERR_PENDING
+            }
+            Some(Err(e)) => fail(e),
+            Some(Ok(o)) => {
+                if out.is_null() {
+                    return ds_status::DS_OK;
+                }
+                let r = pair_outcome_to_c(o);
+                let pem = ds_buffer { data: r.server_cert_pem.data, len: r.server_cert_pem.len };
+                // SAFETY: `out` is a writable ds_pair_result per contract.
+                match unsafe { write_versioned(out, r, &[size_of::<ds_pair_result>()], "ds_pair_result") } {
+                    Ok(()) => ds_status::DS_OK,
+                    Err(e) => {
+                        let mut pem = pem;
+                        // SAFETY: the buffer was not handed over; free our copy.
+                        unsafe { ds_buffer_free(&raw mut pem) };
+                        e
+                    }
+                }
+            }
+        }
+    })
+}
+
+/// Cancels a running pairing. The operation completes at once with `DS_ERR_CANCELLED` (waiters
+/// wake up), and the core thread's network I/O, including the 5-minute long poll, is
+/// interrupted so it exits shortly. No effect once the pairing has finished. Never blocks. The
+/// host may keep its pending PIN request until it expires or the operator dismisses it.
+///
+/// # Safety
+/// `op` must be a live operation handle.
+#[no_mangle]
+pub unsafe extern "C" fn ds_pair_cancel(op: *mut ds_pair_op) -> ds_status {
+    guard(|| {
+        if op.is_null() {
+            return invalid("pair operation is NULL");
+        }
+        // SAFETY: live handle per contract.
+        let op = unsafe { &*op };
+        op.cancel_now();
+        ds_status::DS_OK
+    })
+}
+
+/// Releases a pairing operation, cancelling it if still running. Does not wait for the core
+/// thread (it exits on its own shortly after). NULL is ignored. Must not race with
+/// `ds_pair_wait`/`ds_pair_cancel` on the same handle.
+///
+/// # Safety
+/// `op` must be NULL or a handle from `ds_pair_begin`, freed once.
+#[no_mangle]
+pub unsafe extern "C" fn ds_pair_free(op: *mut ds_pair_op) {
+    if op.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: handle came from Box::into_raw and is freed once.
+        unsafe { Box::from_raw(op) }.cancel_now();
+    }));
+}
+
 /// Callback bridge. The raw pointers are only passed back to the caller's callbacks.
 struct CHandler {
     cb: ds_callbacks,
@@ -547,6 +951,7 @@ impl Handler for CHandler {
                 host_latency_us: u32::try_from(f.host_latency.as_micros()).unwrap_or(u32::MAX),
                 data: f.data.as_ptr(),
                 len: f.data.len(),
+                received_ns: f.received_ns,
             };
             // SAFETY: caller-provided callback; `au` lives for the duration of the call.
             unsafe { cb(self.cb.user_data, &raw const au) };
@@ -564,7 +969,12 @@ impl Handler for CHandler {
                 Stage::FirstPacket => ds_stage::DS_STAGE_FIRST_PACKET,
                 Stage::FirstAu => ds_stage::DS_STAGE_FIRST_AU,
             };
-            let ev = ds_stage_event { size: size_of::<ds_stage_event>() as u32, stage, elapsed_us: micros(e.elapsed) };
+            let ev = ds_stage_event {
+                size: size_of::<ds_stage_event>() as u32,
+                stage,
+                elapsed_us: micros(e.elapsed),
+                at_ns: e.at_ns,
+            };
             // SAFETY: caller-provided callback; `ev` lives for the call.
             unsafe { cb(self.cb.user_data, &raw const ev) };
         }
@@ -572,25 +982,7 @@ impl Handler for CHandler {
 
     fn on_stats(&self, s: &Stats) {
         if let Some(cb) = self.cb.on_stats {
-            let st = ds_stats {
-                size: size_of::<ds_stats>() as u32,
-                elapsed_us: micros(s.elapsed),
-                packets_received: s.packets_received,
-                packets_invalid: s.packets_invalid,
-                packets_recovered: s.packets_recovered,
-                packets_lost: s.packets_lost,
-                frames_delivered: s.frames_delivered,
-                frames_lost: s.frames_lost,
-                frames_dropped: s.frames_dropped,
-                idr_requests: s.idr_requests,
-                rfi_requests: s.rfi_requests,
-                au_bytes: s.au_bytes,
-                video_bytes: s.video_bytes,
-                audio_packets: s.audio_packets,
-                fps: s.fps,
-                bitrate_kbps: s.bitrate_kbps,
-                rtt_ms: s.rtt_ms,
-            };
+            let st = stats_to_c(s);
             // SAFETY: caller-provided callback; `st` lives for the call.
             unsafe { cb(self.cb.user_data, &raw const st) };
         }
@@ -655,19 +1047,41 @@ pub unsafe extern "C" fn ds_session_start(
             return invalid("NULL argument");
         }
         // SAFETY: caller passes valid pointers; `size` is read first to bound the rest.
-        let (id, cfg, cb) = unsafe { (&*id, &*config, *callbacks) };
-        if (cfg.size as usize) < size_of::<ds_session_config>() {
-            return invalid("ds_session_config.size is too small (set it to sizeof(ds_session_config))");
-        }
-        if (cb.size as usize) < size_of::<ds_callbacks>() {
-            return invalid("ds_callbacks.size is too small (set it to sizeof(ds_callbacks))");
-        }
+        let id = unsafe { &*id };
+        // SAFETY: as above (versioned read).
+        let cfg = match unsafe {
+            read_versioned(
+                config,
+                ds_session_config::defaults(),
+                &[SESSION_CONFIG_V1, size_of::<ds_session_config>()],
+                "ds_session_config",
+            )
+        } {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        // SAFETY: as above.
+        let cb = match unsafe {
+            read_versioned(callbacks, ds_callbacks::defaults(), &[size_of::<ds_callbacks>()], "ds_callbacks")
+        } {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
         // SAFETY: NUL-terminated per contract.
         let host = match unsafe { c_str(cfg.host, "config.host") } {
             Ok(h) => h,
             Err(e) => return e,
         };
-        let mut sc = SessionConfig::new(host, id.inner.clone(), cfg.server_fingerprint);
+        // SAFETY: the PEM pointer covers its length per contract.
+        let pem = match unsafe { bytes(cfg.server_cert_pem, cfg.server_cert_pem_len, "config.server_cert_pem") } {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let fingerprint = match pinned_fingerprint(cfg.server_fingerprint, pem) {
+            Ok(f) => f,
+            Err(e) => return e,
+        };
+        let mut sc = SessionConfig::new(host, id.inner.clone(), fingerprint);
         if cfg.http_port != 0 {
             sc.http_port = cfg.http_port;
         }
@@ -691,11 +1105,85 @@ pub unsafe extern "C" fn ds_session_start(
         let handler: Arc<dyn Handler> = Arc::new(CHandler { cb });
         match Session::start(sc, handler) {
             Ok(s) => {
+                let stats = s.stats_source();
                 // SAFETY: `out` checked non-NULL.
-                unsafe { *out = Box::into_raw(Box::new(ds_session { session: Mutex::new(Some(s)) })) };
+                unsafe { *out = Box::into_raw(Box::new(ds_session { session: Mutex::new(Some(s)), stats })) };
                 ds_status::DS_OK
             }
             Err(e) => fail(&e),
+        }
+    })
+}
+
+/// The fingerprint to pin: from the 32-byte value, the PEM, or both (which must agree).
+fn pinned_fingerprint(fingerprint: [u8; 32], pem: &[u8]) -> Result<[u8; 32], ds_status> {
+    let given = (fingerprint != [0; 32]).then_some(fingerprint);
+    let from_pem = if pem.is_empty() {
+        None
+    } else {
+        Some(host::fingerprint_from_pem(pem).map_err(|e| fail(&e.context("config.server_cert_pem")))?)
+    };
+    match (given, from_pem) {
+        (Some(a), Some(b)) if a != b => Err(invalid("config.server_fingerprint does not match config.server_cert_pem")),
+        (Some(f), _) | (None, Some(f)) => Ok(f),
+        (None, None) => {
+            Err(invalid("pin the host certificate: set config.server_fingerprint or config.server_cert_pem"))
+        }
+    }
+}
+
+/// Copies a statistics snapshot into `*out` (set `out->size` first; see the versioning rule).
+/// Counters are live; `fps`/`bitrate_kbps` cover the last one-second interval. Works during
+/// setup (zeros) and after the session ended (final values).
+///
+/// # Safety
+/// `s` must be a live session handle; `out` a writable `ds_stats`.
+#[no_mangle]
+pub unsafe extern "C" fn ds_session_get_stats(s: *const ds_session, out: *mut ds_stats) -> ds_status {
+    guard(|| {
+        if s.is_null() || out.is_null() {
+            return invalid("NULL argument");
+        }
+        // SAFETY: live handle per contract.
+        let s = unsafe { &*s };
+        let st = stats_to_c(&s.stats.stats());
+        // SAFETY: writable ds_stats per contract.
+        match unsafe { write_versioned(out, st, &[STATS_V1, size_of::<ds_stats>()], "ds_stats") } {
+            Ok(()) => ds_status::DS_OK,
+            Err(e) => e,
+        }
+    })
+}
+
+/// Tells the core that the platform decoder failed on `frame_index` (`ds_video_au.frame_index`
+/// of the failing or first undecodable AU; pass the last delivered index if unknown). The core's
+/// loss-recovery policy then asks the host for a reference-frame invalidation or an IDR and
+/// withholds AUs until a decodable one arrives (`is_idr`, or a recovery frame after RFI), so the
+/// next AU delivered is safe to decode after flushing the decoder. Never blocks. Safe to call
+/// from `on_video_au`.
+///
+/// # Safety
+/// `s` must be a live session handle.
+#[no_mangle]
+pub unsafe extern "C" fn ds_session_report_decode_failure(s: *mut ds_session, frame_index: u32) -> ds_status {
+    guard(|| {
+        if s.is_null() {
+            return invalid("session is NULL");
+        }
+        // SAFETY: live handle per contract.
+        let s = unsafe { &*s };
+        match s.session.lock() {
+            Ok(g) => match g.as_ref() {
+                Some(sess) => {
+                    sess.report_decode_failure(frame_index);
+                    ds_status::DS_OK
+                }
+                None => {
+                    set_last_error("session already stopped");
+                    ds_status::DS_ERR_TERMINATED
+                }
+            },
+            Err(_) => ds_status::DS_ERR_INTERNAL,
         }
     })
 }

@@ -15,11 +15,12 @@ header = """/*
  * ABI version: see ds_abi_version() / DS_ABI_VERSION. Check it at startup.
  *
  * MEMORY OWNERSHIP
- *   - ds_identity* and ds_session* are opaque handles owned by the caller once returned.
- *     Release them with ds_identity_free() / ds_session_free() exactly once.
- *     A session keeps its own reference to the identity; the identity may be freed after
- *     ds_session_start() returns.
+ *   - ds_identity*, ds_session* and ds_pair_op* are opaque handles owned by the caller once
+ *     returned. Release them with ds_identity_free() / ds_session_free() / ds_pair_free()
+ *     exactly once. Sessions and pairing operations keep their own reference to the identity;
+ *     the identity may be freed after ds_session_start() / ds_pair_begin() returns.
  *   - ds_buffer contents returned by the core are owned by the caller: ds_buffer_free().
+ *     This includes ds_pair_result.server_cert_pem after a successful ds_pair_wait().
  *   - Pointers passed in (strings, byte ranges, config, callbacks) are only read during the
  *     call; the core copies what it keeps.
  *   - Pointers passed to callbacks (ds_video_au.data, messages, event/stats structs) are
@@ -29,16 +30,23 @@ header = """/*
  *
  * THREADING
  *   - Every function is thread-safe and may be called from any thread.
- *   - ds_pair() blocks (up to ~5 minutes while the operator enters the PIN): call it off the
- *     UI thread. ds_session_start() returns immediately; ds_session_stop() blocks for up to
- *     a few hundred ms (longer with quit_app, which also calls /cancel on the host).
+ *   - Pairing: ds_pair_begin() returns at once and pairs on a core thread. ds_pair_wait(op,
+ *     timeout_ms, ...) blocks for at most timeout_ms (0 polls) and returns DS_ERR_PENDING while
+ *     the pairing runs (up to ~5 minutes while the operator enters the PIN).
+ *     ds_pair_cancel() never blocks and makes waiters return DS_ERR_CANCELLED at once.
+ *     ds_pair_wait/ds_pair_cancel may race each other from different threads; ds_pair_free
+ *     must not race with them. The legacy ds_pair() blocks; call it off the UI thread.
+ *   - ds_session_start() returns immediately; ds_session_stop() blocks for up to a few
+ *     hundred ms (longer with quit_app, which also calls /cancel on the host).
+ *     ds_session_get_stats(), ds_session_request_idr(), ds_session_report_decode_failure()
+ *     and ds_clock_now_ns() never block.
  *   - Callbacks run on core threads, never on the caller's thread:
  *       on_video_au                          -> video receive thread (one AU at a time, in order)
  *       on_stage(FIRST_PACKET, FIRST_AU)     -> video receive thread
  *       on_stage(others), on_stats, on_terminated -> session thread
  *     Callbacks must not block (hand the AU to the decoder queue and return). They may call
- *     ds_session_request_idr() and ds_session_stop() (which then only signals the stop), but
- *     never ds_session_free().
+ *     ds_session_request_idr(), ds_session_report_decode_failure(), ds_session_get_stats()
+ *     and ds_session_stop() (which then only signals the stop), but never ds_session_free().
  *   - on_terminated is invoked exactly once per session, after which no other callback runs.
  *
  * ERRORS
@@ -46,13 +54,32 @@ header = """/*
  *     message for the last failure on the calling thread; map ds_status to localized text in
  *     the platform layer.
  *
- * VERSIONING
- *   - Structs passed in begin with `size`; set it to sizeof(struct). Later ABI versions only
- *     append fields, so older binaries keep working.
+ * TIMESTAMPS
+ *   - ds_clock_now_ns() is the core's monotonic clock (ns from a process-wide epoch).
+ *     ds_stage_event.at_ns, ds_video_au.received_ns and ds_stats.start_ns use the same clock;
+ *     the *_us fields count from ds_session_start().
+ *
+ * VERSIONING (forward compatibility of `size` fields)
+ *   - Every struct begins with `uint32_t size`. ABI versions only append fields; a struct of a
+ *     later version starts with the exact layout of every earlier one. Fields added after v1
+ *     are documented with "(v2)"; structs introduced in v2 say so in their description.
+ *   - Structs you pass in (ds_session_config, ds_callbacks, ds_pair_params): set
+ *     size = sizeof(struct). The library reads only the prefix it knows (whole fields of the
+ *     versions it implements); fields your header lacks take their documented defaults, extra
+ *     bytes are ignored. size < the v1 layout -> DS_ERR_INVALID_ARGUMENT.
+ *   - Structs you receive (ds_stats from ds_session_get_stats, ds_pair_result): set
+ *     size = sizeof(struct) before the call. The library writes only whole known fields within
+ *     that size and stores the number of bytes written back into size. size < v1 ->
+ *     DS_ERR_INVALID_ARGUMENT.
+ *   - Structs passed to callbacks (ds_video_au, ds_stage_event, ds_stats): size is the
+ *     library's sizeof; read a field only if offsetof(field) + sizeof(field) <= size.
+ *   - ds_abi_version() returns the library's version (DS_ABI_VERSION in this header). A caller
+ *     built against version N works with a library of version >= N; check
+ *     ds_abi_version() >= DS_ABI_VERSION at startup.
  */"""
 
 [export]
-include = ["ds_status", "ds_codec", "ds_stage", "ds_termination", "ds_stats", "ds_video_au", "ds_stage_event"]
+include = ["ds_status", "ds_codec", "ds_stage", "ds_termination", "ds_stats", "ds_video_au", "ds_stage_event", "ds_pair_params", "ds_pair_result"]
 
 [export.rename]
 

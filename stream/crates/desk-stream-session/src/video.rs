@@ -3,7 +3,7 @@
 
 use std::net::{SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -79,16 +79,18 @@ pub fn spawn(
     shared: Arc<Shared>,
     counters: Arc<VideoCounters>,
     commands: Sender<Command>,
+    decode_failures: Receiver<u32>,
     stop: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>> {
     let mut reasm = Reassembler::new(Config::new(p.packet_size, p.key))?;
     p.socket.set_read_timeout(Some(RECV_TIMEOUT)).map_err(|e| io_err(&e, "UDP timeout"))?;
     std::thread::Builder::new()
         .name("desk-stream-video".into())
-        .spawn(move || run(&p, &mut reasm, &*handler, &shared, &counters, &commands, &stop))
+        .spawn(move || run(&p, &mut reasm, &*handler, &shared, &counters, &commands, &decode_failures, &stop))
         .map_err(|e| io_err(&e, "spawn video thread"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     p: &VideoParams,
     reasm: &mut Reassembler,
@@ -96,6 +98,7 @@ fn run(
     shared: &Shared,
     counters: &VideoCounters,
     commands: &Sender<Command>,
+    decode_failures: &Receiver<u32>,
     stop: &AtomicBool,
 ) {
     let mut recovery = Recovery::new(p.rfi_supported);
@@ -143,6 +146,7 @@ fn run(
                 }
                 if ok {
                     counters.au_bytes.fetch_add(au.data.len() as u64, Ordering::Relaxed);
+                    let received = shared.elapsed();
                     let frame = VideoFrame {
                         codec: p.codec,
                         frame_index: au.frame_index,
@@ -150,7 +154,8 @@ fn run(
                         frame_type: au.frame_type,
                         rtp_timestamp: au.timestamp,
                         host_latency: Duration::from_micros(u64::from(au.host_latency_100us) * 100),
-                        received: shared.elapsed(),
+                        received,
+                        received_ns: shared.to_clock_ns(received),
                         data: au.data,
                     };
                     if !got_au {
@@ -177,6 +182,12 @@ fn run(
             reasm.ingest(n, now_ms, |ev| deliver(ev, &mut recovery));
         } else {
             reasm.poll(now_ms, |ev| deliver(ev, &mut recovery));
+        }
+        // Decoder failures reported by the platform layer go through the same policy.
+        while let Ok(frame) = decode_failures.try_recv() {
+            if let Some(a) = recovery.on_decode_failure(frame, now_ms) {
+                send_action(a);
+            }
         }
         if let Some(a) = recovery.poll(now_ms) {
             send_action(a);

@@ -13,6 +13,7 @@ use rustls::crypto::{verify_tls12_signature, verify_tls13_signature, WebPkiSuppo
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 
+use crate::cancel::{Cancel, Registration};
 use crate::io_err;
 
 /// Default timeout for ordinary requests.
@@ -34,12 +35,17 @@ fn host_header(addr: SocketAddr) -> String {
     }
 }
 
-fn connect(addr: SocketAddr, timeout: Duration) -> Result<TcpStream> {
+/// Connects; with a `cancel` token the socket is registered so cancellation interrupts it.
+fn connect(addr: SocketAddr, timeout: Duration, cancel: Option<&Cancel>) -> Result<(TcpStream, Option<Registration>)> {
+    if let Some(c) = cancel {
+        c.check()?;
+    }
     let s = TcpStream::connect_timeout(&addr, timeout.min(DEFAULT_TIMEOUT)).map_err(|e| io_err(&e, "connect"))?;
     s.set_read_timeout(Some(timeout)).map_err(|e| io_err(&e, "set timeout"))?;
     s.set_write_timeout(Some(DEFAULT_TIMEOUT)).map_err(|e| io_err(&e, "set timeout"))?;
     s.set_nodelay(true).map_err(|e| io_err(&e, "nodelay"))?;
-    Ok(s)
+    let reg = cancel.map(|c| c.register(&s)).transpose()?;
+    Ok((s, reg))
 }
 
 /// Reads until EOF (the host closes after each response), tolerating a TLS peer that closes
@@ -74,9 +80,29 @@ fn read_response<R: Read>(r: &mut R) -> Result<Response> {
 
 /// Plain HTTP GET.
 pub fn get_http(addr: SocketAddr, path_and_query: &str, timeout: Duration) -> Result<Response> {
-    let mut s = connect(addr, timeout)?;
-    s.write_all(&http::build_get(&host_header(addr), path_and_query)).map_err(|e| io_err(&e, "HTTP write"))?;
-    read_response(&mut s)
+    get_http_cancellable(addr, path_and_query, timeout, None)
+}
+
+/// Plain HTTP GET that `cancel` can interrupt (any failure after cancellation is `Cancelled`).
+pub fn get_http_cancellable(
+    addr: SocketAddr,
+    path_and_query: &str,
+    timeout: Duration,
+    cancel: Option<&Cancel>,
+) -> Result<Response> {
+    let run = || {
+        let (mut s, _reg) = connect(addr, timeout, cancel)?;
+        s.write_all(&http::build_get(&host_header(addr), path_and_query)).map_err(|e| io_err(&e, "HTTP write"))?;
+        let r = read_response(&mut s)?;
+        if let Some(c) = cancel {
+            c.check()?; // a shut-down socket can look like a clean EOF
+        }
+        Ok(r)
+    };
+    run().map_err(|e| match cancel {
+        Some(c) => c.map_err(e),
+        None => e,
+    })
 }
 
 /// Verifies the server certificate by SHA-256 fingerprint only (the host's certificate is
@@ -175,7 +201,34 @@ impl TlsClient {
         timeout: Duration,
         on_connected: &mut dyn FnMut(),
     ) -> Result<Response> {
-        let sock = connect(addr, timeout)?;
+        self.get_cancellable(addr, path_and_query, timeout, on_connected, None)
+    }
+
+    /// Like [`Self::get_with`], interruptible by `cancel`.
+    pub fn get_cancellable(
+        &self,
+        addr: SocketAddr,
+        path_and_query: &str,
+        timeout: Duration,
+        on_connected: &mut dyn FnMut(),
+        cancel: Option<&Cancel>,
+    ) -> Result<Response> {
+        let r = self.get_inner(addr, path_and_query, timeout, on_connected, cancel);
+        match cancel {
+            Some(c) => r.map_err(|e| c.map_err(e)).and_then(|r| c.check().map(|()| r)),
+            None => r,
+        }
+    }
+
+    fn get_inner(
+        &self,
+        addr: SocketAddr,
+        path_and_query: &str,
+        timeout: Duration,
+        on_connected: &mut dyn FnMut(),
+        cancel: Option<&Cancel>,
+    ) -> Result<Response> {
+        let (sock, _reg) = connect(addr, timeout, cancel)?;
         on_connected();
         let name = ServerName::IpAddress(addr.ip().into());
         let conn = ClientConnection::new(Arc::clone(&self.config), name)

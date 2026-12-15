@@ -118,6 +118,8 @@ pub struct StageEvent {
     pub stage: Stage,
     /// Time since start.
     pub elapsed: Duration,
+    /// When it happened on the core clock ([`crate::clock::now_ns`]).
+    pub at_ns: u64,
 }
 
 /// A complete access unit handed to the decoder.
@@ -137,6 +139,8 @@ pub struct VideoFrame<'a> {
     pub host_latency: Duration,
     /// When the AU completed, monotonic since start.
     pub received: Duration,
+    /// When the AU completed on the core clock ([`crate::clock::now_ns`]).
+    pub received_ns: u64,
     /// Annex-B (H.264/HEVC) or OBU (AV1) bytes, valid only during the callback.
     pub data: &'a [u8],
 }
@@ -176,6 +180,10 @@ pub struct Stats {
     pub bitrate_kbps: f64,
     /// ENet round-trip time.
     pub rtt_ms: u32,
+    /// Session start on the core clock ([`crate::clock::now_ns`]).
+    pub start_ns: u64,
+    /// Decoder failures reported by the platform layer (`Session::report_decode_failure`).
+    pub decode_failures: u64,
 }
 
 /// Why a session ended.

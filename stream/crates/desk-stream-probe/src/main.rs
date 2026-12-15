@@ -1,7 +1,7 @@
 //! `desk-stream-probe`: pair with a host, query it, and stream to a file with stage timings.
 //!
 //! ```text
-//! desk-stream-probe pair       --host H [--port P] --pin NNNN [--identity-dir D] [--name N]
+//! desk-stream-probe pair       --host H [--port P] --pin NNNN [--identity-dir D] [--name N] [--timeout S]
 //! desk-stream-probe serverinfo --host H [--port P] [--identity-dir D]
 //! desk-stream-probe stream     --host H [--port P] [--identity-dir D] --seconds N --out F
 //!                              [--width W] [--height H] [--fps F] [--bitrate KBPS]
@@ -25,7 +25,7 @@ use desk_stream_proto::util::{hex_decode, hex_encode};
 use desk_stream_proto::Error;
 use desk_stream_session::host::{self, HostClient, DEFAULT_HTTP_PORT};
 use desk_stream_session::{
-    identity, Codec, Handler, Session, SessionConfig, StageEvent, Stats, Termination, VideoFrame,
+    identity, Cancel, Codec, Handler, Session, SessionConfig, StageEvent, Stats, Termination, VideoFrame,
 };
 
 fn usage() -> ExitCode {
@@ -94,6 +94,10 @@ fn host_file(dir: &Path, host: &str, port: u16) -> PathBuf {
     dir.join(format!("host-{safe}-{port}.fingerprint"))
 }
 
+fn host_pem_file(dir: &Path, host: &str, port: u16) -> PathBuf {
+    host_file(dir, host, port).with_extension("pem")
+}
+
 fn load_or_create_identity(dir: &Path) -> Result<ClientIdentity, Error> {
     let (c, k) = (dir.join("client-cert.pem"), dir.join("client-key.pem"));
     if let (Ok(cert), Ok(key)) = (fs::read_to_string(&c), fs::read_to_string(&k)) {
@@ -143,10 +147,22 @@ fn cmd_pair(a: &Args) -> Result<String, String> {
     let t0 = Instant::now();
     let id = load_or_create_identity(&dir).map_err(|e| err_json(&e))?;
     let t_id = t0.elapsed();
+    // --timeout SECS cancels the pairing (including the 5-minute long poll) through the
+    // cancellable API, the same path `ds_pair_cancel` takes.
+    let timeout: f64 = a.num("timeout", 0.0)?;
     eprintln!("[probe] pairing with {host}:{port}; enter PIN {pin} on the host");
-    let out = host::pair(&id, host, port, pin, name).map_err(|e| err_json(&e))?;
+    let cancel = Cancel::new();
+    if timeout > 0.0 {
+        let c = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs_f64(timeout));
+            c.cancel();
+        });
+    }
+    let out = host::pair_cancellable(&id, host, port, pin, name, &cancel).map_err(|e| err_json(&e))?;
     let fp = hex_encode(&out.server_fingerprint);
     fs::write(host_file(&dir, host, port), format!("{fp}\n")).map_err(|e| format!("write fingerprint: {e}"))?;
+    fs::write(host_pem_file(&dir, host, port), out.server_cert_pem()).map_err(|e| format!("write host PEM: {e}"))?;
     Ok(format!(
         "{{\"ok\":true,\"server_fingerprint\":{},\"https_port\":{},\"identity_ms\":{},\"pair_ms\":{},\"identity_dir\":{}}}",
         json_str(&fp),

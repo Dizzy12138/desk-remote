@@ -6,11 +6,12 @@
  * ABI version: see ds_abi_version() / DS_ABI_VERSION. Check it at startup.
  *
  * MEMORY OWNERSHIP
- *   - ds_identity* and ds_session* are opaque handles owned by the caller once returned.
- *     Release them with ds_identity_free() / ds_session_free() exactly once.
- *     A session keeps its own reference to the identity; the identity may be freed after
- *     ds_session_start() returns.
+ *   - ds_identity*, ds_session* and ds_pair_op* are opaque handles owned by the caller once
+ *     returned. Release them with ds_identity_free() / ds_session_free() / ds_pair_free()
+ *     exactly once. Sessions and pairing operations keep their own reference to the identity;
+ *     the identity may be freed after ds_session_start() / ds_pair_begin() returns.
  *   - ds_buffer contents returned by the core are owned by the caller: ds_buffer_free().
+ *     This includes ds_pair_result.server_cert_pem after a successful ds_pair_wait().
  *   - Pointers passed in (strings, byte ranges, config, callbacks) are only read during the
  *     call; the core copies what it keeps.
  *   - Pointers passed to callbacks (ds_video_au.data, messages, event/stats structs) are
@@ -20,16 +21,23 @@
  *
  * THREADING
  *   - Every function is thread-safe and may be called from any thread.
- *   - ds_pair() blocks (up to ~5 minutes while the operator enters the PIN): call it off the
- *     UI thread. ds_session_start() returns immediately; ds_session_stop() blocks for up to
- *     a few hundred ms (longer with quit_app, which also calls /cancel on the host).
+ *   - Pairing: ds_pair_begin() returns at once and pairs on a core thread. ds_pair_wait(op,
+ *     timeout_ms, ...) blocks for at most timeout_ms (0 polls) and returns DS_ERR_PENDING while
+ *     the pairing runs (up to ~5 minutes while the operator enters the PIN).
+ *     ds_pair_cancel() never blocks and makes waiters return DS_ERR_CANCELLED at once.
+ *     ds_pair_wait/ds_pair_cancel may race each other from different threads; ds_pair_free
+ *     must not race with them. The legacy ds_pair() blocks; call it off the UI thread.
+ *   - ds_session_start() returns immediately; ds_session_stop() blocks for up to a few
+ *     hundred ms (longer with quit_app, which also calls /cancel on the host).
+ *     ds_session_get_stats(), ds_session_request_idr(), ds_session_report_decode_failure()
+ *     and ds_clock_now_ns() never block.
  *   - Callbacks run on core threads, never on the caller's thread:
  *       on_video_au                          -> video receive thread (one AU at a time, in order)
  *       on_stage(FIRST_PACKET, FIRST_AU)     -> video receive thread
  *       on_stage(others), on_stats, on_terminated -> session thread
  *     Callbacks must not block (hand the AU to the decoder queue and return). They may call
- *     ds_session_request_idr() and ds_session_stop() (which then only signals the stop), but
- *     never ds_session_free().
+ *     ds_session_request_idr(), ds_session_report_decode_failure(), ds_session_get_stats()
+ *     and ds_session_stop() (which then only signals the stop), but never ds_session_free().
  *   - on_terminated is invoked exactly once per session, after which no other callback runs.
  *
  * ERRORS
@@ -37,9 +45,28 @@
  *     message for the last failure on the calling thread; map ds_status to localized text in
  *     the platform layer.
  *
- * VERSIONING
- *   - Structs passed in begin with `size`; set it to sizeof(struct). Later ABI versions only
- *     append fields, so older binaries keep working.
+ * TIMESTAMPS
+ *   - ds_clock_now_ns() is the core's monotonic clock (ns from a process-wide epoch).
+ *     ds_stage_event.at_ns, ds_video_au.received_ns and ds_stats.start_ns use the same clock;
+ *     the *_us fields count from ds_session_start().
+ *
+ * VERSIONING (forward compatibility of `size` fields)
+ *   - Every struct begins with `uint32_t size`. ABI versions only append fields; a struct of a
+ *     later version starts with the exact layout of every earlier one. Fields added after v1
+ *     are documented with "(v2)"; structs introduced in v2 say so in their description.
+ *   - Structs you pass in (ds_session_config, ds_callbacks, ds_pair_params): set
+ *     size = sizeof(struct). The library reads only the prefix it knows (whole fields of the
+ *     versions it implements); fields your header lacks take their documented defaults, extra
+ *     bytes are ignored. size < the v1 layout -> DS_ERR_INVALID_ARGUMENT.
+ *   - Structs you receive (ds_stats from ds_session_get_stats, ds_pair_result): set
+ *     size = sizeof(struct) before the call. The library writes only whole known fields within
+ *     that size and stores the number of bytes written back into size. size < v1 ->
+ *     DS_ERR_INVALID_ARGUMENT.
+ *   - Structs passed to callbacks (ds_video_au, ds_stage_event, ds_stats): size is the
+ *     library's sizeof; read a field only if offsetof(field) + sizeof(field) <= size.
+ *   - ds_abi_version() returns the library's version (DS_ABI_VERSION in this header). A caller
+ *     built against version N works with a library of version >= N; check
+ *     ds_abi_version() >= DS_ABI_VERSION at startup.
  */
 
 #ifndef DESK_STREAM_H
@@ -49,9 +76,17 @@
 #include <stdint.h>
 
 /**
- * ABI version. Bumped on any incompatible change; appending struct fields is compatible.
+ * ABI version of this header. History: 1 = phase 0; 2 = cancellable pairing (`ds_pair_begin`
+ * …), PEM pinning, `ds_session_get_stats`, `ds_session_report_decode_failure`,
+ * `ds_clock_now_ns`, appended clock fields, and the struct versioning rule. v2 accepts v1
+ * callers unchanged.
  */
-#define DS_ABI_VERSION 1
+#define DS_ABI_VERSION 2
+
+/**
+ * `ds_pair_wait` timeout meaning "wait until the pairing finishes".
+ */
+#define DS_WAIT_FOREVER UINT32_MAX
 
 /**
  * `ds_session_config.flags`: also play audio on the host.
@@ -91,6 +126,10 @@ typedef enum ds_status {
   DS_ERR_TERMINATED = 16,
   DS_ERR_INTERNAL = 17,
   DS_ERR_CANCELLED = 18,
+  /**
+   * `ds_pair_wait`: the operation is still running; wait again (v2).
+   */
+  DS_ERR_PENDING = 19,
 } ds_status;
 
 /**
@@ -169,6 +208,11 @@ typedef enum ds_termination {
 typedef struct ds_identity ds_identity;
 
 /**
+ * Opaque pairing operation (`ds_pair_begin`).
+ */
+typedef struct ds_pair_op ds_pair_op;
+
+/**
  * Opaque running session.
  */
 typedef struct ds_session ds_session;
@@ -180,6 +224,50 @@ typedef struct ds_buffer {
   uint8_t *data;
   size_t len;
 } ds_buffer;
+
+/**
+ * Pairing parameters (v2). Set `size = sizeof(ds_pair_params)`.
+ */
+typedef struct ds_pair_params {
+  uint32_t size;
+  /**
+   * Host address, NUL-terminated UTF-8.
+   */
+  const char *host;
+  /**
+   * nvhttp base port (0 → 47989).
+   */
+  uint16_t http_port;
+  /**
+   * The 4-digit PIN, NUL-terminated. The caller chooses it and has the host operator (or the
+   * host's agent) enter it.
+   */
+  const char *pin;
+  /**
+   * Name the host shows for this client, NUL-terminated (1..128 bytes).
+   */
+  const char *device_name;
+} ds_pair_params;
+
+/**
+ * Pairing result (v2). Set `size = sizeof(ds_pair_result)` before `ds_pair_wait`.
+ */
+typedef struct ds_pair_result {
+  uint32_t size;
+  /**
+   * SHA-256 of the host certificate DER. Persist it per host.
+   */
+  uint8_t server_fingerprint[32];
+  /**
+   * HTTPS port reported by the host.
+   */
+  uint16_t https_port;
+  /**
+   * The host certificate as PEM. Owned by the caller: release with `ds_buffer_free`. Each
+   * successful `ds_pair_wait` returns a fresh copy.
+   */
+  struct ds_buffer server_cert_pem;
+} ds_pair_result;
 
 /**
  * Session parameters. Set `size = sizeof(ds_session_config)`.
@@ -199,7 +287,8 @@ typedef struct ds_session_config {
    */
   uint16_t https_port;
   /**
-   * Pinned host certificate SHA-256 from `ds_pair` (32 bytes).
+   * Pinned host certificate SHA-256 from pairing (32 bytes). All zero = not given; then
+   * `server_cert_pem` (v2) must be set.
    */
   uint8_t server_fingerprint[32];
   /**
@@ -223,6 +312,15 @@ typedef struct ds_session_config {
    * `DS_FLAG_*` bits.
    */
   uint32_t flags;
+  /**
+   * (v2) Pinned host certificate as PEM (from `ds_pair_result.server_cert_pem`), or NULL. When
+   * both this and `server_fingerprint` are set they must agree. Default (v1 callers): NULL.
+   */
+  const uint8_t *server_cert_pem;
+  /**
+   * (v2) Length of `server_cert_pem` in bytes.
+   */
+  size_t server_cert_pem_len;
 } ds_session_config;
 
 /**
@@ -257,6 +355,10 @@ typedef struct ds_video_au {
    */
   const uint8_t *data;
   size_t len;
+  /**
+   * (v2) When the AU completed on the `ds_clock_now_ns()` clock.
+   */
+  uint64_t received_ns;
 } ds_video_au;
 
 /**
@@ -269,6 +371,10 @@ typedef struct ds_stage_event {
    * µs since `ds_session_start` (monotonic).
    */
   uint64_t elapsed_us;
+  /**
+   * (v2) When the stage was reached on the `ds_clock_now_ns()` clock.
+   */
+  uint64_t at_ns;
 } ds_stage_event;
 
 /**
@@ -292,6 +398,14 @@ typedef struct ds_stats {
   double fps;
   double bitrate_kbps;
   uint32_t rtt_ms;
+  /**
+   * (v2) Session start on the `ds_clock_now_ns()` clock.
+   */
+  uint64_t start_ns;
+  /**
+   * (v2) Calls to `ds_session_report_decode_failure`.
+   */
+  uint64_t decode_failures;
 } ds_stats;
 
 /**
@@ -383,9 +497,16 @@ enum ds_status ds_identity_export_pem(const struct ds_identity *id,
 void ds_identity_free(struct ds_identity *id);
 
 /**
- * PIN pairing ([01 §3]). Blocks until the operator enters `pin` on the host (up to ~5 min)
- * and the handshake completes. On success writes the host certificate's SHA-256 to
- * `out_fingerprint` (32 bytes); persist it and pass it to `ds_session_start`.
+ * Monotonic clock of the core, in nanoseconds from an arbitrary process-wide epoch. The same
+ * clock stamps `ds_stage_event.at_ns`, `ds_video_au.received_ns` and `ds_stats.start_ns`, so the
+ * platform layer can measure e.g. AU-completion-to-display latency.
+ */
+uint64_t ds_clock_now_ns(void);
+
+/**
+ * Blocking PIN pairing (v1). Prefer `ds_pair_begin` (cancellable, returns the PEM too).
+ * Blocks until the operator enters `pin` on the host (up to ~5 min) and the handshake
+ * completes. On success writes the host certificate's SHA-256 to `out_fingerprint` (32 bytes).
  *
  * # Safety
  * Strings must be NUL-terminated; `out_fingerprint` must point to 32 writable bytes.
@@ -396,6 +517,54 @@ enum ds_status ds_pair(const struct ds_identity *id,
                        const char *pin,
                        const char *device_name,
                        uint8_t *out_fingerprint);
+
+/**
+ * Starts PIN pairing on a core thread and returns at once with an operation handle in `*out`.
+ * The caller chose `params->pin` and arranges for it to be entered on the host. Then call
+ * `ds_pair_wait` (from any thread) until it stops returning `DS_ERR_PENDING`, optionally
+ * `ds_pair_cancel`, and finally `ds_pair_free`.
+ *
+ * # Safety
+ * `id` must be a live identity (it may be freed after this returns); `params` must point to a
+ * `ds_pair_params` with valid NUL-terminated strings; `out` must be writable.
+ */
+enum ds_status ds_pair_begin(const struct ds_identity *id,
+                             const struct ds_pair_params *params,
+                             struct ds_pair_op **out);
+
+/**
+ * Waits up to `timeout_ms` (0 = just poll, `DS_WAIT_FOREVER` = until done) for the pairing to
+ * finish. Returns `DS_ERR_PENDING` if it is still running, otherwise its final status, which
+ * stays the same on later calls: `DS_OK` (then `*out` is filled if `out` is not NULL; set
+ * `out->size` first and free `out->server_cert_pem`), `DS_ERR_CANCELLED` after `ds_pair_cancel`,
+ * or the failure (e.g. `DS_ERR_PAIRING_REJECTED` for a wrong PIN, `DS_ERR_TIMEOUT` when nobody
+ * entered the PIN within ~5 min). May be called from several threads at once.
+ *
+ * # Safety
+ * `op` must be a live operation handle; `out` NULL or a writable `ds_pair_result`.
+ */
+enum ds_status ds_pair_wait(struct ds_pair_op *op, uint32_t timeout_ms, struct ds_pair_result *out);
+
+/**
+ * Cancels a running pairing. The operation completes at once with `DS_ERR_CANCELLED` (waiters
+ * wake up), and the core thread's network I/O, including the 5-minute long poll, is
+ * interrupted so it exits shortly. No effect once the pairing has finished. Never blocks. The
+ * host may keep its pending PIN request until it expires or the operator dismisses it.
+ *
+ * # Safety
+ * `op` must be a live operation handle.
+ */
+enum ds_status ds_pair_cancel(struct ds_pair_op *op);
+
+/**
+ * Releases a pairing operation, cancelling it if still running. Does not wait for the core
+ * thread (it exits on its own shortly after). NULL is ignored. Must not race with
+ * `ds_pair_wait`/`ds_pair_cancel` on the same handle.
+ *
+ * # Safety
+ * `op` must be NULL or a handle from `ds_pair_begin`, freed once.
+ */
+void ds_pair_free(struct ds_pair_op *op);
 
 /**
  * Starts streaming. Returns at once; progress arrives through `callbacks`. On success
@@ -409,6 +578,29 @@ enum ds_status ds_session_start(const struct ds_identity *id,
                                 const struct ds_session_config *config,
                                 const struct ds_callbacks *callbacks,
                                 struct ds_session **out);
+
+/**
+ * Copies a statistics snapshot into `*out` (set `out->size` first; see the versioning rule).
+ * Counters are live; `fps`/`bitrate_kbps` cover the last one-second interval. Works during
+ * setup (zeros) and after the session ended (final values).
+ *
+ * # Safety
+ * `s` must be a live session handle; `out` a writable `ds_stats`.
+ */
+enum ds_status ds_session_get_stats(const struct ds_session *s, struct ds_stats *out);
+
+/**
+ * Tells the core that the platform decoder failed on `frame_index` (`ds_video_au.frame_index`
+ * of the failing or first undecodable AU; pass the last delivered index if unknown). The core's
+ * loss-recovery policy then asks the host for a reference-frame invalidation or an IDR and
+ * withholds AUs until a decodable one arrives (`is_idr`, or a recovery frame after RFI), so the
+ * next AU delivered is safe to decode after flushing the decoder. Never blocks. Safe to call
+ * from `on_video_au`.
+ *
+ * # Safety
+ * `s` must be a live session handle.
+ */
+enum ds_status ds_session_report_decode_failure(struct ds_session *s, uint32_t frame_index);
 
 /**
  * Asks the host for an IDR frame (e.g. after a decoder error).

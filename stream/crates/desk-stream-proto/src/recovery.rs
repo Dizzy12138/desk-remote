@@ -45,12 +45,50 @@ pub struct Recovery {
     /// Minimum spacing between repeated IDR requests.
     pub idr_retry_ms: u64,
     dropped: u64,
+    /// Last frame handed to the decoder.
+    last_delivered: Option<u32>,
 }
+
+/// A decoder failure further back than this many frames is answered with an IDR, not an RFI.
+pub const MAX_RFI_SPAN: u32 = 120;
 
 impl Recovery {
     /// `rfi_supported`: DESCRIBE advertised `refPicInvalidation`.
     pub fn new(rfi_supported: bool) -> Self {
-        Self { rfi_supported, state: State::Start, fallback_ms: 1000, idr_retry_ms: 1000, dropped: 0 }
+        Self {
+            rfi_supported,
+            state: State::Start,
+            fallback_ms: 1000,
+            idr_retry_ms: 1000,
+            dropped: 0,
+            last_delivered: None,
+        }
+    }
+
+    /// The decoder failed on `frame_index` (reported by the platform layer). Every frame from
+    /// it up to the last one delivered may be corrupt, so this is handled like the loss of that
+    /// range: an RFI when supported and the range is short, otherwise an IDR. Frames are withheld
+    /// until the recovery frame arrives.
+    pub fn on_decode_failure(&mut self, frame_index: u32, now_ms: u64) -> Option<Action> {
+        let Some(last) = self.last_delivered else {
+            // Nothing was delivered yet (or the index is meaningless): only an IDR helps.
+            return self.force_idr(frame_index, now_ms);
+        };
+        let behind = last.wrapping_sub(frame_index);
+        // A failure "ahead" of the last delivered frame cannot be; treat the index as unknown.
+        if behind as i32 >= 0 && behind <= MAX_RFI_SPAN {
+            self.on_frames_lost(frame_index, last, now_ms)
+        } else {
+            self.force_idr(last, now_ms)
+        }
+    }
+
+    fn force_idr(&mut self, last_lost: u32, now_ms: u64) -> Option<Action> {
+        if let State::Recovering { rfi: false, .. } = self.state {
+            return None; // an IDR request is already pending (and retried by `poll`)
+        }
+        self.state = State::Recovering { last_lost, since_ms: now_ms, rfi: false, idr_sent_ms: Some(now_ms) };
+        Some(Action::RequestIdr)
     }
 
     /// Frames withheld from the decoder so far.
@@ -91,6 +129,14 @@ impl Recovery {
 
     /// A complete frame arrived. Returns whether it may be decoded, and maybe an action.
     pub fn on_frame(&mut self, frame_index: u32, ftype: u8, now_ms: u64) -> (bool, Option<Action>) {
+        let r = self.classify(frame_index, ftype, now_ms);
+        if r.0 {
+            self.last_delivered = Some(frame_index);
+        }
+        r
+    }
+
+    fn classify(&mut self, frame_index: u32, ftype: u8, now_ms: u64) -> (bool, Option<Action>) {
         match self.state {
             State::Healthy => (true, None),
             State::Start => {
@@ -177,5 +223,44 @@ mod tests {
         assert_eq!(r.poll(1199), None);
         assert_eq!(r.poll(1200), Some(Action::RequestIdr));
         assert!(r.on_frame(30, frame_type::IDR, 1300).0);
+    }
+
+    #[test]
+    fn decode_failure_before_any_frame_requests_idr_once() {
+        let mut r = Recovery::new(true);
+        assert_eq!(r.on_decode_failure(0, 0), Some(Action::RequestIdr));
+        assert_eq!(r.on_decode_failure(0, 10), None);
+        assert_eq!(r.poll(1000), Some(Action::RequestIdr));
+        assert!(r.on_frame(3, frame_type::IDR, 1100).0);
+    }
+
+    #[test]
+    fn decode_failure_with_rfi_invalidates_up_to_last_delivered() {
+        let mut r = Recovery::new(true);
+        for (i, t) in [(1, frame_type::IDR), (2, frame_type::P), (3, frame_type::P), (4, frame_type::P)] {
+            assert!(r.on_frame(i, t, 0).0);
+        }
+        assert_eq!(r.on_decode_failure(2, 50), Some(Action::InvalidateRefFrames { first: 2, last: 4 }));
+        // P-frames are withheld until a type-5 frame newer than 4.
+        assert!(!r.on_frame(5, frame_type::P, 60).0);
+        assert!(r.on_frame(6, frame_type::AFTER_RFI, 70).0);
+        assert!(!r.is_recovering());
+    }
+
+    #[test]
+    fn decode_failure_without_rfi_or_far_back_requests_idr() {
+        let mut r = Recovery::new(false);
+        assert!(r.on_frame(10, frame_type::IDR, 0).0);
+        assert_eq!(r.on_decode_failure(10, 5), Some(Action::RequestIdr));
+        assert!(!r.on_frame(11, frame_type::P, 6).0);
+        assert!(r.on_frame(12, frame_type::IDR, 7).0);
+
+        let mut r = Recovery::new(true);
+        assert!(r.on_frame(500, frame_type::IDR, 0).0);
+        // Too far back for an RFI, or "ahead" of the last delivered frame: IDR.
+        assert_eq!(r.on_decode_failure(500 - MAX_RFI_SPAN - 1, 5), Some(Action::RequestIdr));
+        let mut r = Recovery::new(true);
+        assert!(r.on_frame(500, frame_type::IDR, 0).0);
+        assert_eq!(r.on_decode_failure(501, 5), Some(Action::RequestIdr));
     }
 }

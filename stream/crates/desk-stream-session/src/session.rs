@@ -1,9 +1,9 @@
 //! Session orchestration: launch → RTSP → control + video threads → teardown.
 
 use std::net::{SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -14,6 +14,7 @@ use desk_stream_proto::{Error, ErrorCode, Result};
 use ring::rand::{SecureRandom, SystemRandom};
 use rusty_enet as enet;
 
+use crate::clock;
 use crate::events::{Handler, SessionConfig, Stage, StageEvent, Stats, Termination};
 use crate::host::HostClient;
 use crate::io_err;
@@ -44,12 +45,23 @@ pub enum Command {
 #[derive(Debug)]
 pub struct Shared {
     start: Instant,
+    start_ns: u64,
     stages: AtomicU8,
 }
 
 impl Shared {
     fn new(start: Instant) -> Self {
-        Self { start, stages: AtomicU8::new(0) }
+        Self { start, start_ns: clock::to_ns(start), stages: AtomicU8::new(0) }
+    }
+
+    /// Session start on the core clock.
+    pub fn start_ns(&self) -> u64 {
+        self.start_ns
+    }
+
+    /// Converts a time since start to the core clock.
+    pub fn to_clock_ns(&self, since_start: Duration) -> u64 {
+        self.start_ns.saturating_add(u64::try_from(since_start.as_nanos()).unwrap_or(u64::MAX))
     }
 
     /// Monotonic time since start.
@@ -66,8 +78,70 @@ impl Shared {
     pub fn stage(&self, handler: &dyn Handler, stage: Stage) {
         let bit = 1u8 << ((stage as u8) & 7);
         if self.stages.fetch_or(bit, Ordering::AcqRel) & bit == 0 {
-            handler.on_stage(StageEvent { stage, elapsed: self.elapsed() });
+            let elapsed = self.elapsed();
+            handler.on_stage(StageEvent { stage, elapsed, at_ns: self.to_clock_ns(elapsed) });
         }
+    }
+}
+
+/// Live counters readable at any time ([`Session::stats`]).
+#[derive(Debug, Default)]
+pub struct Live {
+    /// Video thread counters, set once streaming starts.
+    video: OnceLock<Arc<VideoCounters>>,
+    idr_requests: AtomicU64,
+    rfi_requests: AtomicU64,
+    audio_packets: AtomicU64,
+    rtt_ms: AtomicU32,
+    /// Rates of the last stats interval (`f64` bits).
+    fps_bits: AtomicU64,
+    kbps_bits: AtomicU64,
+    decode_failures: AtomicU64,
+}
+
+impl Live {
+    fn stats(&self, shared: &Shared) -> Stats {
+        let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let mut s = Stats {
+            elapsed: shared.elapsed(),
+            idr_requests: ld(&self.idr_requests),
+            rfi_requests: ld(&self.rfi_requests),
+            audio_packets: ld(&self.audio_packets),
+            fps: f64::from_bits(ld(&self.fps_bits)),
+            bitrate_kbps: f64::from_bits(ld(&self.kbps_bits)),
+            rtt_ms: self.rtt_ms.load(Ordering::Relaxed),
+            start_ns: shared.start_ns(),
+            decode_failures: ld(&self.decode_failures),
+            ..Stats::default()
+        };
+        if let Some(vc) = self.video.get() {
+            let frames = ld(&vc.frames);
+            let dropped = ld(&vc.frames_dropped);
+            s.packets_received = ld(&vc.packets);
+            s.packets_invalid = ld(&vc.invalid);
+            s.packets_recovered = ld(&vc.recovered);
+            s.packets_lost = ld(&vc.missing);
+            s.frames_delivered = frames.saturating_sub(dropped);
+            s.frames_lost = ld(&vc.frames_lost);
+            s.frames_dropped = dropped;
+            s.au_bytes = ld(&vc.au_bytes);
+            s.video_bytes = ld(&vc.video_bytes);
+        }
+        s
+    }
+}
+
+/// Reads a session's statistics independently of the [`Session`] value.
+#[derive(Debug, Clone)]
+pub struct StatsSource {
+    shared: Arc<Shared>,
+    live: Arc<Live>,
+}
+
+impl StatsSource {
+    /// Same as [`Session::stats`].
+    pub fn stats(&self) -> Stats {
+        self.live.stats(&self.shared)
     }
 }
 
@@ -75,24 +149,31 @@ impl Shared {
 #[derive(Debug)]
 pub struct Session {
     commands: Sender<Command>,
+    decode_failures: Sender<u32>,
     thread: Option<JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
+    shared: Arc<Shared>,
+    live: Arc<Live>,
 }
 
 impl Session {
     /// Starts a session. Returns at once; progress arrives through `handler`.
     pub fn start(config: SessionConfig, handler: Arc<dyn Handler>) -> Result<Self> {
         validate(&config)?;
+        let _ = clock::epoch(); // fix the clock's epoch no later than the session start
         let start = Instant::now();
         let (tx, rx) = mpsc::channel();
+        let (decode_tx, decode_rx) = mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Shared::new(start));
+        let live = Arc::new(Live::default());
         let ctx = Ctx {
-            shared: Arc::new(Shared::new(start)),
+            shared: Arc::clone(&shared),
             handler,
             commands_tx: tx.clone(),
             stop_flag: Arc::clone(&stop_flag),
-            idr_requests: AtomicU64::new(0),
-            rfi_requests: AtomicU64::new(0),
+            live: Arc::clone(&live),
+            decode_failures: Mutex::new(Some(decode_rx)),
         };
         let thread = std::thread::Builder::new()
             .name("desk-stream-session".into())
@@ -102,12 +183,30 @@ impl Session {
                 ctx.handler.on_terminated(&reason);
             })
             .map_err(|e| io_err(&e, "spawn session thread"))?;
-        Ok(Self { commands: tx, thread: Some(thread), stop_flag })
+        Ok(Self { commands: tx, decode_failures: decode_tx, thread: Some(thread), stop_flag, shared, live })
     }
 
     /// Asks the host for an IDR frame.
     pub fn request_idr(&self) {
         let _ = self.commands.send(Command::RequestIdr);
+    }
+
+    /// The platform decoder failed on `frame_index`. The video thread feeds it to the loss
+    /// recovery policy, which sends an RFI or an IDR request and withholds frames until the
+    /// stream is decodable again.
+    pub fn report_decode_failure(&self, frame_index: u32) {
+        self.live.decode_failures.fetch_add(1, Ordering::Relaxed);
+        let _ = self.decode_failures.send(frame_index);
+    }
+
+    /// A statistics snapshot: counters are live, rates cover the last one-second interval.
+    pub fn stats(&self) -> Stats {
+        self.live.stats(&self.shared)
+    }
+
+    /// A handle that keeps reading this session's statistics, also after it stopped.
+    pub fn stats_source(&self) -> StatsSource {
+        StatsSource { shared: Arc::clone(&self.shared), live: Arc::clone(&self.live) }
     }
 
     /// Stops the session and waits for its threads (at most a few hundred ms, plus `/cancel`
@@ -163,8 +262,9 @@ struct Ctx {
     handler: Arc<dyn Handler>,
     commands_tx: Sender<Command>,
     stop_flag: Arc<AtomicBool>,
-    idr_requests: AtomicU64,
-    rfi_requests: AtomicU64,
+    live: Arc<Live>,
+    /// Handed to the video thread when streaming starts.
+    decode_failures: Mutex<Option<Receiver<u32>>>,
 }
 
 impl Ctx {
@@ -391,7 +491,14 @@ fn stream(
 ) -> Result<Termination> {
     let ip = n.rtsp_host.ip();
     let video_counters = Arc::new(VideoCounters::default());
+    let _ = ctx.live.video.set(Arc::clone(&video_counters));
     let video_stop = Arc::new(AtomicBool::new(false));
+    let decode_failures = ctx
+        .decode_failures
+        .lock()
+        .ok()
+        .and_then(|mut g| g.take())
+        .ok_or_else(|| Error::new(ErrorCode::Internal, "decode failure channel"))?;
     let video_key = (n.describe.encryption_supported & rtsp::encryption::VIDEO != 0).then_some(n.rikey);
     let video_thread = video::spawn(
         VideoParams {
@@ -407,6 +514,7 @@ fn stream(
         Arc::clone(&ctx.shared),
         Arc::clone(&video_counters),
         ctx.commands_tx.clone(),
+        decode_failures,
         Arc::clone(&video_stop),
     )?;
     let result = control_loop(
@@ -525,11 +633,11 @@ fn control_loop(
             }
             Ok(Command::RequestIdr) if connected => {
                 link.send(&ClientMessage::RequestIdr)?;
-                ctx.idr_requests.fetch_add(1, Ordering::Relaxed);
+                ctx.live.idr_requests.fetch_add(1, Ordering::Relaxed);
             }
             Ok(Command::InvalidateRefFrames { first, last }) if connected => {
                 link.send(&ClientMessage::InvalidateRefFrames { first: i64::from(first), last: i64::from(last) })?;
-                ctx.rfi_requests.fetch_add(1, Ordering::Relaxed);
+                ctx.live.rfi_requests.fetch_add(1, Ordering::Relaxed);
             }
             Ok(_) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
@@ -557,6 +665,7 @@ fn control_loop(
                 audio_packets += 1;
             }
         }
+        ctx.live.audio_packets.store(audio_packets, Ordering::Relaxed);
         // Video watchdog.
         let last_pkt = vc.last_packet_ms.load(Ordering::Relaxed);
         let now_ms = ctx.shared.elapsed_ms();
@@ -568,7 +677,7 @@ fn control_loop(
         if last_stats.elapsed() >= STATS_PERIOD {
             last_stats = Instant::now();
             last_rtt = link.host.get_peer(link.peer).map_or(0, |p| p.round_trip_time().as_millis() as u32);
-            let s = snapshot(ctx, vc, audio_packets, last_rtt, &mut prev);
+            let s = snapshot(ctx, vc, last_rtt, &mut prev);
             handler.on_stats(&s);
         }
     }
@@ -584,36 +693,21 @@ fn control_loop(
         }
     }
     // (The peer resets its RTT to the ENet default on disconnect; report the last live value.)
-    handler.on_stats(&snapshot(ctx, vc, audio_packets, last_rtt, &mut prev));
+    handler.on_stats(&snapshot(ctx, vc, last_rtt, &mut prev));
     Ok(termination)
 }
 
-fn snapshot(ctx: &Ctx, vc: &VideoCounters, audio_packets: u64, rtt_ms: u32, prev: &mut (u64, u64, Instant)) -> Stats {
+/// Updates the interval rates and RTT in [`Live`] and returns the full snapshot.
+fn snapshot(ctx: &Ctx, vc: &VideoCounters, rtt_ms: u32, prev: &mut (u64, u64, Instant)) -> Stats {
     let ld = |a: &AtomicU64| a.load(Ordering::Relaxed);
-    let frames = ld(&vc.frames);
-    let dropped = ld(&vc.frames_dropped);
-    let delivered = frames.saturating_sub(dropped);
+    let delivered = ld(&vc.frames).saturating_sub(ld(&vc.frames_dropped));
     let bytes = ld(&vc.video_bytes);
     let dt = prev.2.elapsed().as_secs_f64().max(1e-3);
     let fps = delivered.saturating_sub(prev.0) as f64 / dt;
     let kbps = bytes.saturating_sub(prev.1) as f64 * 8.0 / 1000.0 / dt;
     *prev = (delivered, bytes, Instant::now());
-    Stats {
-        elapsed: ctx.shared.elapsed(),
-        packets_received: ld(&vc.packets),
-        packets_invalid: ld(&vc.invalid),
-        packets_recovered: ld(&vc.recovered),
-        packets_lost: ld(&vc.missing),
-        frames_delivered: delivered,
-        frames_lost: ld(&vc.frames_lost),
-        frames_dropped: dropped,
-        idr_requests: ctx.idr_requests.load(Ordering::Relaxed),
-        rfi_requests: ctx.rfi_requests.load(Ordering::Relaxed),
-        au_bytes: ld(&vc.au_bytes),
-        video_bytes: bytes,
-        audio_packets,
-        fps,
-        bitrate_kbps: kbps,
-        rtt_ms,
-    }
+    ctx.live.fps_bits.store(fps.to_bits(), Ordering::Relaxed);
+    ctx.live.kbps_bits.store(kbps.to_bits(), Ordering::Relaxed);
+    ctx.live.rtt_ms.store(rtt_ms, Ordering::Relaxed);
+    ctx.live.stats(&ctx.shared)
 }

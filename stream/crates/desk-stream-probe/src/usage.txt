@@ -2,12 +2,15 @@ desk-stream-probe: pair with a Sunshine host and stream video to a file
 
 USAGE:
   desk-stream-probe pair       --host H [--port 47989] --pin NNNN [--identity-dir DIR] [--name NAME]
+                               [--timeout SECS]
   desk-stream-probe serverinfo --host H [--port 47989] [--identity-dir DIR]
   desk-stream-probe stream     --host H [--port 47989] [--identity-dir DIR] --out FILE
                                [--seconds 10] [--width 1280] [--height 720] [--fps 60]
                                [--bitrate 10000] [--codec h264|hevc|av1] [--app-id ID] [--quit-app]
 
-The identity (client-cert.pem, client-key.pem) and the pinned host fingerprint
-(host-<host>-<port>.fingerprint) live in --identity-dir (default ./.desk-stream).
+The identity (client-cert.pem, client-key.pem), the pinned host fingerprint
+(host-<host>-<port>.fingerprint) and the host certificate (host-<host>-<port>.pem)
+live in --identity-dir (default ./.desk-stream). `pair --timeout` cancels the
+pairing after SECS seconds (exit code 1, error name "cancelled").
 `stream` counts --seconds from the first access unit and writes the raw elementary
 stream (Annex-B for H.264/HEVC). Results are printed to stdout as JSON.
