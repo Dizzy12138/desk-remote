@@ -38,7 +38,10 @@ struct PermissionHelp: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if reason == "capture" && !HostCapability.canHost {
+            if RTCBuild.enabled {
+                Text("请确认已安装完整的 Desk Remote 2.0，并检查屏幕录制权限。")
+                Button("打开录屏设置") { HostPermissions.open("Privacy_ScreenCapture") }
+            } else if reason == "capture" && !HostCapability.canHost {
                 Text(HostCapability.unsupportedHostMessage)
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             } else if reason == "capture-permission" || reason == "accessibility-permission" {
@@ -161,7 +164,7 @@ struct SupportView: View {
             ("控制账号", model.settings == nil ? "未登录" : (model.monitorError == nil ? "已登录" : "无法获取设备")),
             ("本机登记", registration), ("直连组件", network),
             ("版本检查", model.versionCheckFailed ? "协调服务不可达或响应异常" : (model.updateStatus == nil ? "暂无结果" : "已检查")),
-            ("串流组件", MacTools.application("Moonlight") == nil || MacTools.application("Sunshine") == nil ? "需要检查安装" :
+            ("串流组件", RTCBuild.enabled ? (FileManager.default.isExecutableFile(atPath: RTCBuild.executable.path) ? "WebRTC · H.264" : "需要重新安装") : MacTools.application("Moonlight") == nil || MacTools.application("Sunshine") == nil ? "需要检查安装" :
                 (HostCapability.canHost ? "已安装" : "已安装（Intel 机型仅可控制其他设备）")),
             ("接收检测", !monitor.receiving || monitor.localDevice == nil ? "未检测" : (issue ?? "未报告异常")),
             ("当前会话", model.activeLease == nil ? "未发起连接" : model.videoState.label)
@@ -174,7 +177,10 @@ struct SupportView: View {
         guard !checking && !monitor.maintaining else { return }
         checking = true
         defer { checking = false }
-        do { try await ManagedNetwork.requireDirectComponents(); network = "仅直连，服务可用" }
+        do {
+            if RTCBuild.enabled { network = "WebRTC · 仅 UDP 直连" }
+            else { try await ManagedNetwork.requireDirectComponents(); network = "仅直连，服务可用" }
+        }
         catch {
             network = error.localizedDescription.contains("尚未获准") ? "当前账户未获授权，请点「修复组件」" : "组件或服务未就绪"
         }
@@ -215,13 +221,17 @@ struct SupportView: View {
                     PermissionHelp(reason: reason, model: model, monitor: monitor)
                 }
             }
-            GroupBox {
-                NetworkCheckView(check: networkCheck).padding(6)
-            } label: {
-                Text("网络检测")
+            if RTCBuild.enabled {
+                Text("仅支持双方使用 2.0 建立视频直连。无法连接时请检查双方 UDP 网络或尝试切换热点。")
+            } else {
+                GroupBox {
+                    NetworkCheckView(check: networkCheck).padding(6)
+                } label: {
+                    Text("网络检测")
+                }
+                Text("两端需使用支持直连的版本。若无法建立点对点连接，请在两端分别运行网络检测，或更换网络重试。不会回退到中继。")
+                    .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            Text("两端需使用支持直连的版本。若无法建立点对点连接，请在两端分别运行网络检测，或更换网络重试。不会回退到中继。")
-                .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if let update = model.updateStatus, update.forceUpdate || update.updateAvailable {
                 if let url = model.updateDownloadURL { Link("下载 \(update.latestVersion) 更新", destination: url) }
                 else { Text("请联系管理员获取 Mac 版更新。") }

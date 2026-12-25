@@ -41,7 +41,7 @@ import Testing
     #expect(!ManagedNetwork.supportsDirectOnly(Data("{}".utf8)))
 }
 
-@Test func enrollmentOnlyReauthorizesThisDeployment() {
+@Test func enrollmentOnlyReauthorizesThisDeployment() throws {
     let tag = "tag:desk-host-test"
     #expect(ManagedNetwork.admission(backend: "NeedsLogin", tags: [tag], expected: tag) == .reauthorize)
     #expect(ManagedNetwork.admission(backend: "NeedsLogin", tags: [], expected: tag) == .enroll)
@@ -51,7 +51,14 @@ import Testing
     #expect(ManagedNetwork.admission(backend: "Starting", tags: [tag], expected: tag) == .wait)
     #expect(ManagedNetwork.admission(backend: "NeedsMachineAuth", tags: [], expected: tag) == .wait)
     let data = Data(#"{"ControlURL":"https://Mesh.example:443/"}"#.utf8)
+    #if DESK_RTC_LAB
+    #expect(!ManagedNetwork.sameOrigin(data, expected: "https://mesh.example"))
+    let lab = try JSONSerialization.data(withJSONObject: ["ControlURL": DeskAPI.defaultServer])
+    #expect(ManagedNetwork.sameOrigin(lab, expected: DeskAPI.defaultServer))
+    #expect(!ManagedNetwork.sameOrigin(data, expected: DeskAPI.defaultServer))
+    #else
     #expect(ManagedNetwork.sameOrigin(data, expected: "https://mesh.example"))
+    #endif
     for bad in ["http://mesh.example", "https://mesh.example:444", "https://other.example", "https://mesh.example/other"] {
         #expect(!ManagedNetwork.sameOrigin(data, expected: bad))
     }
@@ -101,7 +108,7 @@ import Testing
     let file = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
     try Data("test".utf8).write(to: file)
     defer { try? FileManager.default.removeItem(at: file) }
-    let api = try DeskAPI(server: "http://127.0.0.1:1")
+    let api = try DeskAPI(server: RTCBuild.lab ? DeskAPI.defaultServer : "http://127.0.0.1:1")
     let lease = UUID().uuidString
     for resumable in [true, false] {
         do {

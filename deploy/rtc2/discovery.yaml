@@ -1,0 +1,30 @@
+name: desk-rtc2-discovery
+services:
+  binding:
+    image: desk-rtc2-lab-coordinator:local
+    pull_policy: never
+    entrypoint: ["node", "/discovery.mjs"]
+    restart: unless-stopped
+    user: "100:101"
+    ports: ["10.0.6.12:28443:3478/udp"]
+    volumes: ["./discovery.mjs:/discovery.mjs:ro"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 96m
+    pids_limit: 32
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - |
+          const s = require('node:dgram').createSocket('udp4');
+          const q = Buffer.concat([Buffer.from('000100002112a442','hex'),require('node:crypto').randomBytes(12)]);
+          s.once('message', p => process.exit(p.length === 32 && p.readUInt32BE() === 0x0101000c && p.subarray(4,20).equals(q.subarray(4)) && p.readUInt32BE(20) === 0x00200008 && (p.readUInt16BE(26)^0x2112) === s.address().port ? 0 : 1));
+          s.connect(3478,'127.0.0.1',()=>s.send(q));
+          setTimeout(()=>process.exit(1),1500);
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 3s

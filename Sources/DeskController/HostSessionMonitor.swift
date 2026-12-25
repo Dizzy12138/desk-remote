@@ -171,6 +171,9 @@ final class HostSessionMonitor {
         guard hostServer != nil, upgradeError == nil else { return }
         if !agentChecked {
             do {
+                if RTCBuild.enabled, let hostServer {
+                    try await DeskAPI(server: hostServer).requireRTCServer()
+                }
                 try await HostAgentClient.upgradeExistingAgent()
                 try Task.checkCancellation()
                 agentChecked = true

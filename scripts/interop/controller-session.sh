@@ -27,7 +27,7 @@ flags=(-swift-version 6 -parse-as-library -target "$(uname -m)-apple-macosx14.0"
 swiftc "${flags[@]}" -module-name DeskCore -emit-module -emit-library -static \
     "$root"/Sources/DeskCore/*.swift -o libDeskCore.a
 swiftc "${flags[@]}" -I . -L . -lDeskCore \
-    "$root"/Sources/DeskController/{ControllerModel,HostAgentClient}.swift \
+    "$root"/Sources/DeskController/{ControllerModel,HostAgentClient,NativePlayer}.swift \
     "$root/scripts/interop/controller-session.swift" -o controller-test
 env -i PATH=/usr/bin:/bin HOME="$work" CFFIXED_USER_HOME="$work" TMPDIR="$work" \
     NO_PROXY=127.0.0.1,localhost python3 -I "$root/scripts/interop/controller-session.py" ./controller-test ${args[@]+"${args[@]}"}

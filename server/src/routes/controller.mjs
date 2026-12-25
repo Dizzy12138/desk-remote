@@ -20,7 +20,7 @@ const codeWindowMs = 15 * 60_000;
 const idParams = { type: 'object', required: ['id'], properties: { id: { type: 'string', pattern: uuidPattern } } };
 
 const deviceColumns = `
-  d.id, d.org_id, d.name, d.address, d.last_seen AS "lastSeen", d.ready, d.health_reason AS "healthReason",
+  d.id, d.org_id, d.name, d.address, d.rtc, d.last_seen AS "lastSeen", d.ready, d.health_reason AS "healthReason",
   d.unattended, d.displays, d.media, d.p2p_file_port AS "p2pFilePort"
 `;
 
@@ -52,17 +52,17 @@ export default async function controllerRoutes(app) {
       const controller = await controllerContext(app, request);
       const timestamp = now();
       const rows = await all(db, `
-        SELECT d.id, d.access_code AS code, d.name, d.address, d.last_seen AS "lastSeen", d.ready,
+        SELECT d.id, d.access_code AS code, d.name, d.address, d.rtc, d.last_seen AS "lastSeen", d.ready,
                d.health_reason AS "healthReason", d.unattended, d.displays, l.expires AS "leaseExpiry"
         FROM effective_assignments a JOIN devices d ON d.id = a.device_id LEFT JOIN leases l ON l.device_id = d.id
         WHERE a.controller_id = $1 AND d.org_id = $2 AND NOT d.disabled AND d.id <> a.controller_id
         ORDER BY lower(d.name), d.id
       `, [controller.id, controller.orgId]);
-      return rows.map(({ id, code, name, lastSeen, ready, address, healthReason, unattended, displays, leaseExpiry }) => {
-        const status = deviceStatus({ lastSeen, ready, address }, timestamp);
+      return rows.map(({ id, code, name, lastSeen, ready, address, rtc, healthReason, unattended, displays, leaseExpiry }) => {
+        const status = deviceStatus({ lastSeen, ready, address, rtc }, timestamp);
         const device = { lastSeen, address, healthReason };
         return {
-          id, code, name, lastSeen, networkReady: Boolean(address), status,
+          id, code, name, lastSeen, networkReady: Boolean(address || rtc), status,
           statusDetail: deviceStatusDetail(device, status), statusReason: deviceStatusReason(device, status),
           occupied: leaseExpiry !== null && leaseExpiry > timestamp,
           unattended: Boolean(unattended),
@@ -99,7 +99,7 @@ export default async function controllerRoutes(app) {
     return startSession(app, {
       controller,
       device,
-      method: 'assigned',
+      method: 'assigned', rtc: request.headers['x-desk-transport'] === 'rtc2',
       displayIndex: request.body?.displayIndex ?? 0,
       quality: request.body?.quality ?? 'auto',
       ip: request.ip,
@@ -124,7 +124,7 @@ export default async function controllerRoutes(app) {
   }, async request => {
     enforceMinClientVersion(app, request);
     const controller = await controllerContext(app, request);
-    if (!app.desk.network) throw issue(409, 'NETWORK_NOT_CONFIGURED', '设备码连接需要管理服务启用自动组网');
+    if (!app.desk.network && request.headers['x-desk-transport'] !== 'rtc2') throw issue(409, 'NETWORK_NOT_CONFIGURED', '设备码连接需要管理服务启用自动组网');
     const { code, password, passwordHash, displayIndex = 0, quality = 'auto' } = request.body;
     if (!passwordHash && !password) {
       throw issue(400, 'INVALID_REQUEST', '请输入 9 位设备码和有效的连接密码');
@@ -160,7 +160,7 @@ export default async function controllerRoutes(app) {
     }
     const method = assistance ? (external ? 'external-assistance' : 'assistance') : 'password';
     const target = assistance ? { ...device, password: device.assistancePassword } : device;
-    const result = await startSession(app, { controller, device: target, method, displayIndex, quality, ip: request.ip });
+    const result = await startSession(app, { controller, device: target, rtc: request.headers['x-desk-transport'] === 'rtc2', method, displayIndex, quality, ip: request.ip });
     if (external) {
       // Cross-organization assistance is recorded on both sides.
       for (const orgId of [device.org_id, controller.orgId]) {

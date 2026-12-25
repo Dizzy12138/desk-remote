@@ -45,11 +45,19 @@ elif [[ "$1" == print-disabled ]]; then
     if [[ "$DISABLED" == 1 ]]; then echo '"local.deskremote.agent" => disabled'; fi
     if [[ "$DISABLED" == 2 ]]; then echo '"local.deskremote.agent"   =>    true'; fi
 elif [[ "$1" == print ]]; then
+    if [[ -e "$TRACE.draining" ]]; then
+        rm "$TRACE.draining"
+        exit 0
+    fi
     [[ -f "$TRACE.loaded" ]]
 elif [[ "$1" == bootout ]]; then
     [[ "$FAIL_BOOTOUT" != 1 ]] || exit 64
+    if [[ "$DELAY_BOOTOUT" == 1 ]]; then touch "$TRACE.draining"; fi
     rm -f "$TRACE.loaded"
+    if [[ "$CANCEL_STOP" == 1 ]]; then kill -TERM "$PPID"; fi
+    exit 0
 elif [[ "$1" == bootstrap ]]; then
+    [[ ! -e "$TRACE.draining" ]] || exit 5
     if [[ ! -e "$TRACE.attempt" ]]; then
         touch "$TRACE.attempt"
         if [[ "$FAIL_BOOTSTRAP" == 1 ]]; then exit 65; fi
@@ -199,7 +207,8 @@ if [[ "$1" == setup-url ]]; then [[ "$DESK_SETUP_LINK" == fixture-link ]] || exi
     assert installed['KeepAlive']['SuccessfulExit'] is False
     assert run(upgrade) == ['service print-disabled', 'service print']
     dest.write_text('old executable')
-    actions = run(upgrade)
+    actions = run(upgrade, DELAY_BOOTOUT='1')
+    assert actions[actions.index('service bootout') + 1:actions.index('service bootstrap')].count('service print') >= 2
     assert dest.read_bytes() == agent.read_bytes() and 'service bootstrap' in actions
     assert identity.read_text() == 'fixture' and identity.stat().st_mode & 0o777 == 0o600
     plist.write_bytes(plistlib.dumps(stale))
@@ -225,6 +234,7 @@ if [[ "$1" == setup-url ]]; then [[ "$DESK_SETUP_LINK" == fixture-link ]] || exi
     old = b'old executable'
     for options, status, launches in [
         ({'FAIL_BOOTOUT': '1'}, 64, 0), ({'FAIL_BOOTSTRAP': '1'}, 1, 2),
+        ({'CANCEL_STOP': '1', 'DELAY_BOOTOUT': '1'}, 143, 1),
         ({'CANCEL': '1'}, 143, 2), ({'FAIL_BOOTSTRAP': '1', 'NO_JOB': '1'}, 1, 1)
     ]:
         plist.write_bytes(original)

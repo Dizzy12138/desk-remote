@@ -6,7 +6,7 @@ import Darwin
 /// Every process observes the same per-user preference, even after a crash or upgrade.
 public struct DeskReception: Sendable {
     let directory: URL
-    public init(directory: URL = URL.applicationSupportDirectory.appending(path: "DeskRemote")) {
+    public init(directory: URL = RTCBuild.supportDirectory) {
         self.directory = directory
     }
     private var marker: URL { directory.appending(path: "receive-disabled") }

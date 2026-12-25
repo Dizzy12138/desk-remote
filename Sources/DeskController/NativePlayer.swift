@@ -46,7 +46,7 @@ protocol NativePlayback: AnyObject {
 /// re-checked on every read and write, no Keychain (ad-hoc signed builds cannot use it without prompts).
 enum NativePlayerStore {
     static func directory(scope: String) -> URL {
-        URL.applicationSupportDirectory.appending(path: "DeskRemote/NativePlayer").appending(path: scope)
+        RTCBuild.supportDirectory.appending(path: "NativePlayer").appending(path: scope)
     }
 
     /// File name for a host: a hash of its stable identity (device id), never the address itself.

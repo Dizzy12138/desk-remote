@@ -19,7 +19,7 @@ struct PeerFileLeaseTests {
     func lateUploadCallbacksCannotChangeANewTransfer(_ change: String) async throws {
         let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let host = PeerFileHost(api: try DeskAPI(server: "http://127.0.0.1:1"), incomingDirectory: directory)
+        let host = PeerFileHost(api: try DeskAPI(server: RTCBuild.lab ? DeskAPI.defaultServer : "http://127.0.0.1:1"), incomingDirectory: directory)
         let file = UUID().uuidString.lowercased()
         let digest = String(repeating: "a", count: 64)
         func reserve(_ epoch: UInt64, offset: Int = 0) async -> PeerFileHost.UploadStart {

@@ -44,23 +44,42 @@ import Testing
 }
 
 @Test func requiresTLSExceptForLoopback() throws {
+    #if DESK_RTC_LAB
+    _ = try DeskAPI(server: DeskAPI.defaultServer)
+    for other in ["https://desk.example.org", "http://127.0.0.1:8787"] {
+        #expect(throws: DeskError.self) { try DeskAPI(server: other) }
+    }
+    #else
     _ = try DeskAPI(server: "https://desk.example.org")
     _ = try DeskAPI(server: "http://127.0.0.1:8787")
+    #endif
     for server in ["http://desk.example.org", "http://127.0.0.1.example.com", "https://user@desk.example.org", "https://desk.example.org/path"] {
         #expect(throws: DeskError.self) { try DeskAPI(server: server) }
     }
 }
 
 @Test func opensApprovalAtConfiguredWebHost() throws {
+    #if DESK_RTC_LAB
+    let api = try DeskAPI(server: DeskAPI.defaultServer)
+    #expect(api.approvalURL(code: "12AB34CD").absoluteString == DeskAPI.defaultServer + "/admin#approve=12AB34CD")
+    #else
     let api = try DeskAPI(server: "https://desk.example.org/")
     #expect(api.approvalURL(code: "12AB34CD").absoluteString == "https://desk.example.org/admin#approve=12AB34CD")
+    #endif
 }
 
 @Test func parsesAndBuildsRuntimeEnrollmentLinks() throws {
     let ticket = String(repeating: "t", count: 43)
-    let raw = "deskremote://enroll?server=https%3A%2F%2Fdesk.example.cn&ticket=\(ticket)&mode=deploy"
+    #if DESK_RTC_LAB
+    let server = DeskAPI.defaultServer
+    let encoded = "https%3A%2F%2Fdesk2-test.dizzyma.com%3A44206"
+    #else
+    let server = "https://desk.example.cn"
+    let encoded = "https%3A%2F%2Fdesk.example.cn"
+    #endif
+    let raw = "deskremote://enroll?server=\(encoded)&ticket=\(ticket)&mode=deploy"
     let parsed = try DeskEnrollmentLink(string: raw)
-    #expect(parsed.server == "https://desk.example.cn")
+    #expect(parsed.server == server)
     #expect(parsed.ticket == ticket)
     #expect(parsed.mode == .deploy)
     #expect(parsed.profile.deployment == true)
@@ -72,14 +91,18 @@ import Testing
     for invalid in [
         "https://desk.example.cn/enroll?ticket=\(ticket)",
         "deskremote://enroll?server=http%3A%2F%2Fdesk.example.cn&ticket=\(ticket)",
-        "deskremote://enroll?server=https%3A%2F%2Fdesk.example.cn&ticket=short",
+        "deskremote://enroll?server=\(encoded)&ticket=short",
     ] {
         #expect(throws: DeskError.self) { try DeskEnrollmentLink(string: invalid) }
     }
 }
 
 @Test func formatsMultiDisplayLabelsAndClientVersion() {
+    #if DESK_RTC2 && os(macOS)
+    #expect(DeskClientInfo.version == "2.0.0")
+    #else
     #expect(DeskClientInfo.version == "1.0.1")
+    #endif
     let primary = DeskDisplayInfo(index: 0, name: "主显示器", width: 3840, height: 2160, primary: true)
     let secondary = DeskDisplayInfo(index: 1, name: nil, width: 2560, height: 1440, primary: false)
     #expect(primary.displayName == "主显示器 (3840×2160 · 主屏)")

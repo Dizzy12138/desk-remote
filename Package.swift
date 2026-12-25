@@ -7,7 +7,7 @@ import PackageDescription
 // DESK_REQUIRE_NATIVE_PLAYER=1 so a missing framework fails the build instead of silently dropping the player.
 let streamFramework = "stream/build/DeskStream.xcframework"
 let requireNativePlayer = Context.environment["DESK_REQUIRE_NATIVE_PLAYER"] == "1"
-let nativePlayer = requireNativePlayer || FileManager.default.fileExists(
+let nativePlayer = requireNativePlayer || Context.environment["DESK_RTC2"] != "1" && FileManager.default.fileExists(
     atPath: URL(fileURLWithPath: Context.packageDirectory).appendingPathComponent(streamFramework).path)
 
 var products: [Product] = [

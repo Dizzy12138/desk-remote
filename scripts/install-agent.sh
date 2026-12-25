@@ -68,6 +68,19 @@ agent_enabled() {
 }
 
 loaded() { /bin/launchctl print "$service" >/dev/null 2>&1; }
+# bootout returns before launchd has necessarily removed the old label.
+# Do not mistake a terminating job for a successful restart or rollback.
+wait_for_unload() {
+    local attempt
+    for ((attempt=0; attempt<50; attempt++)); do
+        if ! loaded; then return 0; fi
+        /bin/sleep 0.2
+    done
+    if loaded; then
+        printf '%s\n' '原设备心跳服务尚未退出，已停止替换。' >&2
+        return 1
+    fi
+}
 bootstrap() { /bin/launchctl bootstrap "$domain" "$plist" >/dev/null 2>&1 && loaded; }
 
 finish_upgrade() {
@@ -76,8 +89,12 @@ finish_upgrade() {
     trap '' INT TERM HUP
     set +e
     if [[ "$committed" != 1 ]]; then
+        # A signal can arrive just as bootout returns, before the normal wait.
+        if [[ "$stopping" == 1 && "$starting" == 0 && "$result" -ge 128 ]]; then
+            wait_for_unload || failed=1
+        fi
         if [[ "$starting" == 1 ]] && loaded; then
-            /bin/launchctl bootout "$service" >/dev/null 2>&1 || failed=1
+            /bin/launchctl bootout "$service" >/dev/null 2>&1 && wait_for_unload || failed=1
         fi
         if [[ "$replaced_binary" == 1 ]]; then
             if [[ -f "$backup/old" ]]; then mv -f "$backup/old" "$destination" || failed=1
@@ -147,6 +164,7 @@ if [[ "$upgrade" == 1 ]]; then
     if [[ "$was_loaded" == 1 ]]; then
         stopping=1
         /bin/launchctl bootout "$service"
+        wait_for_unload
     fi
     if [[ "$binary_changed" == 1 ]]; then
         replaced_binary=1
@@ -216,7 +234,8 @@ if /bin/launchctl print "$service" >/dev/null 2>&1; then
         printf '%s\n' '设备心跳已就绪。'
         exit 0
     fi
-    /bin/launchctl bootout "$service" >/dev/null 2>&1 || true
+    /bin/launchctl bootout "$service" >/dev/null 2>&1 || ! loaded
+    wait_for_unload
 fi
 mv -f "$temp_plist" "$plist"
 if ! /bin/launchctl bootstrap "gui/$(id -u)" "$plist" >/dev/null 2>&1 &&

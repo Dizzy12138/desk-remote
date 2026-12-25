@@ -14,9 +14,9 @@ export const hostHealthReasons = new Map([
   ['receive-disabled', '被控端已关闭接收连接'],
 ]);
 
-export function deviceStatus({ lastSeen, ready, address }, timestamp) {
+export function deviceStatus({ lastSeen, ready, address, rtc }, timestamp) {
   if (lastSeen === null || lastSeen === undefined || timestamp - lastSeen >= durations.heartbeatTimeout) return 'offline';
-  return address && ready ? 'ready' : 'unavailable';
+  return (rtc || address) && ready ? 'ready' : 'unavailable';
 }
 
 /** Machine-readable reason for a device that is not ready, matching DeskHostIssue on the clients where possible. */

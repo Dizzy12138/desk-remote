@@ -40,7 +40,7 @@ struct HostIdentityRecoveryView: View {
                 }
                 HStack {
                     Button("打开登记目录") {
-                        NSWorkspace.shared.open(URL.applicationSupportDirectory.appending(path: "DeskRemote"))
+                        NSWorkspace.shared.open(RTCBuild.supportDirectory)
                     }
                     if monitor.receiving {
                         Button("关闭接收") {

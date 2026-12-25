@@ -102,6 +102,7 @@ struct SettingsView: View {
                 ?? HostDeployment.presetServer
                 ?? HostDeployment.nonLocal(suggestedServer)
                 ?? DeskAPI.defaultServer
+            if RTCBuild.enabled && server.hasPrefix("http://127.0.0.1:") { showAdvanced = true }
         }
         .task(id: trimmedServer) {
             do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
@@ -217,7 +218,7 @@ struct SettingsView: View {
 
             Divider().padding(.vertical, 2)
 
-            if model.settings != nil {
+            if model.settings != nil && !RTCBuild.enabled {
                 VStack(alignment: .leading, spacing: 4) {
                     #if arch(arm64)
                     Toggle("1080p60 Metal 帧同步", isOn: Binding(
@@ -234,19 +235,28 @@ struct SettingsView: View {
                 }
             }
 
-            DisclosureGroup("自定义服务器地址（私有部署选填）", isExpanded: $showAdvanced) {
-                HStack(spacing: 8) {
-                    TextField("服务器地址", text: $server, prompt: Text(HostDeployment.presetServer ?? DeskAPI.defaultServer))
-                    if trimmedServer != (HostDeployment.presetServer ?? DeskAPI.defaultServer) {
-                        Button("恢复默认服务") {
-                            server = HostDeployment.presetServer ?? DeskAPI.defaultServer
-                        }
-                        .disabled(saving)
-                    }
-                }
-                .padding(.top, 8)
+            if RTCBuild.enabled && trimmedServer.hasPrefix("http://127.0.0.1:") {
+                Label("当前仅连接本机测试服务。跨网使用时，请在两端填写同一个 2.0 服务的 HTTPS 地址。", systemImage: "info.circle")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
-            .font(.callout)
+            if RTCBuild.lab {
+                Label("独立测试环境 · 仅限直连，每次共享前需在本机确认。", systemImage: "lock.shield")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                DisclosureGroup(RTCBuild.enabled ? "2.0 协调服务" : "自定义服务器地址（私有部署选填）", isExpanded: $showAdvanced) {
+                    HStack(spacing: 8) {
+                        TextField("服务器地址", text: $server, prompt: Text(HostDeployment.presetServer ?? DeskAPI.defaultServer))
+                        if trimmedServer != (HostDeployment.presetServer ?? DeskAPI.defaultServer) {
+                            Button("恢复默认服务") {
+                                server = HostDeployment.presetServer ?? DeskAPI.defaultServer
+                            }
+                            .disabled(saving)
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+                .font(.callout)
+            }
 
 
         }

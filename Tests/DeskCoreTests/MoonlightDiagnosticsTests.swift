@@ -3,6 +3,20 @@ import DeskCore
 import Foundation
 import Testing
 
+@Test func lossyReconnectReservesHeadroomWithoutReducingFPS() throws {
+    let diagnostics = try MoonlightDiagnostics()
+    let log = diagnostics.directory.appending(path: "Moonlight-1.log")
+    let profile = DeskStreamProfile(tier: "1080p60", width: 1440, height: 900, fps: 60,
+                                    codec: "hevc", bitrateKbps: 12000)
+    for (value, expected) in [("18.86", 6000), ("3", 9000), ("0.39", 12000), ("nan", 12000), ("101", 12000)] {
+        try Data("Frames dropped by your network connection: \(value)%\n".utf8).write(to: log)
+        let result = profile.reconnectBudget(lossPercent: diagnostics.sample(after: .packet).networkLossPercent)
+        #expect(result.bitrateKbps == expected)
+        #expect(result.fps == 60 && result.width == 1440 && result.height == 900)
+        #expect(try StreamQuality.arguments(address: "100.64.0.1", profile: result, paceMetal: true).contains("--frame-pacing"))
+    }
+}
+
 @Test func componentExitWakesProbeAndTimeoutStillStopsIt() async throws {
     for _ in 0..<8 {
         let result = try await MacTools.run(URL(fileURLWithPath: "/bin/echo"), ["ready"], timeout: 2)
@@ -140,7 +154,8 @@ import Testing
                           executable: URL(fileURLWithPath: "/other/Moonlight")))
     #expect(!warm("b"))
     #expect(!warm("a", "100.64.0.2"))
-    #expect(!warm("a", "100.64.0.1", 15))
+    #expect(warm("a", "100.64.0.1", 59))
+    #expect(!warm("a", "100.64.0.1", 60))
     try Data(contentsOf: ini).write(to: ini, options: .atomic)
     #expect(!warm())
     let link = root.directory.appending(path: "backup")

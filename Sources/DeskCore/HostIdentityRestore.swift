@@ -5,7 +5,7 @@ import Foundation
 /// Repair an existing registration only. Check the supplied credentials against
 /// the trusted service without enrolling or importing settings from a backup.
 public enum HostIdentityRestore {
-    private static var stateFile: URL { URL.applicationSupportDirectory.appending(path: "DeskRemote/agent.json") }
+    private static var stateFile: URL { RTCBuild.supportDirectory.appending(path: "agent.json") }
 
     public static func fromBackup(_ backup: URL, serviceURL: String) async throws {
         try await fromBackup(backup, serviceURL: serviceURL, stateFile: stateFile, authority: .live)

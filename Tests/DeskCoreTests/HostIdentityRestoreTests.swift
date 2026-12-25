@@ -12,7 +12,7 @@ struct HostIdentityRestoreTests {
             .appending(path: "desk-restore-test-\(UUID().uuidString)", directoryHint: .isDirectory)
         var state: URL { directory.appending(path: "agent.json") }
         var backup: URL { directory.appending(path: "prior.json") }
-        let server = "https://desk.example.invalid:9443"
+        let server = RTCBuild.lab ? DeskAPI.defaultServer : "https://desk.example.invalid:9443"
         let id = UUID().uuidString.lowercased()
         var approved: Restore.Authority {
             .init(device: { _, _ in .init(state: .approved, id: self.id) },

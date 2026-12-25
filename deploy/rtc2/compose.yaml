@@ -1,0 +1,43 @@
+name: desk-rtc2-lab
+services:
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rtc2
+      POSTGRES_USER: rtc2
+      POSTGRES_PASSWORD: ${LAB_DB_PASSWORD:?missing isolated database password}
+    volumes:
+      - state:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "rtc2", "-d", "rtc2"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+    networks: [lab]
+  coordinator:
+    image: desk-rtc2-lab-coordinator:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://rtc2:${LAB_DB_PASSWORD}@postgres:5432/rtc2
+      DESK_ADMIN_KEY: ${LAB_ADMIN_KEY:?no lab administrator key}
+      DESK_DATA_KEY: ${LAB_DATA_KEY:?no lab data key}
+      DESK_PUBLIC_URL: ${LAB_ORIGIN:?missing https origin}
+      DESK_RTC_LAB: "1"
+      DESK_LOG_LEVEL: warn
+      DESK_DEFAULT_ORG_NAME: Desk RTC 2.0 Lab
+    ports:
+      - "${LAB_BIND:-127.0.0.1}:28787:8787/tcp"
+    networks: [lab]
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    logging:
+      options: {max-size: "10m", max-file: "3"}
+networks:
+  lab: {}
+volumes:
+  state: {}

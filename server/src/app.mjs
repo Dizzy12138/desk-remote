@@ -22,6 +22,7 @@ import accountRoutes from './routes/account.mjs';
 import adminRoutes from './routes/admin.mjs';
 import billingRoutes from './routes/billing.mjs';
 import clientRoutes from './routes/client.mjs';
+import rtcRoutes from './routes/rtc.mjs';
 import controllerRoutes from './routes/controller.mjs';
 import directAuthRoutes from './routes/direct-auth.mjs';
 import eventRoutes from './routes/events.mjs';
@@ -84,13 +85,14 @@ const adminHeaders = {
  * @param options.oidcFetch    fetch implementation for identity provider calls (tests)
  * @param options.clientReleases  update feed and minimum compatible version settings
  */
-export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, redisUrl = null,
+export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, rtcLab = false, redisUrl = null,
   redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, mailer = null, mailWebhookUrl = null,
   mailWebhookToken = null, mailFrom = null, sms = null, smsAllowedPrefixes = ['+86'], allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
   region = 'cn', compliance = {}, now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
   publicUrl = null, oidcAllowPrivate = false, oidcFetch = null, productName = 'Desk Remote', clientReleases = {} }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
+  if (rtcLab && (network || redisUrl || !publicUrl)) throw new Error('RTC lab requires an independent origin, no mesh or shared bus');
   const db = pool ?? createPool(databaseUrl);
   const ownsPool = !pool;
   await migrate(db);
@@ -119,6 +121,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   const resolvedSms = (typeof sms === 'function' ? sms(app.log) : sms) ?? createSmsProvider({ log: app.log });
 
   app.decorate('desk', {
+    rtcLab,
     db,
     network: shardedNetwork,
     bus,
@@ -131,7 +134,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
     defaultOrgId: DEFAULT_ORG_ID,
     durations, productName, oidcAllowPrivate,
     region,
-    version: packageInfo.version,
+    version: rtcLab ? "2.0.0-test" : packageInfo.version,
     allowSelfSignup: Boolean(allowSelfSignup),
     baseDomain: baseDomain ? baseDomain.trim().toLowerCase().replace(/^\./, '') : null,
     billingWebhookSecret: billingWebhookSecret || null,
@@ -253,6 +256,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
   await app.register(eventRoutes);
   await app.register(registrationRoutes);
   await app.register(controllerRoutes);
+  await app.register(rtcRoutes);
   await app.register(experienceRoutes);
   await app.register(adminRoutes);
   await app.register(billingRoutes);

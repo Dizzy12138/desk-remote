@@ -189,7 +189,7 @@ export default async function adminRoutes(app) {
       const timestamp = now();
       const devices = (await all(db, `
         SELECT id, access_code AS code, name, address, registered_at AS "registeredAt", last_seen AS "lastSeen",
-               ready, disabled, health_reason AS "healthReason", platform, client_version AS "clientVersion",
+               rtc, ready, disabled, health_reason AS "healthReason", platform, client_version AS "clientVersion",
                unattended, displays
         FROM devices WHERE org_id = $1 ORDER BY registered_at DESC, lower(name)
       `, [orgId])).map(({ ready, healthReason, ...device }) => {

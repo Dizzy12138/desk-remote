@@ -74,6 +74,14 @@ class SoakTest(unittest.TestCase):
     def analyze(self, files, tier="1080p60", seconds=300, **kw):
         return soak["analyze"](files, "mac-to-win", tier, seconds, **kw)
 
+    def test_mac_pair_network_cadence_does_not_prove_render_stability(self):
+        for direction in ("air-to-pro", "pro-to-air"):
+            result = soak["analyze"](self.lab(), direction, "1080p60", 300)
+            self.assertEqual(result["direction"], direction)
+            self.assertEqual(result["player"]["renderingFps"], 59.81)
+            self.assertIsNone(result["windows"])
+            self.assertEqual(result["verdict"], "fail")
+
     def test_mac_lab_pass(self):
         result = self.analyze(self.lab())
         self.assertEqual(result["verdict"], "pass", soak["report"](result))

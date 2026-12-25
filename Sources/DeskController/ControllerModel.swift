@@ -14,7 +14,7 @@ struct ControllerSettings: Codable, Equatable {
     let key: String
 
     private static var storeFile: URL {
-        URL.applicationSupportDirectory.appending(path: "DeskRemote/controller.json")
+        RTCBuild.supportDirectory.appending(path: "controller.json")
     }
 
     private static func enforceStoragePermissions() -> Bool {
@@ -141,6 +141,7 @@ final class ControllerModel {
     private(set) var videoLoss = false
     @ObservationIgnored private var playbackActivity: (any NSObjectProtocol)?
     private let runtime: ControllerRuntime
+    @ObservationIgnored private var rtcSession: RTCSession?
     @ObservationIgnored private var player: Process?
     /// The native player (preview, DESK_NATIVE_PLAYER=1) in place of `player`; never both.
     @ObservationIgnored private var nativePlayer: (any NativePlayback)?
@@ -167,7 +168,7 @@ final class ControllerModel {
     /// The last one-line DESK-TIMING summary, included in "复制诊断". Contains no address or account.
     private(set) var lastConnectTiming: String?
     nonisolated static var timingLogURL: URL {
-        URL.applicationSupportDirectory.appending(path: "DeskRemote/connect-timing.log")
+        RTCBuild.supportDirectory.appending(path: "connect-timing.log")
     }
 
     init(settings: ControllerSettings? = ControllerSettings.load(), runtime: ControllerRuntime = .live) {
@@ -237,6 +238,7 @@ final class ControllerModel {
         bindHost: Bool
     ) async throws -> (result: DeskDirectAuthResult, hostBoundServer: String?) {
         let api = try DeskAPI(server: server)
+        if RTCBuild.enabled { try await api.requireRTCServer() }
         if bindHost, let previous = try await HostAgentClient.existingServer(),
            previous.trimmingCharacters(in: CharacterSet(charactersIn: "/")) !=
             server.trimmingCharacters(in: CharacterSet(charactersIn: "/")) {
@@ -300,7 +302,7 @@ final class ControllerModel {
         accountDisplayName = display
 
         let authedAPI = try DeskAPI(server: nextSettings.server, key: nextSettings.key)
-        if (try? await authedAPI.usesManagedNetwork()) == true {
+        if !RTCBuild.enabled, (try? await authedAPI.usesManagedNetwork()) == true {
             _ = try? await HostAgentClient.hostCommand(["bind-controller-host", nextSettings.server],
                                                      input: Data(nextSettings.key.utf8))
             do {
@@ -347,7 +349,7 @@ final class ControllerModel {
             accountDisplayName = nil
             UserDefaults.standard.removeObject(forKey: "accountDisplayName")
             UserDefaults.standard.removeObject(forKey: marker)
-            if try await api.usesManagedNetwork() { _ = try await ManagedNetwork.connect(api: api, role: .controller) }
+            if !RTCBuild.enabled, try await api.usesManagedNetwork() { _ = try await ManagedNetwork.connect(api: api, role: .controller) }
         } catch {
             guard !Task.isCancelled else { return }
             sessionError = error.localizedDescription
@@ -592,22 +594,30 @@ final class ControllerModel {
         }
         do {
             // Preview: the native player replaces Moonlight only when explicitly requested.
-            let native = NativePlayerFlag.requested
+            let native = !RTCBuild.enabled && NativePlayerFlag.requested
             if native { try NativePlayerFlag.requireAvailable() }
-            let executable: URL? = try native ? nil : runtime.player()
+            let executable: URL? = try (native || RTCBuild.enabled) ? nil : runtime.player()
             let api = try DeskAPI(server: settings.server, key: settings.key) { [weak self] seconds in
                 guard let self, self.settings == settings else { throw CancellationError() }
                 try self.checkConnecting()
                 let stage = "正在等待远端串流服务就绪（已等候 \(seconds) 秒）"
                 if self.connectionStage != stage { self.connectionStage = stage }
             }
-            guard try await api.usesManagedNetwork() else {
-                throw DeskError.response("当前协调服务未启用托管组网，无法验证设备直连。")
+            if !RTCBuild.enabled {
+                guard try await api.usesManagedNetwork() else {
+                    throw DeskError.response("当前协调服务未启用托管组网，无法验证设备直连。")
+                }
+                try checkConnecting()
+                connectionStage = "建立组网通道"
+                try await runtime.prepare(api, settings)
+                timeline?.mark("network")
+            } else {
+                guard FileManager.default.isExecutableFile(atPath: RTCBuild.executable.path) else {
+                    throw DeskError.response("内置视频组件缺失，请重新安装 Desk Remote 2.0。")
+                }
+                try await api.requireRTCServer()
+                timeline?.mark("network")
             }
-            try checkConnecting()
-            connectionStage = "建立组网通道"
-            try await runtime.prepare(api, settings)
-            timeline?.mark("network")
             try checkConnecting()
             if let reconnectAfter, reconnectAfter > .now {
                 connectionStage = "等待上一轮串流释放"
@@ -620,11 +630,13 @@ final class ControllerModel {
             connectionStage = "验证设备访问权限"
             let session = try await acquire(api)
             let scope = DeskAPI.sha256Hex(settings.server + "\n" + settings.key)
-            let identity = URL.applicationSupportDirectory.appending(path: "DeskRemote/Players").appending(path: scope)
+            let identity = RTCBuild.supportDirectory.appending(path: "Players").appending(path: scope)
             // Keep ownership of the acquired lease outside the cancellable operation so cleanup
             // can still send DELETE even when the user cancels an in-flight pairing or approval.
             let task = Task {
-                if let executable {
+                if RTCBuild.enabled {
+                    try await self.prepareRTC(session, api: api, deviceID: deviceID)
+                } else if let executable {
                     try await self.preparePlayer(session, executable: executable, api: api, quality: quality,
                                                  deviceID: deviceID, identity: identity)
                 } else {
@@ -677,6 +689,54 @@ final class ControllerModel {
     private func report(_ error: any Error, prefix: String = "") {
         sessionError = prefix + error.localizedDescription
         directPathFailed = (error as? DeskError)?.isDirectPathFailure == true
+    }
+
+    private func prepareRTC(_ initial: DeskLease, api: DeskAPI, deviceID: String?) async throws {
+        var session = initial
+        if initial.isPending {
+            waitingConsentLease = initial.lease
+            connectionStage = "等待对方确认共享屏幕…"
+            session = try await Self.awaitHostConsent(api: api, lease: initial.lease)
+            waitingConsentLease = nil
+        }
+        try checkConnecting()
+        try session.requireDirectPolicy()
+        guard session.state == "active", session.rtc == true, session.lease == initial.lease else {
+            throw DeskError.response("对方或协调服务尚未支持 2.0 视频直连。")
+        }
+        let lease = session.lease
+        let channel = RTCSession()
+        timeline?.bind(lease: lease)
+        timeline?.mark("lease")
+        timeline?.note("player", "webrtc")
+        markTiming("player")
+        activeDevice = session.deviceID ?? deviceID ?? lease
+        activeLease = lease
+        activeCapabilities = session.capabilities
+        videoState = .waiting
+        rtcSession = channel
+        keepAlive(api: api, lease: lease)
+        followSessionEvents(api: api, lease: lease)
+        Task { [self] in
+            do {
+                try await channel.run(api: api, lease: lease, host: false, fileMB: session.rtcFileMB) { [weak self] in
+                    await self?.rtcPresented(lease)
+                }
+            } catch {
+                if !endRequested && activeLease == lease { report(error) }
+            }
+            guard activeLease == lease else { return }
+            finishTiming(endRequested ? "cancelled" : "failed")
+            rtcSession = nil
+            await finished(api: api, lease: lease, hint: nil)
+        }
+    }
+
+    private func rtcPresented(_ lease: String) {
+        guard activeLease == lease, !endRequested else { return }
+        markTiming("frame")
+        finishTiming("frame")
+        videoState = .rendering
     }
 
     private func checkConnecting() throws {
@@ -762,10 +822,12 @@ final class ControllerModel {
         try checkConnecting()
         try path.requireDirect()
         connectionStage = "正在打开远程画面"
+        let playback = profile.reconnectBudget(lossPercent: warm ? hint?.networkLossPercent : nil)
+        if playback != profile { timeline?.note("bitrateKbps", String(playback.bitrateKbps)) }
         try launchPlayer(executable: executable, address: address, profile: profile, api: api, lease: session.lease,
-                         automatic: quality == .auto ? session.stream : nil, identity: identity)
+                         automatic: quality == .auto ? session.stream : nil, identity: identity, playback: playback)
         activePath = path
-        activeProfile = profile
+        activeProfile = playback
         activeAddress = address
         activeDevice = session.deviceID ?? deviceID ?? session.lease
         activeLease = session.lease
@@ -790,7 +852,7 @@ final class ControllerModel {
             // Keep polling independently: an open SSE connection can miss the approval event.
             group.addTask {
                 while true {
-                    try await Task.sleep(for: .seconds(3))
+                    try await Task.sleep(for: RTCBuild.enabled ? .milliseconds(750) : .seconds(3))
                     do {
                         let status = try await api.sessionStatus(lease: lease)
                         if !status.isPending { return status }
@@ -900,6 +962,7 @@ final class ControllerModel {
         cancelSessionTasks()
         if let player { stopPlayer(player) }
         nativePlayer?.stop()
+        if let rtcSession { Task { await rtcSession.stop() } }
     }
 
     private func stopPlayer(_ process: Process) {
@@ -915,7 +978,7 @@ final class ControllerModel {
     /// Recheck both the live route and the server. The old player can disappear, or the user
     /// can disconnect, at any await. Only the owner of this exact process may launch a successor.
     private func verifyFallback(_ process: Process, api: DeskAPI, lease: String, address: String,
-                                current: DeskStreamProfile, next: DeskStreamProfile) async throws -> DeskNetworkPath {
+                                current: DeskStreamProfile, playback: DeskStreamProfile, next: DeskStreamProfile) async throws -> DeskNetworkPath {
         try checkConnecting()
         let path = await runtime.probe(address, false)
         try checkConnecting()
@@ -923,7 +986,7 @@ final class ControllerModel {
         let status = try await api.sessionStatus(lease: lease)
         try checkConnecting()
         try status.requireDirectPolicy()
-        guard player === process, activeLease == lease, activeAddress == address, activeProfile == current,
+        guard player === process, activeLease == lease, activeAddress == address, activeProfile == playback,
               status.lease == lease, status.state == "active", status.address == address,
               status.deviceID == activeDevice, status.streamPath == "direct",
               let expires = status.expires, expires > Date().timeIntervalSince1970 * 1000,
@@ -934,19 +997,19 @@ final class ControllerModel {
     }
 
     private func launchPlayer(executable: URL, address: String, profile: DeskStreamProfile, api: DeskAPI,
-                              lease: String, automatic: DeskStreamNegotiation?, identity: URL, attempts: Int = 0) throws {
+                              lease: String, automatic: DeskStreamNegotiation?, identity: URL, playback: DeskStreamProfile, attempts: Int = 0) throws {
         let lower = attempts < 2 ? automatic?.lowerDirectProfile(after: profile) : nil
         let process = Process()
         process.executableURL = executable
         #if arch(arm64)
-        let metal = attempts == 0 && (profile.width, profile.height, profile.fps) == (1920, 1080, 60)
+        let metal = attempts == 0 && profile.fps == 60 && profile.width <= 1920 && profile.height <= 1080
             && executable.lastPathComponent == "Moonlight"
             && !UserDefaults.standard.bool(forKey: "useAutomaticRenderer1080p60")
         #else
         let metal = false
         #endif
         process.arguments = try StreamQuality.arguments(
-            address: address, profile: profile,
+            address: address, profile: playback,
             synchronize4K: UserDefaults.standard.bool(forKey: Self.synchronize4KKey),
             paceMetal: metal && !UserDefaults.standard.bool(forKey: Self.disableMetalPacingKey)
         )
@@ -975,9 +1038,9 @@ final class ControllerModel {
                     let restart = Task {
                         do {
                             let path = try await self.verifyFallback(finished, api: api, lease: lease, address: address,
-                                                                     current: profile, next: lower)
+                                                                     current: profile, playback: playback, next: lower)
                             try self.launchPlayer(executable: executable, address: address, profile: lower, api: api,
-                                                  lease: lease, automatic: automatic, identity: identity, attempts: attempts + 1)
+                                                  lease: lease, automatic: automatic, identity: identity, playback: lower, attempts: attempts + 1)
                             self.activeProfile = lower
                             self.activePath = path
                             let reason = loss ? "持续丢帧" : "解码失败"
@@ -994,9 +1057,11 @@ final class ControllerModel {
                     self.sessionError = last.state.exitMessage(failed: failed, early: early)
                 }
                 let hint: RecentDesktop?
-                if self.endRequested, self.sessionError == nil, last.state == .rendering || last.state == .packet,
+                if (self.endRequested || !failed || last.networkLossPercent != nil),
+                   last.state == .rendering || last.state == .packet,
                    let device = self.activeDevice {
-                    hint = RecentDesktop(device: device, address: address, profile: identity, executable: executable)
+                    hint = RecentDesktop(device: device, address: address, profile: identity, executable: executable,
+                                         networkLossPercent: last.networkLossPercent)
                 } else { hint = nil }
                 await self.finished(api: api, lease: lease, hint: hint)
             }
@@ -1043,7 +1108,7 @@ final class ControllerModel {
                 if let lower, loss.sustained(sample) {
                     do {
                         _ = try await self.verifyFallback(process, api: api, lease: lease, address: address,
-                                                          current: profile, next: lower)
+                                                          current: profile, playback: playback, next: lower)
                         guard process.isRunning, !Task.isCancelled else { return }
                         // A healthy transition while waiting for the server cancels the restart.
                         guard loss.sustained(diagnostics.poll(&cursor)) else { continue }

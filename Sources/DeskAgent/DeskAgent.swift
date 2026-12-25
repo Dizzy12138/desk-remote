@@ -54,7 +54,7 @@ struct StreamRecoverySchedule {
 package enum DeskAgent {
     private static let environment = ProcessInfo.processInfo.environment
     private static let stateFile = environment["DESK_AGENT_STATE"].map { URL(fileURLWithPath: $0) }
-        ?? URL.applicationSupportDirectory.appending(path: "DeskRemote/agent.json")
+        ?? RTCBuild.supportDirectory.appending(path: "agent.json")
     private static var captureRetryFile: URL { stateFile.deletingLastPathComponent().appending(path: "retry-capture") }
     private static var disconnectStreamFile: URL { stateFile.deletingLastPathComponent().appending(path: "disconnect-stream") }
     private static var reception: DeskReception { DeskReception(directory: stateFile.deletingLastPathComponent()) }
@@ -118,12 +118,12 @@ package enum DeskAgent {
             case "pause-reception", "resume-reception":
                 let state = try load()
                 guard state.isRegistered else { throw DeskError.response("请先登记这台 Mac。") }
-                let api = try deviceAPI(state)
                 let enable = arguments.first == "resume-reception"
                 // Stopping does not require server availability. Resumption must
                 // never revive an old lease while a delayed disconnect is in flight.
                 if !enable { try reception.pause() }
                 guard !reception.enabled else { return }
+                let api = try deviceAPI(state)
                 try await reportPaused(api)
                 if enable {
                     try reception.resume()
@@ -141,7 +141,7 @@ package enum DeskAgent {
                     try await api.decideHostSession(lease: arguments[1], approve: false)
                 } else {
                     try await api.disconnectHostSession(lease: arguments[1])
-                    try? Data().write(to: disconnectStreamFile, options: .atomic)
+                    try? Data(arguments[1].utf8).write(to: disconnectStreamFile, options: .atomic)
                 }
             case "bind-controller-host":
                 // The controller key is read from stdin so it never appears in argv (visible via `ps`).
@@ -231,6 +231,7 @@ package enum DeskAgent {
                 guard state.isRegistered else { throw DeskError.response("请先完成设备注册。") }
                 let api = try deviceAPI(state)
                 if arguments.first == "once" {
+                    if RTCBuild.enabled { try await api.requireRTCServer() }
                     try await heartbeat(state: state, api: api)
                 } else {
                     let directory = stateFile.deletingLastPathComponent()
@@ -483,7 +484,7 @@ package enum DeskAgent {
         // A one-shot enrollment heartbeat must never borrow another application's network address.
         let address = state.address
         try await api.heartbeat(
-            ready: DeskAPI.sunshineReady(),
+            ready: RTCBuild.enabled ? FileManager.default.isExecutableFile(atPath: RTCBuild.executable.path) : DeskAPI.sunshineReady(),
             address: address,
             unattended: geteuid() == 0,
             displays: enumerateDisplays()
@@ -500,6 +501,8 @@ package enum DeskAgent {
 
     private static func isPermanentRunFailure(_ error: any Error) -> Bool {
         if error is IdentityError { return true }
+        // Retrying an inadmissible stored origin cannot repair it.
+        if case DeskError.invalidServer = error { return true }
         if !FileManager.default.fileExists(atPath: stateFile.path) { return true }
         if (try? load())?.isRegistered == false { return true }
         if case DeskError.unauthorized = error { return true }
@@ -507,6 +510,11 @@ package enum DeskAgent {
     }
 
     private static func monitor(state: AgentState, api: DeskAPI) async throws {
+        if RTCBuild.enabled {
+            try await api.requireRTCServer()
+            try await monitorManaged(api: api)
+            return
+        }
         let managed = try await api.usesManagedNetwork()
         if managed {
             try await monitorManaged(api: api)
@@ -592,6 +600,7 @@ package enum DeskAgent {
     }
 
     private static func monitorManaged(api: DeskAPI) async throws {
+        let rtc = RTCReception()
         let sunshine = ManagedSunshine(directory: stateFile.deletingLastPathComponent().appending(path: "Sunshine"))
         if HostSessionControls.needsAgentAccessibility {
             // Ask once, from the process that needs it, so desk-agent appears in the Accessibility list.
@@ -606,6 +615,7 @@ package enum DeskAgent {
                                      incomingDirectory: stateFile.deletingLastPathComponent().appending(path: "p2p-incoming"))
         let authorization = HostAuthorization(device: { try await api.localDevice() },
                                               pairing: { try await api.pendingPairing() }) { generation, lease in
+            await rtc.stop(at: generation)
             async let stopped: Void = sunshine.stop(revokedAt: generation)
             await peerFiles.observe(session: nil, generation: generation)
             await sessionControls.observe(activeSession: nil, eventLease: nil, eventControls: nil)
@@ -700,6 +710,37 @@ package enum DeskAgent {
             if generation != verifiedGeneration {
                 nextHeartbeat = .now
                 recovery = StreamRecoverySchedule()
+            }
+            if RTCBuild.enabled {
+                if let active, active.rtc != true || active.directOnly != true {
+                    await authorization.revoke()
+                    try? await api.disconnectHostSession(lease: active.lease)
+                    continue
+                }
+                verifiedGeneration = generation
+                // A delayed stop marker from a previous connection must not cancel an immediate reconnect.
+                if let requested = try? String(contentsOf: disconnectStreamFile, encoding: .utf8) {
+                    try? FileManager.default.removeItem(at: disconnectStreamFile)
+                    if active?.lease == requested {
+                        await authorization.revoke()
+                        continue
+                    }
+                }
+                await rtc.observe(active, generation: generation, api: api)
+                if ContinuousClock.now >= nextHeartbeat {
+                    let ready = FileManager.default.isExecutableFile(atPath: RTCBuild.executable.path)
+                    do {
+                        try await api.heartbeat(ready: ready, address: nil, issue: ready ? nil : .stream,
+                            unattended: false, displays: Array(enumerateDisplays().prefix(1)),
+                            encoders: ["h264"], reportsP2PFilePort: true)
+                        nextHeartbeat = .now + .seconds(25)
+                    } catch {
+                        _ = await authorization.failed(error)
+                        nextHeartbeat = .now + .seconds(2)
+                    }
+                }
+                await inbox.waitNext(maxDelay: .seconds(1))
+                continue
             }
             if let active {
                 guard active.lease != rejectedLease else {

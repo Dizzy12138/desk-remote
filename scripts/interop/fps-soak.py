@@ -4,6 +4,7 @@
   fps-soak.py run mac-to-win [--tier 1080p60] [--seconds 300]   (on the Mac; Mac views Windows)
   fps-soak.py run win-to-mac [--tier 1080p60] [--seconds 300]   (on the Mac; Windows views Mac)
   fps-soak.py analyze --direction D --tier T --seconds S FILE...
+  Mac pairs: use air-to-pro or pro-to-air (controller first), one log set per direction.
   fps-soak.py compare old.json new.json
 
 analyze reads, by content: controller-session.sh output ("Soak segments"),
@@ -35,6 +36,7 @@ ROOT = HERE.parent.parent
 SCHEMA = "desk-fps-soak/1"
 TIERS = {"1080p60": (1920, 1080, 60), "1440p60": (2560, 1440, 60), "2160p60": (3840, 2160, 60)}
 DIRECTIONS = ("mac-to-win", "win-to-mac")
+MAC_PAIR = ("air-to-pro", "pro-to-air")
 DEFAULTS = dict(min_mean_fps=58.0, min_low_fps=50.0, max_stall_ms=1000.0, max_network_drop=1.0,
                 low_window_fps=55.0, min_duration_ratio=0.95, min_source_fps=58.0)
 _metrics = runpy.run_path(str(HERE / "moonlight-metrics.py"))
@@ -261,7 +263,9 @@ def analyze(files, direction, tier, seconds, limits=None, allow_unmeasured=False
         rows = _cadence["interior"](cadence, side)
         if rows:
             sources[name] = window_summary(rows, low)
-    primary = next((n for n in ("presentmon", "player-live", "mac-receiver") if n in sources), None)
+    # Packet cadence and Windows presentation data cannot establish Mac rendering stability.
+    candidates = ("player-live",) if direction in MAC_PAIR else ("presentmon", "player-live", "mac-receiver")
+    primary = next((n for n in candidates if n in sources), None)
     windows = dict(sources[primary], source=primary) if primary else None
     source_info = window_summary(source, low) if source else None
 
@@ -540,7 +544,7 @@ def main(argv=None):
 
     def common(p, direction=True):
         if direction:
-            p.add_argument("--direction", choices=DIRECTIONS, required=True)
+            p.add_argument("--direction", choices=DIRECTIONS + MAC_PAIR, required=True)
         p.add_argument("--tier", choices=sorted(TIERS), default="1080p60")
         p.add_argument("--seconds", type=int, default=300)
         p.add_argument("--allow-unmeasured", action="store_true",

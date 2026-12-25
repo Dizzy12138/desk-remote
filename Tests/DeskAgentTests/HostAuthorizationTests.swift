@@ -255,7 +255,7 @@ struct HostAuthorizationTests {
     @Test func staleTransferCannotRestoreAuthorizationAfterRevocation() async throws {
         let temp = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
-        let files = PeerFileHost(api: try DeskAPI(server: "http://127.0.0.1:1"), incomingDirectory: temp)
+        let files = PeerFileHost(api: try DeskAPI(server: RTCBuild.lab ? DeskAPI.defaultServer : "http://127.0.0.1:1"), incomingDirectory: temp)
         let session = try event().localDevice.activeSession
         await files.observe(session: session, generation: 1)
         let epoch = await files.transferEpoch

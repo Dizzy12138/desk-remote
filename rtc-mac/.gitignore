@@ -1,0 +1,3 @@
+Vendor/
+.build/
+__pycache__/

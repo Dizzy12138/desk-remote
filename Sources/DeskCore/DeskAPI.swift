@@ -3,7 +3,11 @@ import Foundation
 import Security
 
 public enum DeskClientInfo {
+    #if DESK_RTC2 && os(macOS)
+    public static let version = "2.0.0"
+    #else
     public static let version = "1.0.1"
+    #endif
     #if os(iOS)
     public static let platform = "ios"
     #else
@@ -125,6 +129,8 @@ public struct DeskDevice: Decodable, Identifiable, Sendable {
 }
 
 public struct DeskHostSession: Codable, Equatable, Sendable {
+    public let rtc: Bool?
+    public let rtcFileMB: Int?
     public let lease: String
     public let controllerName: String
     public let controllerOrgName: String
@@ -263,6 +269,9 @@ public struct DeskManagedPolicy: Equatable, Sendable {
     public let disableAutoUpdate: Bool
 
     public static func current() -> Self {
+        #if DESK_RTC_LAB
+        return Self(server: nil, ticket: nil, mode: .deploy, updateURL: nil, disableAutoUpdate: true)
+        #else
         var values: [String: Any] = [:]
         let managedPlist = URL(fileURLWithPath: "/Library/Managed Preferences/com.deskremote.plist")
         if let dict = NSDictionary(contentsOf: managedPlist) as? [String: Any] {
@@ -289,6 +298,7 @@ public struct DeskManagedPolicy: Equatable, Sendable {
             updateURL: (values["UpdateURL"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
             disableAutoUpdate: (values["DisableAutoUpdate"] as? Bool) == true
         )
+        #endif
     }
 
     public var enrollmentLink: DeskEnrollmentLink? {
@@ -309,6 +319,8 @@ public struct DeskUpdateStatus: Decodable, Equatable, Sendable {
 }
 
 public struct DeskLease: Decodable, Sendable {
+    public let rtc: Bool?
+    public let rtcFileMB: Int?
     public let lease: String
     public let state: String?
     public let address: String?
@@ -677,7 +689,11 @@ public struct DeskHostEventPayload: Decodable, Sendable {
 }
 
 public struct DeskAPI: Sendable {
+    #if DESK_RTC_LAB
+    public static let defaultServer = "https://desk2-test.dizzyma.com:44206"
+    #else
     public static let defaultServer = "https://183.195.251.174:44205"
+    #endif
     public static let pinnedBootstrapCertSHA256 = "f66d8380de5c03468c3ccc7ac32f9398d64cb7ca4031b731c194e07719c50ef8"
     public static let pinnedBootstrapPublicKeySHA256 = "fabf4ce9c9ee1b172a8fb5e4e5bff68ef8736c589c832f99c500c25d38884215"
     public static let pinnedBootstrapHosts: Set<String> = [
@@ -712,6 +728,9 @@ public struct DeskAPI: Sendable {
 
     public init(server: String, key: String = "",
                 onRecovery: (@MainActor @Sendable (Int) throws -> Void)? = nil) throws {
+        #if DESK_RTC_LAB
+        guard server == Self.defaultServer else { throw DeskError.invalidServer }
+        #endif
         self.onRecovery = onRecovery
         guard let parts = URLComponents(string: server), let host = parts.host, !host.isEmpty,
               parts.scheme == "https" || (parts.scheme == "http" && host == "127.0.0.1"),
@@ -912,6 +931,9 @@ public struct DeskAPI: Sendable {
             "platform": DeskClientInfo.platform,
             "clientVersion": DeskClientInfo.version,
         ]
+        #if DESK_RTC2 && os(macOS)
+        body["rtc"] = true
+        #endif
         if let issue { body["healthReason"] = issue.rawValue }
         if let unattended { body["unattended"] = unattended }
         if let displays {
@@ -1109,6 +1131,11 @@ public struct DeskAPI: Sendable {
     ) async throws -> T {
         var request = URLRequest(url: url)
         if let timeout { request.timeoutInterval = timeout }
+        #if DESK_RTC2 && os(macOS)
+        if method == "POST", ["session", "direct-session"].contains(url.lastPathComponent) {
+            request.setValue("rtc2", forHTTPHeaderField: "X-Desk-Transport")
+        }
+        #endif
         request.httpMethod = method
         request.setValue("no-cache, no-store", forHTTPHeaderField: "Cache-Control")
         request.setValue(DeskClientInfo.platform, forHTTPHeaderField: "X-Desk-Client-Platform")
@@ -1239,7 +1266,7 @@ public enum StreamQuality: String, CaseIterable, Identifiable, Sendable {
         #if os(macOS)
         // Match the negotiated output, including auto quality. These flags
         // apply to this stream only and leave Moonlight preferences untouched.
-        if paceMetal && (profile.width, profile.height, profile.fps) == (1920, 1080, 60) {
+        if paceMetal && profile.fps == 60 && profile.width <= 1920 && profile.height <= 1080 {
             arguments += ["--vsync", "--frame-pacing"]
         } else if profile.fps == 60 && ((profile.width, profile.height) == (3840, 2160)
                                 || (profile.width, profile.height) == (2560, 1440)

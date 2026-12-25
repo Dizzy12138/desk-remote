@@ -38,6 +38,7 @@ async function runMigrations(environment) {
 
 async function main(environment) {
   const app = await createDeskServer({
+    rtcLab: environment.DESK_RTC_LAB === '1',
     databaseUrl: databaseUrl(environment),
     adminKey: environment.DESK_ADMIN_KEY,
     network: headscaleFromEnvironment(environment),

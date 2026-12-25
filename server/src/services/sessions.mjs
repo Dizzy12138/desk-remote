@@ -173,11 +173,13 @@ async function publishLeasePolicy(app, shard, lease, { createPairing = false } =
  * @param device      row with id, org_id, name, address, lastSeen, ready, healthReason and, for password methods, password
  * @param method      'assigned' | 'password' | 'assistance' | 'external-assistance'
  */
-export async function startSession(app, { controller, device, method, displayIndex = 0, quality = 'auto', ip }) {
+export async function startSession(app, { controller, device, method, rtc = false, displayIndex = 0, quality = 'auto', ip }) {
   const { db, network, now, bus } = app.desk;
+  if (app.desk.rtcLab && !rtc) throw issue(409, 'RTC_REQUIRED', '测试环境仅允许 WebRTC 直连');
   const temporary = method !== 'assigned';
   const assistance = method === 'assistance' || method === 'external-assistance';
   await assertCanStartSession(db, device.org_id, now()); // fast fail; re-checked under lock below
+  if (Boolean(device.rtc) !== rtc) throw issue(409, 'TRANSPORT_MISMATCH', '两端串流版本不一致，请将两端升级到同一版本');
   const status = deviceStatus(device, now());
   if (status !== 'ready') throw unavailable(device, status);
 
@@ -196,11 +198,12 @@ export async function startSession(app, { controller, device, method, displayInd
       SELECT require_host_consent, network_shard, allow_file_transfer, max_file_transfer_mb
       FROM organizations WHERE id = $1
     `, [device.org_id]);
-  const requireConsent = Boolean(orgPolicy?.require_host_consent) || method === 'external-assistance';
+  const requireConsent = app.desk.rtcLab || Boolean(orgPolicy?.require_host_consent) || method === 'external-assistance';
   const deviceShard = orgPolicy?.network_shard ?? 'default';
   const capabilities = {
     ...directCapabilities,
-    fileTransfer: Boolean(orgPolicy?.allow_file_transfer && device.p2pFilePort && device.address),
+    ...(rtc ? { rtc: true } : {}),
+    fileTransfer: !rtc && Boolean(orgPolicy?.allow_file_transfer && device.p2pFilePort && device.address),
     maxFileTransferMb: orgPolicy?.max_file_transfer_mb ?? 50,
   };
   const displays = Array.isArray(device.displays) ? device.displays : [];
@@ -212,7 +215,7 @@ export async function startSession(app, { controller, device, method, displayInd
     : null;
 
   let source = null;
-  if (network) {
+  if (network && !rtc) {
     if (controller.networkShard && controller.networkShard !== deviceShard) {
       throw issue(409, 'CROSS_SHARD_ASSISTANCE_UNSUPPORTED', '对方组织使用独立组网分片，不支持跨分片直连');
     }
@@ -246,14 +249,14 @@ export async function startSession(app, { controller, device, method, displayInd
         FOR SHARE OF c
       `, [controller.id]);
       const current = await one(client, `
-        SELECT d.connection_password, d.assistance_password, d.assistance_expires, d.address,
+        SELECT d.connection_password, d.assistance_password, d.assistance_expires, d.address, d.rtc,
                o.require_host_consent, o.allow_external_assistance, o.network_shard
         FROM devices d JOIN organizations o ON o.id = d.org_id
         WHERE d.id = $1 AND d.org_id = $2 AND NOT d.disabled AND NOT o.disabled
         FOR SHARE OF d
       `, [device.id, device.org_id]);
       const currentPassword = assistance ? current?.assistance_password : current?.connection_password;
-      if (!authorized || !current || current.address !== device.address || current.network_shard !== deviceShard ||
+      if (!authorized || !current || current.rtc !== rtc || current.address !== device.address || current.network_shard !== deviceShard ||
           (temporary && currentPassword !== device.password) || (assistance && current.assistance_expires <= now()) ||
           (current.require_host_consent && !requireConsent) ||
           (method === 'external-assistance' && !current.allow_external_assistance) ||
@@ -264,12 +267,12 @@ export async function startSession(app, { controller, device, method, displayInd
         INSERT INTO leases (
           device_id, id, expires, controller_id, temporary, state, method,
           controller_name, controller_org_id, controller_org_name, source_address, started_at, display_index,
-          transfer_token, stream_tier
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+          transfer_token, stream_tier, rtc
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
       `, [
         device.id, lease, expires, controller.id, temporary, state, method,
         controllerLabel, controller.orgId, controllerOrgName, source, requireConsent ? null : issuedAt, displayIndex,
-        transferToken, quality,
+        transferToken, quality, rtc,
       ]);
       if (assistance) {
         const consumed = (await client.query(`
@@ -300,8 +303,9 @@ export async function startSession(app, { controller, device, method, displayInd
     return { lease, state: 'pending', expires, deviceID: device.id, displayIndex, displays, capabilities, stream };
   }
   if (!source) {
+    if (rtc && replaced.some(row => row.state === 'active')) await publishLeasePolicy(app, deviceShard, lease);
     await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
-    return { lease, state: 'active', expires, address: device.address, displayIndex, displays, capabilities, stream, p2p };
+    return { lease, state: 'active', expires, ...(rtc ? { deviceID: device.id, rtc: true, rtcFileMB: orgPolicy?.allow_file_transfer ? capabilities.maxFileTransferMb : 0 } : {}), address: device.address, displayIndex, displays, capabilities, stream, p2p };
   }
   const pin = await publishLeasePolicy(app, deviceShard, lease, { createPairing: true });
   await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
@@ -379,7 +383,7 @@ export async function decideHostSession(app, { deviceId, orgId, networkShard = n
     await notifyLeasesRevoked(bus, [{ id: leaseId, device_id: deviceId }], app.log);
     throw revoked();
   }
-  await publishLeasePolicy(app, shard, leaseId);
+  if (!approved.rtc) await publishLeasePolicy(app, shard, leaseId);
   await notify(bus, `host:${deviceId}`, { type: 'consent-approved', lease: leaseId });
   await notify(bus, `lease:${leaseId}`, { type: 'consent-approved' });
   return { ok: true, state: 'active', method: approved.method };
@@ -420,7 +424,7 @@ export async function inspectControllerSession(app, { controllerId, leaseId }) {
   const { db, now } = app.desk;
   const timestamp = now();
   const row = await one(db, `
-    SELECT l.id, l.device_id, l.state, l.expires, l.display_index AS "displayIndex",
+    SELECT l.id, l.device_id, l.state, l.rtc, l.expires, l.display_index AS "displayIndex",
            d.address, d.displays, d.media, p.pin, d.p2p_file_port AS "p2pFilePort", l.transfer_token AS "transferToken",
            o.allow_file_transfer AS "allowFileTransfer",
            o.max_file_transfer_mb AS "maxFileTransferMb", l.stream_path AS "streamPath", l.stream_tier AS quality
@@ -437,7 +441,8 @@ export async function inspectControllerSession(app, { controllerId, leaseId }) {
   if (row && row.expires > timestamp) {
     const capabilities = {
       ...directCapabilities,
-      fileTransfer: Boolean(row.allowFileTransfer && row.p2pFilePort && row.address && row.transferToken),
+      ...(row.rtc ? { rtc: true } : {}),
+      fileTransfer: !row.rtc && Boolean(row.allowFileTransfer && row.p2pFilePort && row.address && row.transferToken),
       maxFileTransferMb: row.maxFileTransferMb ?? 50,
     };
     const displays = Array.isArray(row.displays) ? row.displays : [];
@@ -446,12 +451,12 @@ export async function inspectControllerSession(app, { controllerId, leaseId }) {
     });
     if (row.state === 'pending') {
       return {
-        lease: row.id, state: 'pending', expires: row.expires, deviceID: row.device_id,
+        ...(row.rtc ? { rtc: true } : {}), lease: row.id, state: 'pending', expires: row.expires, deviceID: row.device_id,
         displayIndex: row.displayIndex ?? 0, displays, capabilities, stream,
       };
     }
     return {
-      lease: row.id, state: 'active', expires: row.expires, address: row.address,
+      ...(row.rtc ? { rtc: true, rtcFileMB: row.allowFileTransfer ? capabilities.maxFileTransferMb : 0 } : {}), lease: row.id, state: 'active', expires: row.expires, address: row.address,
       ...(row.pin ? { pin: row.pin } : {}), deviceID: row.device_id,
       displayIndex: row.displayIndex ?? 0, displays, capabilities, stream,
       controls: inactiveControls,

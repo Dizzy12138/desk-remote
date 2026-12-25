@@ -136,7 +136,7 @@ actor HostAuthorization {
             snapshot = Snapshot(generation: generation, session: fresh)
             deadline = limit
             nextCheck = min(start + .seconds(connected ? 10 : 2), limit - .seconds(4))
-            guard let fresh else { replaceJob(nil); return }
+            guard let fresh, fresh.rtc != true else { replaceJob(nil); return }
             // A live SSE connection can still miss the first PIN, or a mobile client's new PIN.
             let sessionVersion = generation
             let revision = jobRevision

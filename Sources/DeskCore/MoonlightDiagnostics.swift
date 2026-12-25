@@ -1,17 +1,18 @@
 #if os(macOS)
 import Foundation
 
-/// A short-lived optimization for an explicitly disconnected, paired desktop.
+/// A short-lived optimization for a recently streamed, paired desktop.
 /// Never persisted and never used to authorize access or infer a network path.
 public struct RecentDesktop: Sendable {
     private let device, address: String
     private let profile, executable: URL
     private let created: ContinuousClock.Instant
+    public let networkLossPercent: Double?
     private let inode: ino_t
     private let modified: timespec
 
     public init?(device: String, address: String, profile: URL, executable: URL,
-                 now: ContinuousClock.Instant = .now) {
+                 networkLossPercent: Double? = nil, now: ContinuousClock.Instant = .now) {
         var info = stat()
         guard !device.isEmpty, isTailnetIPv4(address), executable.lastPathComponent == "Moonlight",
               MoonlightDiagnostics.canCheckPairing(in: profile, requireHost: true),
@@ -21,6 +22,7 @@ public struct RecentDesktop: Sendable {
         self.address = address
         self.profile = profile
         self.executable = executable
+        self.networkLossPercent = networkLossPercent
         created = now
         inode = info.st_ino
         modified = info.st_mtimespec
@@ -28,12 +30,23 @@ public struct RecentDesktop: Sendable {
 
     public func matches(device: String?, address: String, profile: URL, executable: URL,
                         now: ContinuousClock.Instant = .now) -> Bool {
-        guard now >= created, now - created < .seconds(15), device == self.device,
+        guard now >= created, now - created < .seconds(60), device == self.device,
               address == self.address, profile.path == self.profile.path, executable == self.executable,
               let current = Self(device: self.device, address: address, profile: profile,
                                  executable: executable, now: now) else { return false }
         return current.inode == inode && current.modified.tv_sec == modified.tv_sec &&
             current.modified.tv_nsec == modified.tv_nsec
+    }
+}
+
+extension DeskStreamProfile {
+    /// Reserve headroom on a lossy reconnect before dropping resolution or frame rate.
+    /// The server profile remains the authorization and fallback reference.
+    public func reconnectBudget(lossPercent: Double?) -> Self {
+        guard let lossPercent, (3...100).contains(lossPercent), bitrateKbps > 3000 else { return self }
+        let budget = lossPercent >= 10 ? bitrateKbps / 2 : bitrateKbps - bitrateKbps / 4
+        return Self(tier: tier, width: width, height: height, fps: fps, codec: codec,
+                    bitrateKbps: max(3000, budget))
     }
 }
 
@@ -96,6 +109,7 @@ public enum MoonlightVideoState: Equatable, Sendable {
 public struct MoonlightSample: Sendable {
     public private(set) var state: MoonlightVideoState
     public private(set) var decoderFailed = false
+    public private(set) var networkLossPercent: Double?
     private var poorOffset: Int64?
     private var source: UInt64 = 0
 
@@ -106,6 +120,11 @@ public struct MoonlightSample: Sendable {
         if source != inode || !contiguous { poorOffset = nil }
         source = inode
         for line in text.split(whereSeparator: \.isNewline) {
+            let prefix = "Frames dropped by your network connection: "
+            if line.hasPrefix(prefix), line.last == "%",
+               let loss = Double(line.dropFirst(prefix.count).dropLast()), (0...100).contains(loss) {
+                networkLossPercent = loss
+            }
             if line.hasSuffix("Failed to recreate decoder after reset") { decoderFailed = true }
             if line.contains("Starting video stream...") || line.contains("Global video stats")
                 || line.contains("Stopping video stream") || line.contains("Terminating connection") {

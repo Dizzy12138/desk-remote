@@ -170,7 +170,7 @@ export default async function hostRoutes(app) {
       body: {
         type: 'object', required: ['ready'],
         properties: {
-          ready: { type: 'boolean' },
+          rtc: { type: 'boolean' }, ready: { type: 'boolean' },
           address: { type: ['string', 'null'] },
           healthReason: { type: ['string', 'null'], enum: [...hostHealthReasons.keys(), null] },
           platform: { type: ['string', 'null'], enum: ['macos', 'windows', null] },
@@ -208,6 +208,9 @@ export default async function hostRoutes(app) {
     const credential = bearer(request);
     if (!credential) throw issue(401, 'DEVICE_UNAUTHORIZED', '设备密钥无效');
     const { ready, address, healthReason, platform, unattended, displays, media, p2pFilePort } = request.body;
+    if (app.desk.rtcLab && (!request.body.rtc || address || p2pFilePort)) {
+      throw issue(409, 'RTC_REQUIRED', '测试环境仅接收 WebRTC 直连设备');
+    }
     const rawVersion = request.body.clientVersion ?? request.headers['x-desk-client-version'] ?? null;
     const clientVersion = typeof rawVersion === 'string' && validSemver(rawVersion.trim()) ? rawVersion.trim() : null;
     if ((request.body.clientVersion != null && !validSemver(request.body.clientVersion)) ||
@@ -218,7 +221,7 @@ export default async function hostRoutes(app) {
     const resolvedPlatform = platform ?? (['macos', 'windows'].includes(headerPlatform) ? headerPlatform : null);
     const credentialHash = hash(credential);
     const result = await db.query(`
-      UPDATE devices d SET last_seen = $1, ready = $2, address = COALESCE($3, d.address), health_reason = $4,
+      UPDATE devices d SET last_seen = $1, ready = $2, rtc = $13, address = CASE WHEN $13 THEN '' ELSE COALESCE($3, d.address) END, health_reason = $4,
         platform = COALESCE($5, d.platform), client_version = COALESCE($6, d.client_version),
         unattended = COALESCE($7, d.unattended), displays = COALESCE($8::jsonb, d.displays),
         media = COALESCE($10::jsonb, d.media),
@@ -236,7 +239,7 @@ export default async function hostRoutes(app) {
       credentialHash,
       media === undefined ? null : JSON.stringify(media),
       p2pFilePort !== undefined,
-      p2pFilePort ?? null,
+      p2pFilePort ?? null, request.body.rtc === true,
     ]);
     if (!result.rowCount) {
       if (await one(db, 'SELECT 1 FROM devices WHERE credential = $1', [credentialHash])) {
@@ -253,7 +256,7 @@ export async function loadHostBundle(app, host, request) {
   const { db, now } = app.desk;
   const timestamp = now();
   const device = await one(db, `
-    SELECT d.access_code AS code, d.last_seen AS "lastSeen", d.address, d.ready, d.health_reason AS "healthReason",
+    SELECT d.rtc, l.rtc AS "leaseRTC", d.access_code AS code, d.last_seen AS "lastSeen", d.address, d.ready, d.health_reason AS "healthReason",
            l.id, l.state, l.method, l.controller_name AS "controllerName", l.controller_org_id AS "controllerOrgId",
            l.controller_org_name AS "controllerOrgName", l.expires, l.started_at AS "startedAt",
            l.display_index AS "displayIndex", l.transfer_token AS "transferToken",
@@ -282,11 +285,11 @@ export async function loadHostBundle(app, host, request) {
     pendingSession: lease?.state === 'pending' ? { ...summary, expires: lease.expires } : null,
     activeSession: lease?.state === 'active'
       ? {
-        controllerAddress: lease.controllerAddress, directOnly: true,
+        ...(lease.leaseRTC ? { rtc: true, rtcFileMB: lease.allowFileTransfer ? lease.maxFileTransferMb : 0 } : {}), controllerAddress: lease.controllerAddress, directOnly: true,
         ...summary, startedAt: lease.startedAt, expires: lease.expires,
         displayIndex: lease.displayIndex ?? 0, controls: inactiveControls,
         // Peer-to-peer file transfer: the controller presents this token to the host's mesh file port.
-        transfer: lease.transferToken && lease.allowFileTransfer
+        transfer: !lease.leaseRTC && lease.transferToken && lease.allowFileTransfer
           ? { token: lease.transferToken, maxFileTransferMb: lease.maxFileTransferMb }
           : null,
       }

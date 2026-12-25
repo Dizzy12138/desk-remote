@@ -11,7 +11,7 @@ vendor="${DESK_VENDOR_DIR:-}"
 bundle="${DESK_APP_OUTPUT:-$PWD/local/Desk Remote.app}"
 sign_identity="${DESK_CODESIGN_IDENTITY:--}"
 if [[ "${DESK_BUILD_MODE:-test}" == release ]]; then
-    if [[ "$sign_identity" != "Developer ID Application: "* || -z "$vendor" ||
+    if [[ "$sign_identity" != "Developer ID Application: "* || ( -z "$vendor" && "${DESK_RTC2:-0}" != 1 ) ||
           -n "$profile" || -n "$controller_profile" ]]; then
         echo '正式应用需要 Developer ID 签名和完整串流组件，禁止预置登记票据。' >&2
         exit 1

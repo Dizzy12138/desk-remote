@@ -56,7 +56,8 @@ export default async function publicRoutes(app) {
       region: app.desk.region,
       allowSelfSignup: app.desk.allowSelfSignup,
       capabilities: {
-        directOnly: true, relayAllowed: false, leaseScopedAccess: true,
+        ...(app.desk.rtcLab ? { rtcLab: true } : {}),
+        directOnly: true, relayAllowed: false, leaseScopedAccess: true, rtc: true,
         fileRelay: false, clipboardRelay: false, windowsPackages: ['exe', 'msi'],
       },
       components: {

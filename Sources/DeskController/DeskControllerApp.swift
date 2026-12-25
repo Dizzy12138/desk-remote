@@ -75,7 +75,7 @@ private struct HostMenuBarView: View {
             Divider()
         }
         if let active = hostMonitor.localDevice?.activeSession {
-            Text("正在被远控：\(active.displayCaller)")
+            Text(RTCBuild.enabled ? "正在共享屏幕给 \(active.displayCaller)" : "正在被远控：\(active.displayCaller)")
             Button("立即断开被控连接") {
                 Task { await hostMonitor.disconnectHost(lease: active.lease) { model.sessionError = $0 } }
             }
@@ -274,6 +274,7 @@ private struct ControllerView: View {
         }
     }
 
+    @AppStorage("rtcQuality") private var rtcQuality = 0
     @AppStorage("streamQuality") private var quality = StreamQuality.auto
 
     private static let accent = Color(red: 35 / 255, green: 87 / 255, blue: 222 / 255)
@@ -435,6 +436,11 @@ private struct ControllerView: View {
             guard !checkedAutomaticRegistration else { return }
             checkedAutomaticRegistration = true
             await hostMonitor.reload()
+            if RTCBuild.lab, model.settings == nil, hostMonitor.identityIssue == nil,
+               hostMonitor.hostServer == nil, panel == nil {
+                panel = .settings
+                return
+            }
             if let deploymentProfile, hostMonitor.identityIssue == nil {
                 await registerLocalDevice(deploymentProfile)
                 return
@@ -536,11 +542,23 @@ private struct ControllerView: View {
                 .help("构建提交；用于确认正在运行的是哪一次构建")
             Spacer()
             if model.settings != nil {
-                Picker("画质", selection: $quality) {
-                    ForEach(StreamQuality.allCases) { Text($0.rawValue).tag($0) }
+                if RTCBuild.enabled {
+                    Picker("画质", selection: $rtcQuality) {
+                        Text("自动").tag(0)
+                        Text("720p").tag(1)
+                        Text("1080p").tag(2)
+                        Text("4K").tag(3)
+                    }
+                    .fixedSize()
+                    .disabled(model.activeLease != nil || model.busy)
+                    .help("最高 60 FPS。连接后可在播放窗口切换，自动模式按网络在 720p 和 1080p 间调整。")
+                } else {
+                    Picker("画质", selection: $quality) {
+                        ForEach(StreamQuality.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .fixedSize()
+                    .disabled(model.activeLease != nil || model.busy)
                 }
-                .fixedSize()
-                .disabled(model.activeLease != nil || model.busy)
                 if model.activeLease != nil { Button("断开远控", action: model.disconnect) }
             }
             Button { panel = .support } label: {
@@ -599,7 +617,7 @@ private struct ControllerView: View {
                             .background(Color.orange.opacity(0.2), in: Capsule())
                     }
                 }
-                Text("允许后对方才能查看画面并控制这台 Mac，你可以随时断开连接。")
+                Text(RTCBuild.enabled ? "允许后对方可观看主屏幕。键鼠控制需要你另行允许。" : "允许后对方才能查看画面并控制这台 Mac，你可以随时断开连接。")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
@@ -621,29 +639,31 @@ private struct ControllerView: View {
         HStack(spacing: 12) {
             Image(systemName: "bolt.horizontal.circle.fill").foregroundStyle(.green).font(.title3)
             VStack(alignment: .leading, spacing: 2) {
-                Text("这台 Mac 正在被远程控制：\(active.displayCaller)")
+                Text(RTCBuild.enabled ? "正在共享屏幕给 \(active.displayCaller)" : "这台 Mac 正在被远程控制：\(active.displayCaller)")
                     .font(.callout.weight(.semibold))
-                Text(active.external ? "跨组织临时协助进行中" : "远程会话进行中")
+                Text(RTCBuild.enabled ? "点菜单栏共享图标可更换屏幕、共享声音或允许本次控制。" : (active.external ? "跨组织临时协助进行中" : "远程会话进行中"))
                     .font(.caption).foregroundStyle(.secondary)
             }
             Spacer()
-            Button("发送文件给对方…") {
-                let picker = NSOpenPanel()
-                picker.canChooseFiles = true
-                picker.canChooseDirectories = false
-                picker.allowsMultipleSelection = false
-                if picker.runModal() == .OK, let url = picker.url {
-                    Task {
-                        do {
-                            // Bind this request to the selected lease so a subsequent visitor cannot receive it.
-                            _ = try await HostAgentClient.hostCommand(["send-file", active.lease, url.path])
-                            statusBanner = "已提交发送「\(url.lastPathComponent)」，等待对方直连接收。"
-                        } catch { model.sessionError = error.localizedDescription }
+            if !RTCBuild.enabled {
+                Button("发送文件给对方…") {
+                    let picker = NSOpenPanel()
+                    picker.canChooseFiles = true
+                    picker.canChooseDirectories = false
+                    picker.allowsMultipleSelection = false
+                    if picker.runModal() == .OK, let url = picker.url {
+                        Task {
+                            do {
+                                // Bind this request to the selected lease so a subsequent visitor cannot receive it.
+                                _ = try await HostAgentClient.hostCommand(["send-file", active.lease, url.path])
+                                statusBanner = "已提交发送「\(url.lastPathComponent)」，等待对方直连接收。"
+                            } catch { model.sessionError = error.localizedDescription }
+                        }
                     }
                 }
+                .buttonStyle(.bordered)
+                .disabled(active.transfer == nil || active.controllerAddress == nil || active.directOnly != true)
             }
-            .buttonStyle(.bordered)
-            .disabled(active.transfer == nil || active.controllerAddress == nil || active.directOnly != true)
             Button("立即断开") {
                 Task { await hostMonitor.disconnectHost(lease: active.lease) { model.sessionError = $0 } }
             }
@@ -675,7 +695,9 @@ private struct ControllerView: View {
                     }
                 }
             }
-            if let profile = model.activeProfile, let path = model.activePath {
+            if RTCBuild.enabled {
+                Text(model.videoState == .rendering ? "正在观看 · P2P 直连" : "正在建立视频直连…")
+            } else if let profile = model.activeProfile, let path = model.activePath {
                 Text("\(model.videoLoss ? "网络丢帧" : model.videoState.label) · 目标 \(profile.height)p\(profile.fps) · \(path.summary)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -772,7 +794,7 @@ private struct ControllerView: View {
                     devices: model.devices, search: $search, history: $history, localCode: hostMonitor.hostServer == model.settings?.server ? hostMonitor.localDevice?.code : nil, monitorUnavailable: model.monitorError != nil,
                     loading: !model.loaded && model.loading, activeDevice: model.activeDevice,
                     busy: model.busy || model.forceUpdateRequired,
-                    connect: { device in Task { await model.connect(device, quality: quality) } },
+                    connect: { device in Task { await model.connect(device, quality: RTCBuild.enabled ? .auto : quality) } },
                     disconnect: model.disconnect
                 )
             }
@@ -889,7 +911,14 @@ private struct ControllerView: View {
                 .font(.callout).foregroundStyle(device.healthReason == nil ? Color.secondary : .orange)
         }
         // A "ready" host can still fail remote input silently when Sunshine lacks Accessibility.
-        HostPermissionChecklist()
+        if RTCBuild.enabled {
+            Button("设置屏幕录制权限") {
+                if !CGPreflightScreenCaptureAccess() { _ = CGRequestScreenCaptureAccess() }
+                if !CGPreflightScreenCaptureAccess() { HostPermissions.open("Privacy_ScreenCapture") }
+            }
+            Text("仅被控时需要录屏权限。共享时可从菜单栏开启系统声音和键鼠控制。")
+                .font(.caption).foregroundStyle(.secondary)
+        } else { HostPermissionChecklist() }
         if let reason = device.healthReason {
             if ["capture-permission", "accessibility-permission", "capture", "stream"].contains(reason) {
                 PermissionHelp(reason: reason, model: model, monitor: hostMonitor)
@@ -953,7 +982,7 @@ private struct ControllerView: View {
                 let code = directCode
                 let password = directPassword.trimmingCharacters(in: .whitespacesAndNewlines)
                 directPassword = ""
-                Task { await model.connect(code: code, password: password, quality: quality) }
+                Task { await model.connect(code: code, password: password, quality: RTCBuild.enabled ? .auto : quality) }
             } label: {
                 Label(model.settings == nil ? "登录后连接" : "连接", systemImage: "arrow.right")
                     .frame(maxWidth: .infinity)

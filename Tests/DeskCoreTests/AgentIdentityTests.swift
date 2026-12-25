@@ -66,6 +66,17 @@ struct AgentIdentityTests {
         try process.run()
         defer { if process.isRunning { kill(process.processIdentifier, SIGKILL) } }
         var event = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        // Lab must reject loopback before opening a socket. The regular build
+        // exercises SIGTERM while the local listener is holding a request.
+        if RTCBuild.lab {
+            for _ in 0..<250 where process.isRunning { Thread.sleep(forTimeInterval: 0.02) }
+            try #require(!process.isRunning)
+            #expect(poll(&event, 1, 0) == 0)
+            #expect(process.terminationReason == .exit)
+            #expect(process.terminationStatus == 0)
+            #expect(!DeskReception(directory: directory).enabled)
+            return
+        }
         try #require(poll(&event, 1, 5000) == 1)
         try #require(process.isRunning)
         process.terminate()
@@ -101,10 +112,11 @@ struct AgentIdentityTests {
              "deploymentRegistered":true,"hostOnlyDeployment":true}
             """.utf8)
         try original.write(to: file)
-        let link = try DeskEnrollmentLink(server: server, ticket: String(repeating: "y", count: 40), mode: .deploy)
+        // A deliberately unreachable origin keeps both builds offline.
+        let link = "deskremote://enroll?server=http%3A%2F%2F127.0.0.1%3A1&ticket=" + String(repeating: "y", count: 40) + "&mode=deploy"
         let preference = DeskReception(directory: directory)
         #expect(preference.enabled)
-        for arguments in [["pause-reception"], ["resume-reception"], ["setup-url", "--rebind", link.url.absoluteString]] {
+        for arguments in [["pause-reception"], ["resume-reception"], ["setup-url", "--rebind", link]] {
             let response = try command(arguments)
             #expect(response.status != 0)
             #expect(!preference.enabled)
@@ -136,8 +148,8 @@ struct AgentIdentityTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let original = Data(#"{"id":"\#(identity)","hostOnlyDeployment":true}"#.utf8)
         try original.write(to: file)
-        let link = try DeskEnrollmentLink(server: server, ticket: String(repeating: "y", count: 40), mode: .deploy)
-        for arguments in [["registered-server"], ["local-identity"], ["enroll"], ["request-registration", server],
+        let link = try DeskEnrollmentLink(server: RTCBuild.lab ? DeskAPI.defaultServer : server, ticket: String(repeating: "y", count: 40), mode: .deploy)
+        for arguments in [["registered-server"], ["local-identity"], ["enroll"], ["request-registration", link.server],
                           ["setup-url", link.url.absoluteString], ["setup-url", "--rebind", link.url.absoluteString],
                           ["once"], ["run"]] {
             let result = try command(arguments)

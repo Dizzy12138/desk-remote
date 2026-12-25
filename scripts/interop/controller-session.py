@@ -106,7 +106,14 @@ case "$1" in
     esac
     if [ "$(cat scenario)" = resume ]; then
       echo 'Received first video packet after 8 ms' > "$own/Moonlight-1.log"
-      if grep -q '^play$' actions; then echo replay >> actions; exec /bin/sleep 10; fi
+      if grep -q '^play$' actions; then
+        case " $* " in
+          *" --bitrate 6000 "*) echo replay >> actions; exec /bin/sleep 10 ;;
+          *) exit 96 ;;
+        esac
+      fi
+      case " $* " in *" --bitrate 12000 "*) ;; *) exit 97 ;; esac
+      echo 'Frames dropped by your network connection: 18.86%' >> "$own/Moonlight-1.log"
     fi
     echo play >> actions
     if [ "$(cat scenario)" = capture ]; then

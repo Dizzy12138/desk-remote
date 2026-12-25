@@ -205,7 +205,7 @@ test('unattended host flag, multi-display inventory, and live mid-session displa
   }
 });
 
-test('macOS and Windows swap roles using device codes, host consent, pairing and direct-only leases', async context => {
+async function swapDesktopRoles(context, peerPlatform) {
   let now = 1_000_000;
   let grants = [];
   const network = fakeNetwork();
@@ -239,10 +239,10 @@ test('macOS and Windows swap roles using device codes, host consent, pairing and
     return { id, credential, controllerKey, address, tag, code, passwordHash, heartbeat };
   }
   const mac = await desktop('macos', '100.64.0.22');
-  const win = await desktop('windows', '100.64.0.23');
-  assert.notEqual(mac.code, win.code);
+  const peer = await desktop(peerPlatform, '100.64.0.23');
+  assert.notEqual(mac.code, peer.code);
 
-  for (const [controller, host] of [[mac, win], [win, mac]]) {
+  for (const [controller, host] of [[mac, peer], [peer, mac]]) {
     const consent = host === mac;
     const quality = consent ? '1080p60' : '2160p60';
     await call('PATCH', '/v1/admin/organization', admin, { requireHostConsent: consent });
@@ -305,7 +305,13 @@ test('macOS and Windows swap roles using device codes, host consent, pairing and
       events.close();
     }
   }
-});
+}
+
+test('macOS and Windows swap roles using device codes, host consent, pairing and direct-only leases',
+  context => swapDesktopRoles(context, 'windows'));
+
+test('two Macs with the same name swap roles using distinct device codes and direct-only leases',
+  context => swapDesktopRoles(context, 'macos'));
 
 test('mobile web workspace PWA assets and personal mobile controller provisioning follow user grants', async context => {
   const { request, base } = await startServer(context);

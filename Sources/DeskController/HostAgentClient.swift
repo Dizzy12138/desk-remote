@@ -75,7 +75,7 @@ enum HostAgentClient {
         guard output.contains("disabled services = {"), output.contains("}") else { return .unavailable }
         for line in output.split(separator: "\n") {
             let parts = line.components(separatedBy: "=>").map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.first == "\"local.deskremote.agent\"" else { continue }
+            guard parts.first == "\"\(RTCBuild.agentLabel)\"" else { continue }
             guard parts.count == 2 else { return .unavailable }
             switch parts[1] {
             case "disabled", "true": return .disabled
@@ -87,11 +87,11 @@ enum HostAgentClient {
     }
 
     static func loginState() async -> LoginState {
-        let plist = URL.homeDirectory.appending(path: "Library/LaunchAgents/local.deskremote.agent.plist")
+        let plist = URL.homeDirectory.appending(path: "Library/LaunchAgents/\(RTCBuild.agentLabel).plist")
         if FileManager.default.fileExists(atPath: plist.path) {
             guard let bytes = try? Data(contentsOf: plist),
                   let job = (try? PropertyListSerialization.propertyList(from: bytes, format: nil)) as? [String: Any],
-                  job["Label"] as? String == "local.deskremote.agent" else { return .unavailable }
+                  job["Label"] as? String == "\(RTCBuild.agentLabel)" else { return .unavailable }
             if (job["Disabled"] as? NSNumber)?.boolValue == true { return .disabled }
         }
         guard let data = try? await run(executable: URL(fileURLWithPath: "/bin/launchctl"),
@@ -104,7 +104,7 @@ enum HostAgentClient {
     static func wakeRestoredAgent() async {
         guard !DeskReception().agentRunning, await loginState() == .enabled else { return }
         _ = try? await run(executable: URL(fileURLWithPath: "/bin/launchctl"),
-                           arguments: ["kickstart", "gui/\(getuid())/local.deskremote.agent"])
+                           arguments: ["kickstart", "gui/\(getuid())/\(RTCBuild.agentLabel)"])
     }
 
     static func spawnBackgroundAgent() -> Process? {

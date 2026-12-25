@@ -67,9 +67,11 @@ export function negotiateStream({
   const codec = bestCodec(media?.encoders);
   const requested = quality === 'auto' || !tiers.some(tier => tier.id === quality) ? null : quality;
   const startIndex = requested ? tiers.findIndex(tier => tier.id === requested) : 0;
-  // 4K only makes sense from a 4K-class source; otherwise start at the tier closest to the source height.
-  const sourceIndex = tiers.findIndex(tier => tier.height <= source.height + 8);
-  const directStart = Math.max(startIndex, sourceIndex === -1 ? tiers.length - 1 : sourceIndex);
+  // Below 1080p, clamp the dimensions in profileFor without forcing the 30 fps fallback.
+  const heightLimit = Math.max(source.height + 8, tiers.at(-1).height);
+  const fpsLimit = Math.max(media?.maxFps ?? 60, tiers.at(-1).fps);
+  const directStart = tiers.findIndex((tier, index) =>
+    index >= startIndex && tier.height <= heightLimit && tier.fps <= fpsLimit);
   const direct = tiers.slice(directStart).map(tier => profileFor(tier, source, codec));
   return {
     quality: requested ?? 'auto',
