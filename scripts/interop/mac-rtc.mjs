@@ -147,6 +147,10 @@ try {
     SELECT gen_random_uuid()::text, org_id, 'user', $1, 'device', $2, 0 FROM devices WHERE id = $2`,
     [(await app.desk.db.query("SELECT id FROM users WHERE email = 'owner@example.com'")).rows[0].id, device.id]);
   const page = await viewers.newPage({ viewport: { width: 1280, height: 800 }, locale: 'zh-CN' });
+  await page.addInitScript(() => {
+    const Original = window.RTCPeerConnection;
+    window.RTCPeerConnection = class extends Original { constructor(...args) { super(...args); window.lastPeer = this; } };
+  });
   await page.goto(`${origin}/mobile`);
   await page.fill('#mobile-email', 'owner@example.com');
   await page.fill('#mobile-password', password);
@@ -181,7 +185,19 @@ try {
   const result = await open();
   console.log(`web viewer: ${typeof result === 'number' ? `picture ${result} ms after the click` : result}`);
   await screen('sharing');
-  await tccLog();
+  if (typeof result !== 'number') {
+    // Connect again with the media program's own messages kept. The agent, not this program, holds the permission.
+    await close();
+    const helper = `${bundle}/Contents/MacOS/DeskRTC`;
+    const messages = join(output, 'media.log');
+    await sh(`sudo mv "${helper}" "${helper}.real"; printf '#!/bin/bash\\nexec "%s.real" "$@" 2>>"%s"\\n' "${helper}" "${messages}" | sudo tee "${helper}" >/dev/null; sudo chmod 755 "${helper}"`);
+    const again = open();
+    await sleep(12_000);
+    console.log(`viewer: ${await page.evaluate(async () => JSON.stringify([...(await window.lastPeer.getStats()).values()].filter(r => ['inbound-rtp', 'codec', 'transport'].includes(r.type))))}`);
+    console.log(`again: ${await again}`);
+    await screen('sharing-again');
+    console.log(`--- media program\n${readFileSync(messages, 'utf8').slice(0, 6000)}`);
+  }
   assert.equal(typeof result, 'number', 'a picture');
 
   // 3. This desktop in the web viewer, with control allowed from the menu bar like a person would.
