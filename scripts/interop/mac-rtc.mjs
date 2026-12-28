@@ -7,7 +7,7 @@
 //   node scripts/interop/mac-rtc.mjs <Desk Remote 2.0 pkg> <output directory>
 // Changes system privacy settings and /Applications. For throwaway CI machines only.
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
@@ -182,22 +182,24 @@ try {
   await sleep(2500);
   await screen('second-question');
   console.log(`second question answered in ${await ui('dialog', '-', 'Allow')}`);
-  const result = await open();
+  // Reads the media program's messages from outside. The agent normally keeps them to itself.
+  const trace = spawn('sudo', ['/usr/sbin/dtrace', '-q', '-x', 'strsize=1k', '-n',
+    'syscall::write*:entry /execname == "DeskRTC" && arg0 == 2/ { printf("%s", stringof(copyin(arg1, arg2 < 1000 ? arg2 : 1000))); }']);
+  const messages = [];
+  for (const stream of [trace.stdout, trace.stderr]) stream.on('data', data => messages.push(String(data)));
+  await sleep(4000);
+  const opening = open();
+  await sleep(9000);
+  const received = await page.evaluate(async () => JSON.stringify([...(await window.lastPeer?.getStats())?.values() ?? []]
+    .filter(r => ['inbound-rtp', 'codec', 'transport'].includes(r.type)))).catch(e => e.message);
+  const stacks = await quiet('sudo', ['/usr/bin/sample', 'DeskRTC', '1', '-mayDie']);
+  const result = await opening;
+  if (typeof result !== 'number') {
+    console.log(`--- viewer\n${received}\n--- media program\n${messages.join('').slice(0, 7000)}\n--- stacks\n${stacks.split('\n').filter(l => /desk\.|Thread_|DeskRTC|ScreenCapture/.test(l)).slice(0, 70).join('\n')}`);
+  }
+  await quiet('sudo', ['/usr/bin/pkill', '-x', 'dtrace']);
   console.log(`web viewer: ${typeof result === 'number' ? `picture ${result} ms after the click` : result}`);
   await screen('sharing');
-  if (typeof result !== 'number') {
-    // Connect again with the media program's own messages kept. The agent, not this program, holds the permission.
-    await close();
-    const helper = `${bundle}/Contents/MacOS/DeskRTC`;
-    const messages = join(output, 'media.log');
-    await sh(`sudo mv "${helper}" "${helper}.real"; printf '#!/bin/bash\\nexec "%s.real" "$@" 2>>"%s"\\n' "${helper}" "${messages}" | sudo tee "${helper}" >/dev/null; sudo chmod 755 "${helper}"`);
-    const again = open();
-    await sleep(12_000);
-    console.log(`viewer: ${await page.evaluate(async () => JSON.stringify([...(await window.lastPeer.getStats()).values()].filter(r => ['inbound-rtp', 'codec', 'transport'].includes(r.type))))}`);
-    console.log(`again: ${await again}`);
-    await screen('sharing-again');
-    console.log(`--- media program\n${readFileSync(messages, 'utf8').slice(0, 6000)}`);
-  }
   assert.equal(typeof result, 'number', 'a picture');
 
   // 3. This desktop in the web viewer, with control allowed from the menu bar like a person would.
