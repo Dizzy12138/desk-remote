@@ -35,12 +35,13 @@ if args.count == 3, args[1] == "permission" {
   exit(3)
 }
 guard args.count == 3,
-  ["loop", "host", "view", "test-host", "window", "pattern"].contains(args[1]),
+  ["loop", "screen", "host", "view", "test-host", "window", "pattern"].contains(args[1]),
   let duration = Int(args[2])
     ?? (args[2] == "session" && ["host", "view"].contains(args[1]) ? 0 : nil),
   (5...3600).contains(duration) || (duration == 0 && args[2] == "session")
 else { fail("mode seconds") }
-let loop = args[1] == "loop"
+// "screen" is "loop" with this Mac's real screen, and WebRTC's own messages.
+let loop = args[1] == "loop" || args[1] == "screen"
 let activity = ProcessInfo.processInfo.beginActivity(
   options: [.userInitiated, .latencyCritical], reason: "Desk Remote 实时直连视频")
 let app = NSApplication.shared
@@ -52,7 +53,7 @@ if args[1] == "pattern" {
   app.run()
 }
 RTCInitializeSSL()
-if loop { RTCSetMinDebugLogLevel(.warning) }
+if loop { RTCSetMinDebugLogLevel(args[1] == "screen" ? .info : .warning) }
 let factory = RTCPeerConnectionFactory(encoderFactory: Encoder(), decoderFactory: Decoder())
 let opts = RTCPeerConnectionFactoryOptions()
 opts.ignoreVPNNetworkAdapter = true
@@ -131,7 +132,7 @@ if loop {
   }
 }
 if let host {
-  if args[1] == "host" || args[1] == "window" {
+  if ["host", "window", "screen"].contains(args[1]) {
     Task {
       do { try await host.capture!.start(window: pattern?.window.windowNumber) } catch {
         fail("capture: \(error)")
