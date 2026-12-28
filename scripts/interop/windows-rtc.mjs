@@ -6,11 +6,12 @@
 // Needs PostgreSQL (DESK_TEST_DATABASE_URL), Chrome, administrator rights, the host name DESK_E2E_HOST pointing here, and
 // DESK_E2E_PFX (password "desk"), a certificate for that name which this PC trusts. For throwaway test machines only.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { createServer } from 'node:https';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { serveHost } from '../../server/test/drawn-host.mjs';
 import { admin, startServer } from '../../server/test/helpers.mjs';
 import { token } from '../../server/src/util.mjs';
@@ -31,7 +32,9 @@ const until = async (what, check, seconds = 30) => {
     await sleep(150);
   }
 };
-const powershell = (...args) => execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...args], { encoding: 'utf8' }).trim();
+// Nothing here may block: the server runs in this process.
+const powershell = async (...args) =>
+  (await promisify(execFile)('pwsh', ['-NoProfile', '-NonInteractive', ...args], { encoding: 'utf8' })).stdout.trim();
 const helpers = () => powershell('-Command',
   "Get-CimInstance Win32_Process -Filter \"Name='DeskRTC.exe'\" | ForEach-Object { \"$($_.SessionId) $((Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User)\" }");
 
@@ -76,16 +79,16 @@ try {
   // 1. Install with a deployment ticket, as an administrator would. The service enrolls by itself.
   const { invitation } = (await request('POST', '/v1/admin/deployments', admin, { limit: 1 })).data;
   const started = Date.now();
-  const install = spawnSync(`msiexec /i "${msi}" /qn /norestart /l*v "${join(output, 'install.log')}" SERVER="${origin}" TICKET="${invitation}"`,
+  const install = spawn(`msiexec /i "${msi}" /qn /norestart /l*v "${join(output, 'install.log')}" SERVER="${origin}" TICKET="${invitation}"`,
     { shell: true, stdio: 'inherit' });
-  assert.equal(install.status, 0, 'msiexec');
+  assert.equal(await new Promise(done => { install.on('exit', done); }), 0, 'msiexec');
   console.log(`installed in ${((Date.now() - started) / 1000).toFixed(1)} s`);
   const device = await until('the service to report this PC as ready', async () => {
     const all = (await request('GET', '/v1/admin/devices', admin)).data.devices;
     return all.find(d => d.status === 'ready' && d.rtc);
   }, 90);
   console.log(`service ready after ${((Date.now() - started) / 1000).toFixed(1)} s: version ${device.clientVersion}, unattended ${device.unattended}`);
-  assert.equal(helpers(), '', 'no media process runs while nobody is connected');
+  assert.equal(await helpers(), '', 'no media process runs while nobody is connected');
   await app.desk.db.query(`INSERT INTO grants (id, org_id, subject_type, subject_id, target_type, target_id, created_at)
     SELECT gen_random_uuid()::text, org_id, 'user', $1, 'device', $2, 0 FROM devices WHERE id = $2`,
     [(await app.desk.db.query("SELECT id FROM users WHERE email = 'owner@example.com'")).rows[0].id, device.id]);
@@ -113,7 +116,7 @@ try {
     return Date.now() - at;
   };
   console.log(`web viewer: picture ${await open()} ms after the click`);
-  const [session, owner] = helpers().split(' ');
+  const [session, owner] = (await helpers()).split(' ');
   console.log(`media process: Windows session ${session}, account ${owner}`);
   assert.equal(owner, 'SYSTEM');
   assert.notEqual(session, '0');
@@ -132,7 +135,9 @@ try {
   console.log('file received intact');
   await keep(page, 'service-host');
   await page.click('#viewer-close');
-  await until('the media process to end', () => helpers() === '', 10);
+  await until('the media process to end', async () => await helpers() === '', 10);
+  const log = join(data, 'host-service.log');
+  assert.ok(!existsSync(log) || !readFileSync(log, 'utf8').includes('无法直连'), 'a normal hang-up is not reported as a network problem');
   console.log('service host: passed');
 
   // 2. The installed app as the controlling side.
@@ -144,11 +149,11 @@ try {
   const controller = (await request('POST', '/v1/admin/controller-invitations', admin, { name: '测试控制端' })).data;
   const ui = join(import.meta.dirname, 'windows-ui.ps1');
   client = spawn(program, [controller.link], { stdio: 'ignore', env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' } });
-  powershell('-File', ui, '-Action', 'Accept');
+  await powershell('-File', ui, '-Action', 'Accept');
   await until('the app to enroll as a controller', async () =>
     (await app.desk.db.query('SELECT count(*)::int AS n FROM controller_invitations WHERE redeemed_by IS NOT NULL')).rows[0].n === 1);
   const clicked = Date.now();
-  powershell('-File', ui, '-Action', 'Connect', '-Code', code, '-Password', once);
+  await powershell('-File', ui, '-Action', 'Connect', '-Code', code, '-Password', once);
   const lease = await until('the session', async () => (await request('GET', '/v1/local-device', other)).data.activeSession?.lease);
   const drawn = await viewers.newPage();
   await serveHost(drawn, origin, other, lease);
@@ -175,14 +180,14 @@ try {
   // 3. The secure desktop.
   await open();
   await until('this desktop again', async () => await redness(page) > 0.3);
-  powershell('-Command', "(Add-Type -PassThru -Name Lock -Namespace Desk -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool LockWorkStation();')::LockWorkStation()");
+  await powershell('-Command', "(Add-Type -PassThru -Name Lock -Namespace Desk -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool LockWorkStation();')::LockWorkStation()");
   await until('the lock screen in the picture', async () => await redness(page) < 0.05, 25);
   await sleep(1500);
   await keep(page, 'lock-screen');
   await page.keyboard.press('Enter');
   await sleep(2500);
   await keep(page, 'lock-screen-after-key');
-  assert.notEqual(helpers(), '', 'the session survives locking');
+  assert.notEqual(await helpers(), '', 'the session survives locking');
   console.log('lock screen: passed');
   await page.click('#viewer-close');
   passed = true;

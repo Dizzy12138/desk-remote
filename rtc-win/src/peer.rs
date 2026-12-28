@@ -45,6 +45,7 @@ struct Peer {
     open: Vec<ChannelId>,
     start: Instant,
     connected: bool,
+    finished: bool,
     lost: Option<Instant>,
     started: bool,
     sequence: u32,
@@ -161,6 +162,7 @@ impl Peer {
             open: Vec::new(),
             start: Instant::now(),
             connected: false,
+            finished: false,
             lost: None,
             started: false,
             sequence: 0,
@@ -203,12 +205,15 @@ impl Peer {
         let mut second = Instant::now();
         loop {
             let mut until = self.pump()?;
+            if self.finished {
+                return Ok(());
+            }
             if let Some(next) = self.discovery.poll(&self.sockets) {
                 until = until.min(next);
             }
             let now = Instant::now();
             if self.lost.is_some_and(|at| now - at > LOST) {
-                return Err("P2P failed".into());
+                return Err("connection lost".into());
             }
             if let Some(quality) = self
                 .wanted
@@ -438,6 +443,8 @@ impl Peer {
                     self.answer_file(&reply);
                 }
             }
+            // The viewer hung up, unless there never was a connection.
+            E::Closed if self.connected => self.finished = true,
             E::Closed => return Err("P2P failed".into()),
             _ => {}
         }

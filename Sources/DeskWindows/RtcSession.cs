@@ -150,6 +150,7 @@ internal static class RtcSession
     internal static string Explain(string failure) => failure switch
     {
         "P2P failed" => "两端网络无法直连。请检查代理、防火墙是否限制 UDP，或换用手机热点重试。",
+        "connection lost" => "与对方的直连已中断，请重新连接。",
         _ when failure.StartsWith("capture", StringComparison.Ordinal) => "无法采集本机画面。请确认显示器已连接且显卡驱动正常。",
         _ => "直连串流已停止，请重新连接。"
     };
