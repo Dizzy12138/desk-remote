@@ -227,6 +227,11 @@ private let desktopCodec = RTCVideoCodecInfo(
   ])
 final class Encoder: RTCVideoEncoderFactoryH264 {
   override func supportedCodecs() -> [RTCVideoCodecInfo] { [desktopCodec] }
+  // Browsers answer with level 3.1 whatever they can decode, and VideoToolbox then refuses every picture larger than
+  // 1280x720 (-12902). The level in the stream itself is what decoders go by, so ours is always used.
+  override func createEncoder(_ info: RTCVideoCodecInfo) -> (any RTCVideoEncoder)? {
+    RTCVideoEncoderH264(codecInfo: desktopCodec)
+  }
 }
 final class Decoder: RTCVideoDecoderFactoryH264 {
   override func supportedCodecs() -> [RTCVideoCodecInfo] { [desktopCodec] }

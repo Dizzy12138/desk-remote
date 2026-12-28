@@ -69,6 +69,7 @@ for (const port of [8787, 8788]) {
 const viewers = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
 const visible = await chromium.launch({ channel: 'chrome', headless: false, args: ['--start-maximized'] });
 let passed = false;
+const messages = [];
 const devices = async () => (await request('GET', '/v1/admin/devices', admin)).data.devices;
 const tccLog = async () => console.log(`--- tccd\n${(await quiet('sudo', ['/usr/bin/log', 'show', '--last', '20s', '--info', '--debug', '--style', 'compact', '--predicate',
   'process == "tccd" AND (eventMessage CONTAINS "ScreenCapture" OR eventMessage CONTAINS "AttributionChain") AND eventMessage CONTAINS[c] "desk"'])).slice(0, 5000)}`);
@@ -147,10 +148,6 @@ try {
     SELECT gen_random_uuid()::text, org_id, 'user', $1, 'device', $2, 0 FROM devices WHERE id = $2`,
     [(await app.desk.db.query("SELECT id FROM users WHERE email = 'owner@example.com'")).rows[0].id, device.id]);
   const page = await viewers.newPage({ viewport: { width: 1280, height: 800 }, locale: 'zh-CN' });
-  await page.addInitScript(() => {
-    const Original = window.RTCPeerConnection;
-    window.RTCPeerConnection = class extends Original { constructor(...args) { super(...args); window.lastPeer = this; } };
-  });
   await page.goto(`${origin}/mobile`);
   await page.fill('#mobile-email', 'owner@example.com');
   await page.fill('#mobile-password', password);
@@ -182,22 +179,12 @@ try {
   await sleep(2500);
   await screen('second-question');
   console.log(`second question answered in ${await ui('dialog', '-', 'Allow')}`);
-  // Reads the media program's messages from outside. The agent normally keeps them to itself.
+  // Reads the media program's messages from outside, for a failure below. The agent normally keeps them to itself.
   const trace = spawn('sudo', ['/usr/sbin/dtrace', '-q', '-x', 'strsize=1k', '-n',
     'syscall::write*:entry /execname == "DeskRTC" && arg0 == 2/ { printf("%s", stringof(copyin(arg1, arg2 < 1000 ? arg2 : 1000))); }']);
-  const messages = [];
   for (const stream of [trace.stdout, trace.stderr]) stream.on('data', data => messages.push(String(data)));
   await sleep(4000);
-  const opening = open();
-  await sleep(9000);
-  const received = await page.evaluate(async () => JSON.stringify([...(await window.lastPeer?.getStats())?.values() ?? []]
-    .filter(r => ['inbound-rtp', 'codec', 'transport'].includes(r.type)))).catch(e => e.message);
-  const stacks = await quiet('sudo', ['/usr/bin/sample', 'DeskRTC', '1', '-mayDie']);
-  const result = await opening;
-  if (typeof result !== 'number') {
-    console.log(`--- viewer\n${received}\n--- media program\n${messages.join('').slice(0, 7000)}\n--- stacks\n${stacks.split('\n').filter(l => /desk\.|Thread_|DeskRTC|ScreenCapture/.test(l)).slice(0, 70).join('\n')}`);
-  }
-  await quiet('sudo', ['/usr/bin/pkill', '-x', 'dtrace']);
+  const result = await open();
   console.log(`web viewer: ${typeof result === 'number' ? `picture ${result} ms after the click` : result}`);
   await screen('sharing');
   assert.equal(typeof result, 'number', 'a picture');
@@ -250,6 +237,7 @@ try {
 } catch (error) {
   await screen('failed-desktop');
   for (const name of ['DeskController', 'DeskRTC']) console.error(`--- ${name}\n${await ui('text', name).catch(e => e.message)}`);
+  console.error(`--- media program\n${messages.join('').slice(-6000)}`);
   // The media program by itself, with a drawn picture: tells a capture problem from an encoder problem.
   console.error(`--- loop\n${(await quiet(`${bundle}/Contents/MacOS/DeskRTC`, ['loop', '8'])).split('\n').slice(-8).join('\n')}`);
   console.error(await quiet('/bin/launchctl', ['print', service]).then(text => text.slice(0, 1500)));
@@ -261,6 +249,7 @@ try {
   throw error;
 } finally {
   await quiet('/bin/launchctl', ['bootout', service]);
+  await quiet('sudo', ['/usr/bin/pkill', '-x', 'dtrace']);
   await quiet('/usr/bin/killall', ['DeskController']);
   await Promise.all([viewers.close(), visible.close()]);
   for (const work of cleanups) await work();
