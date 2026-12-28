@@ -335,11 +335,29 @@ final class Display: NSObject, RTCVideoRenderer {
         let t = d.presentedTime
         DispatchQueue.main.async { self.presented(t) }
       }
+      cmd.addCompletedHandler { [weak self] cmd in
+        guard cmd.status == .completed else { return }
+        DispatchQueue.main.async { self?.drawn(CACurrentMediaTime()) }
+      }
       cmd.present(drawable)
       cmd.commit()
     }
   }
+  private var dated = false
+  private var firstDrawn = 0.0
+  /// Virtual displays never report when a picture was shown (the time is always 0). After a second without any such
+  /// time the drawn pictures count instead. Otherwise the application ends a working connection for want of a picture.
+  private func drawn(_ now: Double) {
+    if firstDrawn == 0 { firstDrawn = now }
+    guard !dated, now - firstDrawn > 1 else { return }
+    shown(now)
+  }
   func presented(_ t: Double) {
+    guard t > 0 else { return }
+    dated = true
+    shown(t)
+  }
+  private func shown(_ t: Double) {
     guard t > max(started, last) else { return }
     if last == 0 {
       logLine("first_present_ms=\(Int((t-started)*1000))")
