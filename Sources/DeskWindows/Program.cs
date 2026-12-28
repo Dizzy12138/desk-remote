@@ -218,6 +218,12 @@ internal sealed class DeskWindow : Form
     private long hostSnapshotVersion;
     private string? localAddress;
     private StreamPlayer? player;
+#if DESK_RTC2
+    private RtcViewer? viewer;
+    private bool Showing => viewer is not null;
+#else
+    private bool Showing => player is not null;
+#endif
     private CancellationTokenSource? stopStream;
 
     // Host side: applies privacy screen / input blocking / lock-on-end pushed by the controller.
@@ -240,7 +246,11 @@ internal sealed class DeskWindow : Form
     internal DeskWindow(string? launchUri = null)
     {
         initialLaunchUri = launchUri;
-        streaming = new(client) { TimingReport = RecordTiming };
+        streaming = new(client)
+        {
+            TimingReport = RecordTiming,
+            RtcFiles = () => Directory.CreateDirectory(ReceivedFilesDirectory).FullName
+        };
         peerFiles = new PeerFileServer(
             receiveDirectory: () => Directory.CreateDirectory(ReceivedFilesDirectory).FullName,
             targetPath: DeskClient.AvailableFilePath,
@@ -698,7 +708,7 @@ internal sealed class DeskWindow : Form
     {
         if (stopStream is not { IsCancellationRequested: false } stop) return Task.CompletedTask;
         manualDisconnect = true;
-        status.Text = player is not null ? "正在断开远程连接…" : "正在取消连接请求…";
+        status.Text = Showing ? "正在断开远程连接…" : "正在取消连接请求…";
         transferCts?.Cancel();
         adaptCts?.Cancel();
         stop.Cancel();
@@ -1112,7 +1122,7 @@ internal sealed class DeskWindow : Form
         retryRefresh.Enabled = !busy && stopStream is null;
         copyDiagnostics.Visible = repairNeeded;
         copyDiagnostics.Enabled = !busy;
-        networkCheck.Visible = ready;
+        networkCheck.Visible = ready && !Rtc.Enabled; // It examines the 1.x virtual network.
         networkCheck.Enabled = !busy && !closing;
         enrollLinkButton.Visible = enroll.Visible = !client.Registered && !serviceHosting;
         enrollLinkButton.Enabled = enroll.Enabled = idle && ready && !client.Registered && !serviceHosting;
@@ -1175,10 +1185,10 @@ internal sealed class DeskWindow : Form
             search.Text.Length > 0 ? "没有匹配的设备，请换个名称或设备码。" :
             "还没有可控制的设备。\n在另一台电脑登录同一账号并绑定，\n或直接输入对方的设备码和密码。";
         disconnect.Enabled = stopStream is { IsCancellationRequested: false };
-        disconnect.Text = player is null && stopStream is not null ? "取消请求" : "断开";
+        disconnect.Text = !Showing && stopStream is not null ? "取消请求" : "断开";
         disconnect.Visible = trayDisconnectItem.Visible = stopStream is not null;
         trayDisconnectItem.Enabled = disconnect.Enabled;
-        trayDisconnectItem.Text = player is null ? "取消连接请求" : "断开远程连接";
+        trayDisconnectItem.Text = !Showing ? "取消连接请求" : "断开远程连接";
 
         sendToControllerButton.Enabled = !busy && activeHostSession is { } incoming && peerFiles.CanOffer(incoming.Lease);
         bool hasActiveSession = player is not null && activeOutgoingSession is not null;
@@ -2345,7 +2355,7 @@ internal sealed class DeskWindow : Form
         if (closing) return;
         if (!Installation.Ready || repairNeeded)
         {
-            const string message = "Desk Remote 需要 Windows 管理员授权来配置内置组网服务和仅供直连使用的串流端口。无需单独安装或登录 Tailscale。";
+            const string message = "Desk Remote 需要一次 Windows 管理员授权来完成设置，无需另装其他软件。";
             if (MessageBox.Show(this, message, "Desk Remote", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
             {
                 status.Text = repairNeeded ? "已取消修复。可点击「修复组网」重新授权。" : "已取消设置。点击「完成设置」即可继续。";
@@ -2355,7 +2365,7 @@ internal sealed class DeskWindow : Form
         }
         if (closing) return;
         var lifetime = ipcCts.Token;
-        try { await Streaming.VerifyNetworkComponents(lifetime); }
+        try { if (!Rtc.Enabled) await Streaming.VerifyNetworkComponents(lifetime); }
         catch (NetworkServiceException) when (!closing && !repairNeeded)
         {
             status.Text = "正在等待本机组网服务就绪…";
@@ -2652,6 +2662,15 @@ internal sealed class DeskWindow : Form
             RefreshControls();
             return;
         }
+        if (Rtc.Enabled)
+        {
+            // The media process starts with each session, so being ready needs nothing beyond the person's consent.
+            localHealth.Text = receive.Checked ? "本机可接收连接" : "接收连接已关闭";
+            if (!receive.Checked) streaming.StopHost();
+            RefreshControls();
+            await client.Heartbeat(receive.Checked ? null : "receive-disabled", null, displays: DeskClient.ScreenInventory());
+            return;
+        }
         string? issue = "receive-disabled";
         string? address = null;
         string? failure = null;
@@ -2852,6 +2871,16 @@ internal sealed class DeskWindow : Form
         else if (current.FirstOrDefault(d => d.Id == deviceID) is not { Status: "ready", Occupied: false } target ||
             devicesUnavailable || IsSelf(target))
             throw new InvalidOperationException("所选设备不可连接，请选择其他在线设备。");
+#if DESK_RTC2
+        if (!RtcViewer.Available)
+        {
+            // Continue in the browser. The page asks for the password itself; it is never put into a link.
+            var page = new Uri(DeskClient.SecureServer(client.ControllerOrigin!), "mobile" + (remoteCode.Length > 0 ? "#code=" + remoteCode : ""));
+            Process.Start(new ProcessStartInfo(page.AbsoluteUri) { UseShellExecute = true })?.Dispose();
+            status.Text = "本机缺少 WebView2 组件，已在浏览器中打开网页远控。";
+            return;
+        }
+#endif
         password.Clear();
         sessionQuality = SelectedQuality;
         manualDisconnect = false;
@@ -2877,7 +2906,7 @@ internal sealed class DeskWindow : Form
             session = await StreamLifecycle.Acquire(
                 async token =>
                 {
-                    await streaming.Join(forController: true, token: token);
+                    if (!Rtc.Enabled) await streaming.Join(forController: true, token: token);
                     timeline.Mark("network");
                 },
                 () =>
@@ -2927,6 +2956,11 @@ internal sealed class DeskWindow : Form
                     if (!closing) status.Text = startupFailure;
                     stop.Cancel();
                 }, stop.Token);
+#if DESK_RTC2
+            monitoring = true;
+            _ = ShowRemoteDesktop(session, RemoteName(deviceID, remoteCode), stop, timeline, () => startupFailure);
+            return;
+#else
             player = await streaming.OpenStream(session, sessionQuality, stage => status.Text = stage, stop.Token, timeline);
             stop.Token.ThrowIfCancellationRequested();
             ConfigureActiveSessionToolbar(session);
@@ -2941,6 +2975,7 @@ internal sealed class DeskWindow : Form
             // Hand over ownership last: MonitorStream may already have disposed the session on return.
             monitoring = true;
             _ = MonitorStream(player, session, stop);
+#endif
         }
         catch (Exception) when (stop.IsCancellationRequested)
         {
@@ -2961,6 +2996,45 @@ internal sealed class DeskWindow : Form
             }
         }
     }
+
+#if DESK_RTC2
+    private string RemoteName(string? deviceID, string remoteCode) =>
+        current.FirstOrDefault(d => d.Id == deviceID)?.Name ?? $"设备 {ClientPolicy.DisplayCode(remoteCode)}";
+
+    /// <summary>Shows the approved session until either side ends it, then gives the device back.</summary>
+    private async Task ShowRemoteDesktop(StreamLease session, string name, CancellationTokenSource stop,
+        ConnectTimeline timeline, Func<string?> failure)
+    {
+        string? outcome = null;
+        try
+        {
+            activeOutgoingSession = session;
+            var view = new RtcView(Guid.Parse(session.Lease).ToString("D"), name, session.Stun ?? [], session.RtcFileMB ?? 0);
+            viewer = new RtcViewer(view, (sent, after, messages, token) =>
+                client.ExchangeSignals(false, session.Lease, sent, after, messages, token));
+            using var ending = stop.Token.Register(() => viewer?.End(), useSynchronizationContext: true);
+            RefreshControls();
+            status.Text = $"正在连接 {name}…";
+            viewer.Show();
+            await viewer.Open(Path.Combine(DeskClient.Data, "WebView"));
+            timeline.Mark("player");
+            outcome = await viewer.Ended;
+        }
+        catch (Exception) when (stop.IsCancellationRequested) { }
+        catch (Exception error) { outcome = $"无法显示远程画面：{error.Message}"; }
+        finally
+        {
+            timeline.Finish(outcome is null ? "ended" : "failed");
+            var closed = viewer;
+            viewer = null;
+            if (closed is { IsDisposed: false }) closed.Dispose();
+            if (!closing) status.Text = failure() ?? outcome ?? "已断开远程连接。";
+            stop.Cancel();
+            activeOutgoingSession = null;
+            await ReleaseOutgoing(session.Lease, stop);
+        }
+    }
+#endif
 
     /// <summary>One line per connection, for "复制组网诊断" and scripts/interop/connect-timing.py.</summary>
     private static void RecordTiming(string line)

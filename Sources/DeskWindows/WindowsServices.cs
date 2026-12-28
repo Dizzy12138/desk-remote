@@ -128,6 +128,13 @@ internal static class WindowsServices
     /// </summary>
     internal static void ConfigureNetwork(MaintenanceChanges changes, Action<string>? warn = null)
     {
+        if (Rtc.Enabled)
+        {
+            // Upgrade from 1.x: the virtual network is no longer used. The caller has recorded how to restore it.
+            Remove(Network);
+            SetFirewall(true, changes, warn);
+            return;
+        }
         if (Exists(Network))
         {
             changes.OnFailure(() => Stop(Network));
@@ -202,7 +209,7 @@ internal static class WindowsServices
             catch (COMException e) when (e.HResult is unchecked((int)0x80070002) or unchecked((int)0x80070490)) { }
             return null;
         }
-        void Set(string name, int protocol, string ports, string exe, bool obsolete = false)
+        void Set(string name, int protocol, string ports, string exe, bool obsolete = false, string addresses = "100.64.0.0/10")
         {
             // Earlier installs, repairs or a mix of EXE and MSI can leave several rules
             // with one name. Replace every copy we own so the result is a single rule.
@@ -231,31 +238,35 @@ internal static class WindowsServices
             rule.Protocol = protocol;
             rule.Direction = 1;
             rule.LocalPorts = ports;
-            rule.LocalAddresses = "100.64.0.0/10";
-            rule.RemoteAddresses = "100.64.0.0/10";
+            rule.LocalAddresses = addresses;
+            rule.RemoteAddresses = addresses;
             rule.Action = 1;
             rule.Enabled = true;
             rules.Add(rule);
             changes.OnFailure(() => rules.Remove(name));
         }
-        void Apply(string name, int protocol, string ports, string exe, bool obsolete = false)
+        void Apply(string name, int protocol, string ports, string exe, bool obsolete = false, string addresses = "100.64.0.0/10")
         {
             if (warn is null)
             {
-                Set(name, protocol, ports, exe, obsolete);
+                Set(name, protocol, ports, exe, obsolete, addresses);
                 return;
             }
-            try { Set(name, protocol, ports, exe, obsolete); }
+            try { Set(name, protocol, ports, exe, obsolete, addresses); }
             catch (Exception error) when (error is InvalidOperationException or COMException or UnauthorizedAccessException
                 or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
             {
                 warn($"防火墙规则 {name} 未能配置：{error.Message}");
             }
         }
-        Apply("Desk Remote Streaming TCP", 6, "47984,47989,48010", sunshine);
-        Apply("Desk Remote Streaming UDP", 17, "47998,47999,48000,48002,48010", sunshine);
+        // In 2.0 only the media process listens, on ports chosen per session. It runs only during an approved session,
+        // and drops every packet that is not authenticated by the key exchange of that session.
+        Apply("Desk Remote RTC UDP", 17, "*", InstallationFiles.FileAt(WindowsMaintenance.Root, Rtc.Helper),
+            obsolete: !Rtc.Enabled, addresses: "*");
+        Apply("Desk Remote Streaming TCP", 6, "47984,47989,48010", sunshine, obsolete: Rtc.Enabled);
+        Apply("Desk Remote Streaming UDP", 17, "47998,47999,48000,48002,48010", sunshine, obsolete: Rtc.Enabled);
         // The pre-1.0.1 MSI used this display name without the TCP suffix.
         Apply("Desk Remote File Transfer", 6, PeerProtocol.Port.ToString(), WindowsMaintenance.InstalledExe, obsolete: true);
-        Apply("Desk Remote File Transfer TCP", 6, PeerProtocol.Port.ToString(), WindowsMaintenance.InstalledExe);
+        Apply("Desk Remote File Transfer TCP", 6, PeerProtocol.Port.ToString(), WindowsMaintenance.InstalledExe, obsolete: Rtc.Enabled);
     }
 }

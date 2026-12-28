@@ -1,7 +1,8 @@
 //! Desk Remote 2.0 media host for Windows.
 //!
 //! Same process contract as the Mac helper (rtc-mac/Sources/DeskRTC): one process per approved lease, JSON signals on
-//! stdin/stdout, plain diagnostics on stderr, no credentials anywhere. Closing stdin ends the session.
+//! stdin/stdout, plain diagnostics on stderr, no credentials anywhere. Closing stdin ends the session. With `--pipes`
+//! (Windows only) named pipes take the place of the standard handles.
 //!
 //! Environment: DESK_STUN (comma separated stun: URLs), DESK_FILE_MB and DESK_RECEIVE_DIR (both enable receiving files).
 
@@ -98,9 +99,18 @@ fn read_signals(events: Sender<Event>) {
 fn main() {
     START.get_or_init(Instant::now);
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments.iter().map(String::as_str).ne(["host", "session"]) {
-        eprintln!("usage: DeskRTC host session");
-        std::process::exit(64);
+    match arguments.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["host", "session"] => {}
+        #[cfg(windows)]
+        ["host", "session", "--pipes", name] => {
+            if win::use_pipes(name).is_err() {
+                std::process::exit(65);
+            }
+        }
+        _ => {
+            eprintln!("usage: DeskRTC host session [--pipes <name>]");
+            std::process::exit(64);
+        }
     }
     let (sender, events) = channel();
     let shared = Arc::new(Shared {

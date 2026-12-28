@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Diagnostics;
+using System.IO.Pipes;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -348,6 +349,8 @@ internal static class HostService
         var client = new DeskClient(machineScopeOnly: true);
         var streaming = new Streaming(client, DeskClient.MachineData)
         {
+            RtcLauncher = LaunchRtcInConsoleSession,
+            RtcFiles = TransfersDirectory,
             TimingReport = line =>
             {
                 LogService(line);
@@ -379,7 +382,7 @@ internal static class HostService
             var local = await client.LocalDeviceStatus(budget);
             budget.ThrowIfCancellationRequested();
             if (!streaming.ObserveHost(local.ActiveSession, peer, LogService, revision)) return;
-            if (local.ActiveSession is { } active)
+            if (!Rtc.Enabled && local.ActiveSession is { } active)
             {
                 await streaming.SwitchHostDisplay(active.DisplayIndex, active.Lease);
                 await streaming.PollPairing(LogService, budget);
@@ -460,9 +463,14 @@ internal static class HostService
                         string? issue;
                         try
                         {
-                            address = await streaming.Join(forController: false);
-                            await streaming.StartHost(address, customLauncher: LaunchInActiveConsoleSession);
-                            issue = await streaming.HostIssue(address);
+                            // 2.0 starts its media process per session, so there is nothing to keep running here.
+                            if (Rtc.Enabled) issue = null;
+                            else
+                            {
+                                address = await streaming.Join(forController: false);
+                                await streaming.StartHost(address, customLauncher: LaunchInActiveConsoleSession);
+                                issue = await streaming.HostIssue(address);
+                            }
                         }
                         catch (Exception ex) when (ex is not OperationCanceledException || !token.IsCancellationRequested)
                         {
@@ -482,7 +490,7 @@ internal static class HostService
                         // Session-0 display data would be wrong (one virtual 1024x768 screen) and would cap the stream
                         // profile the server negotiates, so displays are only sent when the console helper read them.
                         recovering = issue is "starting" or "stream";
-                        bool p2pFiles = streaming.EnsureHostFiles(peer, address);
+                        bool p2pFiles = !Rtc.Enabled && streaming.EnsureHostFiles(peer, address);
                         await client.Heartbeat(issue, address, unattended: true, displays: displays, encoders: streaming.Encoders,
                             p2pFiles: p2pFiles);
                         if (issue == "starting" && address is { } starting)
@@ -690,9 +698,52 @@ internal static class HostService
         return process;
     }
 
-    private static Process? TryLaunchInConsoleSession(string binary, IEnumerable<string> args, out uint sessionId)
+    /// <summary>
+    /// 2.0 media process in the console session. Handles cannot be inherited across sessions, so it connects back
+    /// through three pipes with random names that only SYSTEM may open.
+    /// </summary>
+    private static IRtcHelper LaunchRtcInConsoleSession(IReadOnlyDictionary<string, string> settings)
     {
-        if (CreateInConsoleSession(binary, args, out sessionId) is not { } pi) return null;
+        string name = "DeskRTC-" + Guid.NewGuid().ToString("N");
+        var pipes = new List<NamedPipeServerStream>();
+        Process? process = null;
+        try
+        {
+            foreach (var (suffix, direction) in new[] { ("in", PipeDirection.Out), ("out", PipeDirection.In), ("err", PipeDirection.In) })
+                pipes.Add(new NamedPipeServerStream($"{name}-{suffix}", direction, 1, PipeTransmissionMode.Byte,
+                    PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly | PipeOptions.FirstPipeInstance));
+            process = TryLaunchInConsoleSession(RtcProcess.Executable, ["host", "session", "--pipes", name], out _, settings)
+                ?? throw new InvalidOperationException("没有可共享的 Windows 桌面。");
+            using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            Task.WaitAll(pipes.Select(pipe => pipe.WaitForConnectionAsync(limit.Token)).ToArray());
+            return new RtcProcess(process, new StreamWriter(pipes[0], new UTF8Encoding(false)), new StreamReader(pipes[1], Encoding.UTF8),
+                new StreamReader(pipes[2], Encoding.UTF8));
+        }
+        catch (Exception error)
+        {
+            foreach (var pipe in pipes) pipe.Dispose();
+            try { process?.Kill(); }
+            catch (Exception gone) when (gone is InvalidOperationException or Win32Exception) { }
+            process?.Dispose();
+            if (error is AggregateException) throw new InvalidOperationException("串流组件未能启动。", error);
+            throw;
+        }
+    }
+
+    /// <summary>This process's environment plus <paramref name="extra"/>, in the format CreateProcess expects.</summary>
+    internal static string EnvironmentBlock(IReadOnlyDictionary<string, string> extra)
+    {
+        var values = new SortedDictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (System.Collections.DictionaryEntry entry in Environment.GetEnvironmentVariables())
+            values[(string)entry.Key] = (string?)entry.Value ?? "";
+        foreach (var (key, value) in extra) values[key] = value;
+        return string.Concat(values.Select(pair => $"{pair.Key}={pair.Value}\0")) + "\0";
+    }
+
+    private static Process? TryLaunchInConsoleSession(string binary, IEnumerable<string> args, out uint sessionId,
+        IReadOnlyDictionary<string, string>? settings = null)
+    {
+        if (CreateInConsoleSession(binary, args, out sessionId, settings) is not { } pi) return null;
         try
         {
             // Look the process up while its handle is still open, so the PID cannot have been reused by an unrelated
@@ -733,7 +784,8 @@ internal static class HostService
     /// by duplicating <c>winlogon.exe</c>'s primary token, allowing capture of login screen, lock screen, and UAC prompts.
     /// Returns null when no console session (or its winlogon) is available; the caller owns <c>hProcess</c>.
     /// </summary>
-    private static PROCESS_INFORMATION? CreateInConsoleSession(string binary, IEnumerable<string> args, out uint sessionId)
+    private static PROCESS_INFORMATION? CreateInConsoleSession(string binary, IEnumerable<string> args, out uint sessionId,
+        IReadOnlyDictionary<string, string>? settings = null)
     {
         sessionId = WTSGetActiveConsoleSessionId();
         if (sessionId == 0xFFFFFFFF) return null;
@@ -764,6 +816,7 @@ internal static class HostService
             {
                 if (!DuplicateTokenEx(procToken, MAXIMUM_ALLOWED, IntPtr.Zero, SecurityIdentification, TokenPrimary, out IntPtr primaryToken))
                     return null;
+                IntPtr environment = settings is null ? IntPtr.Zero : Marshal.StringToHGlobalUni(EnvironmentBlock(settings));
                 try
                 {
                     var cmd = new StringBuilder(QuoteArgument(binary));
@@ -783,7 +836,7 @@ internal static class HostService
                         IntPtr.Zero,
                         false,
                         CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-                        IntPtr.Zero,
+                        environment,
                         Path.GetDirectoryName(binary),
                         ref si,
                         out var pi))
@@ -795,6 +848,7 @@ internal static class HostService
                 }
                 finally
                 {
+                    Marshal.FreeHGlobal(environment);
                     CloseHandle(primaryToken);
                 }
             }

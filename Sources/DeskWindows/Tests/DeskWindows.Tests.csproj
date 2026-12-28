@@ -21,6 +21,7 @@
     <Compile Include="../DirectPolicy.cs" Link="DirectPolicy.cs" />
     <Compile Include="../Diagnostics.cs" Link="Diagnostics.cs" />
     <Compile Include="../PeerTransfer.cs" Link="PeerTransfer.cs" />
+    <Compile Include="../RtcSession.cs" Link="RtcSession.cs" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.0.1" />

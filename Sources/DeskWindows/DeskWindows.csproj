@@ -14,7 +14,15 @@
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <DebugType>none</DebugType>
     <DefineConstants Condition="'$(DeskBuildMode)' == 'test'">$(DefineConstants);DESK_INSTALL_TEST</DefineConstants>
+    <!-- 2.0: WebRTC media process and viewer in place of Sunshine, Moonlight and the virtual network. -->
+    <DefineConstants Condition="'$(DeskRtc2)' == 'true'">$(DefineConstants);DESK_RTC2</DefineConstants>
   </PropertyGroup>
+  <ItemGroup Condition="'$(DeskRtc2)' == 'true'">
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4443.33" />
+    <EmbeddedResource Include="Viewer/index.html;Viewer/app.js;../../server/web/panel.js;../../server/web/viewer.js;../../server/web/files.js;../../server/web/sound.js"
+                      LogicalName="Desk.Viewer.%(Filename)%(Extension)" />
+    <EmbeddedResource Include="../../server/web/admin.css" LogicalName="Desk.Viewer.style.css" />
+  </ItemGroup>
   <ItemGroup>
     <AssemblyMetadata Include="DeskDefaultServer" Value="$(DeskDefaultServer)" Condition="'$(DeskDefaultServer)' != ''" />
     <EmbeddedResource Include="../../assets/desk-remote-mark.png" LogicalName="Desk.Brand.Mark.png" />
@@ -29,4 +37,10 @@
   <ItemGroup Condition="'$(DeskResourceDirectory)' != ''">
     <EmbeddedResource Include="$(DeskResourceDirectory)/*" LogicalName="Desk.Install.%(Filename)%(Extension)" />
   </ItemGroup>
+  <!-- The WebView2 package always adds its WPF control, which this Windows Forms app does not use. -->
+  <Target Name="DropWebViewWpf" AfterTargets="ResolvePackageAssets;ResolveTargetingPackAssets" BeforeTargets="ResolveAssemblyReferences" Condition="'$(DeskRtc2)' == 'true'">
+    <ItemGroup>
+      <Reference Remove="@(Reference)" Condition="'%(Filename)' == 'Microsoft.Web.WebView2.Wpf'" />
+    </ItemGroup>
+  </Target>
 </Project>

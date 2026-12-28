@@ -23,11 +23,13 @@ const SETTLE: u32 = 20;
 /// A software encoder cannot keep up beyond this.
 const SOFTWARE_LIMIT: u32 = 1080;
 
-/// What turned out not to work on this computer.
+/// What this computer turned out to support.
 #[derive(Default)]
 struct Avoid {
     hardware: bool,
     duplication: bool,
+    /// Not a fault: capture has worked at least once.
+    pictured: bool,
 }
 
 pub fn start(events: Sender<Event>, shared: Arc<Shared>, area: Area) {
@@ -50,7 +52,10 @@ pub fn start(events: Sender<Event>, shared: Arc<Shared>, area: Area) {
                 // that is visible now.
                 Err(error) => {
                     log(format!("capture_restart={:#x}", error.code().0));
-                    if working.elapsed() > Duration::from_secs(15) {
+                    // Without the Windows service this process cannot see the lock screen or an elevation prompt.
+                    // Keep the last picture and wait for the person at the computer.
+                    let patience = Duration::from_secs(if avoid.pictured { 300 } else { 15 });
+                    if working.elapsed() > patience {
                         let _ = events.send(Event::Broken(format!(
                             "display unavailable {:#x}",
                             error.code().0
@@ -85,6 +90,10 @@ fn share(
         next = Instant::now() + INTERVAL;
         let changed = screen.update(if have_picture { 16 } else { 100 })?;
         have_picture |= changed;
+        if have_picture {
+            avoid.pictured = true;
+            *working = Instant::now();
+        }
         if changed {
             settle = SETTLE;
         } else if !have_picture {
@@ -107,7 +116,10 @@ fn share(
         let bitrate = shared.bitrate.load(Relaxed) as u32;
         if stage.as_ref().is_none_or(|s| s.limit != limit) {
             drop(stage.take()); // free the old encoder first: some cards allow only a few
-            stage = Some(Stage::new(&screen, size, limit, bitrate, avoid)?);
+            match Stage::new(&screen, size, limit, bitrate, avoid) {
+                Ok(new) => stage = Some(new),
+                Err(error) => return broken(events, &error),
+            }
         }
         let current = stage.as_mut().expect("created above");
         current.encoder.set_bitrate(bitrate);
@@ -121,9 +133,9 @@ fn share(
                 settle = SETTLE;
                 continue;
             }
-            Err(error) => return Err(error),
+            // The software encoder is the last resort, so trying again would not help.
+            Err(error) => return broken(events, &error),
         };
-        *working = Instant::now();
         if data.is_empty() {
             continue;
         }
@@ -136,6 +148,11 @@ fn share(
             return Ok(());
         }
     }
+    Ok(())
+}
+
+fn broken(events: &Sender<Event>, error: &windows::core::Error) -> Result<()> {
+    let _ = events.send(Event::Broken(format!("encoder {:#x}", error.code().0)));
     Ok(())
 }
 

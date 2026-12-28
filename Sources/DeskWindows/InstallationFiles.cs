@@ -11,8 +11,12 @@ internal sealed record InstallationFiles(string Version, Dictionary<string, stri
     internal const string Main = "Desk Remote.exe";
     internal const string Notices = "THIRD-PARTY.txt";
     internal static readonly string[] Network = ["tailscale.exe", "tailscaled.exe", "wintun.dll", "LICENSE", "WINTUN-LICENSE.txt"];
-    internal static readonly string[] Required = [Main, Notices, "Sunshine/sunshine.exe", "Moonlight/Moonlight.exe",
+    private static readonly string[] MeshFiles = [Main, Notices, "Sunshine/sunshine.exe", "Moonlight/Moonlight.exe",
         .. Network.Select(file => "Network/" + file)];
+    private static readonly string[] RtcFiles = [Main, Notices, Rtc.Helper];
+    internal static string[] Required => Rtc.Enabled ? RtcFiles : MeshFiles;
+    /// <summary>Folders of separate components. 2.0 has none, but still replaces and removes those of 1.x.</summary>
+    internal static readonly string[] MeshFolders = ["Network", "Sunshine", "Moonlight"];
     // Keep this separate from historical manifest validation: older inventories
     // must remain readable for rollback and uninstall.
     internal static readonly string[] PlayerRuntime = [
@@ -22,7 +26,7 @@ internal sealed record InstallationFiles(string Version, Dictionary<string, stri
     ];
 
     internal static bool RuntimePresent(string root) => Required
-        .Concat(PlayerRuntime.Select(n => "Moonlight/" + n))
+        .Concat(Rtc.Enabled ? [] : PlayerRuntime.Select(n => "Moonlight/" + n))
         .All(n => new FileInfo(FileAt(root, n)) is { Exists: true, Length: > 0 });
 
     internal static bool CanReuse(string root)
@@ -41,7 +45,7 @@ internal sealed record InstallationFiles(string Version, Dictionary<string, stri
         string[] parts = name.Split('/');
         if (parts.Any(p => p is "" or "." or ".." || p.EndsWith('.') || p.EndsWith(' ') ||
             p.IndexOfAny(['\\', ':', '\0', '\n', '\r']) >= 0) ||
-            (name != Manifest && !Required.Contains(name, Compare) &&
+            (name != Manifest && !MeshFiles.Contains(name, Compare) && !RtcFiles.Contains(name, Compare) &&
                 !(parts.Length > 1 && parts[0] is "Sunshine" or "Moonlight")))
             throw new InvalidDataException("安装清单包含未知文件路径。");
         var path = root;
@@ -95,7 +99,8 @@ internal sealed record InstallationFiles(string Version, Dictionary<string, stri
     private void Validate()
     {
         if (!System.Version.TryParse(Version, out _) || Digests is null || Digests.ContainsKey(Manifest) ||
-            Required.Any(n => !Digests.Keys.Contains(n, Compare)) ||
+            // An upgrade reads the inventory of either generation.
+            MeshFiles.Any(n => !Digests.Keys.Contains(n, Compare)) && RtcFiles.Any(n => !Digests.Keys.Contains(n, Compare)) ||
             Digests.Values.Any(d => d is not { Length: 64 } || !d.All(char.IsAsciiHexDigit)))
             throw new InvalidDataException("安装清单缺少必要组件或校验值。");
     }
@@ -136,6 +141,7 @@ internal sealed record InstallationFiles(string Version, Dictionary<string, stri
     internal static bool SamePorts(string? rule, string expected)
     {
         if (string.IsNullOrWhiteSpace(rule)) return false;
+        if (expected == "*") return rule == "*";
         var remaining = expected.Split(',').Select(int.Parse).ToHashSet();
         foreach (var item in rule.Split(','))
         {

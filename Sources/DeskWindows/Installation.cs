@@ -22,7 +22,7 @@ internal static class Installation
     internal static readonly string Revision = typeof(Installation).Assembly.GetName().Version!.ToString(3);
     private const string CertificateName = "certificate.pem";
     private static readonly Assembly Bundle = typeof(Installation).Assembly;
-    internal static readonly bool Embedded = Bundle.GetManifestResourceNames().Contains("Desk.Install.Sunshine.zip");
+    internal static readonly bool Embedded = Bundle.GetManifestResourceNames().Contains("Desk.Install." + (Rtc.Enabled ? Rtc.Helper : "Sunshine.zip"));
     internal static readonly string? DefaultServer = Bundle.GetCustomAttributes<AssemblyMetadataAttribute>()
         .SingleOrDefault(a => a.Key == "DeskDefaultServer")?.Value;
     internal static string Components => WindowsMaintenance.Root;
@@ -30,7 +30,7 @@ internal static class Installation
         Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Desk Remote", "Network");
     internal static readonly string NetworkCLI = Path.Combine(NetworkDirectory, "tailscale.exe");
     private static volatile bool verified;
-    internal static bool Ready => verified && File.Exists(NetworkCLI);
+    internal static bool Ready => verified && File.Exists(Rtc.Enabled ? RtcProcess.Executable : NetworkCLI);
 
     internal static object? DesktopPolicy(string name)
     {
@@ -255,6 +255,12 @@ internal static class Installation
             using var input = Required(resource);
             using var file = new FileStream(target, FileMode.CreateNew);
             input.CopyTo(file);
+        }
+        if (Rtc.Enabled)
+        {
+            Copy(Rtc.Helper, Path.Combine(destination, Rtc.Helper));
+            Copy(InstallationFiles.Notices, Path.Combine(destination, InstallationFiles.Notices));
+            return;
         }
         Extract("Sunshine.zip", destination);
         Extract("Moonlight.zip", Path.Combine(destination, "Moonlight"));

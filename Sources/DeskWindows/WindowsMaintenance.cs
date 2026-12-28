@@ -18,6 +18,8 @@ internal static class WindowsMaintenance
     private const string StartupKey = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     private const string ReadyPrefix = @"Local\DeskRemote.Setup.";
     private const string Title = "Desk Remote";
+    private static string Included => Rtc.Enabled ? "所需组件已全部包含，无需另装其他软件。"
+        : "一次安装播放器、桌面采集组件和直连服务，无需另装或登录 Tailscale。仅对组网地址开放串流端口。";
     internal static bool RunningInstalled => InstallationFiles.Compare.Equals(Self, InstalledExe);
     internal static bool IsManagedMsi => RunningInstalled && !Installation.Embedded;
     internal static string AutostartCommand => $"\"{InstalledExe}\" --desktop-autostart";
@@ -50,7 +52,7 @@ internal static class WindowsMaintenance
                         break;
                     case ["--desk-modify"] when RunningInstalled && Installation.Embedded:
                         RequireClientExit();
-                        if (Confirm("修复 Desk Remote 组件和组网服务？请先退出所有正在运行的客户端。"))
+                        if (Confirm("修复 Desk Remote 组件和后台服务？请先退出所有正在运行的客户端。"))
                             Elevate("--desk-repair");
                         break;
                     case ["--desk-upgrade", var pid, var nonce] when !RunningInstalled && Installation.Embedded:
@@ -86,7 +88,7 @@ internal static class WindowsMaintenance
                 return true;
             }
             RequireClientExit();
-            if (!Confirm($"安装或更新 Desk Remote {Installation.Revision} 到 {Root}？\n\n一次安装播放器、桌面采集组件和直连服务，无需另装或登录 Tailscale。仅对组网地址开放串流端口。已有登记会保留，无人值守需要单独启用。\n\n升级前请先从托盘退出旧客户端。"))
+            if (!Confirm($"安装或更新 Desk Remote {Installation.Revision} 到 {Root}？\n\n{Included}已有登记会保留，无人值守需要单独启用。\n\n升级前请先从托盘退出旧客户端。"))
                 return true;
             Elevate("--desk-install");
             LaunchInstalled(link);
@@ -350,7 +352,8 @@ internal static class WindowsMaintenance
 
     private static void VerifyEngine()
     {
-        foreach (string folder in new[] { "Network", "Sunshine", "Moonlight" })
+        CheckProtected(Root);
+        foreach (string folder in Rtc.Enabled ? [] : InstallationFiles.MeshFolders)
             CheckProtected(Path.Combine(Root, folder));
         if (Installation.Embedded && InstallationFiles.Read(Root)?.Matches(Root) != true)
             throw new InvalidDataException("应用组件未通过校验。请重新运行安装包。");
@@ -358,11 +361,12 @@ internal static class WindowsMaintenance
         {
             string path = InstallationFiles.FileAt(Root, name);
             if (!File.Exists(path)) throw new InvalidDataException($"安装不完整，缺少 {name}。请使用原安装包修复。");
-            if (name.StartsWith("Network/", StringComparison.Ordinal) &&
+            if (name == Rtc.Helper || name.StartsWith("Network/", StringComparison.Ordinal) &&
                 Path.GetExtension(name) is ".exe" or ".dll") VerifySignature(path);
         }
         if (!InstallationFiles.RuntimePresent(Root))
             throw new InvalidDataException("内置播放器或运行库不完整，请使用完整的 Desk Remote 安装包修复。");
+        if (Rtc.Enabled) return;
         // Sunshine creates its executable-relative config directory even when all
         // data paths are absolute. A standard user cannot create it in Program Files.
         // Both EXE and MSI setup/repair reach this point while elevated.
@@ -397,7 +401,8 @@ internal static class WindowsMaintenance
             if (old is not null && !MachineSecurity.SignedBySamePublisher(InstalledExe))
                 throw new InvalidOperationException("安装包与当前版本发布者不匹配。");
         }
-        foreach (string folder in new[] { "Network", "Sunshine", "Moonlight" })
+        // 2.0 needs none of these, but an upgrade replaces the files in those that exist.
+        foreach (string folder in InstallationFiles.MeshFolders.Where(f => !Rtc.Enabled || Directory.Exists(Path.Combine(Root, f))))
             CreateProtected(Path.Combine(Root, folder));
         string stage = Path.Combine(Root, $".stage-{Guid.NewGuid():N}");
         string backup = Path.Combine(Root, $".rollback-{Guid.NewGuid():N}");
@@ -591,7 +596,7 @@ internal static class WindowsMaintenance
         {
             string log = Path.Combine(Root, "Network", "startup.log");
             InstallationFiles.NoLink(log);
-            File.Delete(log);
+            if (File.Exists(log)) File.Delete(log);
         });
         if (failures.Count > 0) throw new AggregateException("部分卸载清理未完成，详见日志。", failures);
     }
@@ -619,6 +624,7 @@ internal static class WindowsMaintenance
         var targets = new (string Name, string Path)[]
         {
             ("Desk Remote", InstalledExe),
+            ("DeskRTC", InstallationFiles.FileAt(Root, Rtc.Helper)),
             ("sunshine", InstallationFiles.FileAt(Root, "Sunshine/sunshine.exe")),
             ("Moonlight", InstallationFiles.FileAt(Root, "Moonlight/Moonlight.exe")),
         };

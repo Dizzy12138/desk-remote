@@ -63,3 +63,27 @@ pub fn start(events: Sender<Event>, shared: Arc<Shared>) -> Box<dyn Input> {
     sound::start(events, shared);
     Box::new(input::Injector::start(area))
 }
+
+/// Uses the named pipes `<name>-in`, `<name>-out` and `<name>-err` as standard input and output. The Windows service
+/// starts this process in the console session, and standard handles cannot be inherited across sessions.
+pub fn use_pipes(name: &str) -> std::io::Result<()> {
+    use std::os::windows::io::IntoRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Console::{
+        STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle,
+    };
+    for (suffix, input, standard) in [
+        ("in", true, STD_INPUT_HANDLE),
+        ("out", false, STD_OUTPUT_HANDLE),
+        ("err", false, STD_ERROR_HANDLE),
+    ] {
+        let pipe = std::fs::OpenOptions::new()
+            .read(input)
+            .write(!input)
+            .open(format!(r"\\.\pipe\{name}-{suffix}"))?;
+        // The handle stays open for the life of the process.
+        unsafe { SetStdHandle(standard, HANDLE(pipe.into_raw_handle())) }
+            .map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}

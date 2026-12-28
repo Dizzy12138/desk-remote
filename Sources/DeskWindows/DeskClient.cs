@@ -100,7 +100,10 @@ internal record StreamLease(
     SessionControls? Controls = null,
     // Host's mesh file port for direct transfer; null = no file transfer.
     PeerEndpoint? P2p = null,
-    string? StreamPath = null
+    string? StreamPath = null,
+    bool? Rtc = null,
+    string[]? Stun = null,
+    int? RtcFileMB = null
 );
 
 internal record Assistance(string Code, string Password, long Expires);
@@ -118,7 +121,10 @@ internal record HostSessionInfo(
     // Direct-transfer token for this session; null = direct transfer refused.
     SessionTransfer? Transfer = null,
     string? ControllerAddress = null,
-    bool? DirectOnly = null
+    bool? DirectOnly = null,
+    bool? Rtc = null,
+    string[]? Stun = null,
+    int? RtcFileMB = null
 )
 {
     internal string DisplayCaller =>
@@ -660,6 +666,9 @@ internal sealed class DeskClient
         request.Headers.TryAddWithoutValidation("X-Desk-Client-Platform", ClientPlatform);
         request.Headers.TryAddWithoutValidation("X-Desk-Client-Version", Installation.Revision);
         if (key is not null) request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        // The server refuses a device that streams another way, instead of creating a session nobody can show.
+        if (Rtc.Enabled && method == HttpMethod.Post && route.EndsWith("session", StringComparison.Ordinal))
+            request.Headers.TryAddWithoutValidation("X-Desk-Transport", "rtc2");
         if (body is not null) request.Content = JsonContent.Create(body, options: Json);
         using var response = await Http.SendAsync(request, token);
         // A proxy or load balancer in front of the server answers outages with HTML or an empty body: report the
@@ -1114,10 +1123,28 @@ internal sealed class DeskClient
             // Always sent: an omitted value keeps the last one on the server, so a closed port must be reported as null.
             ["p2pFilePort"] = p2pFiles ? PeerProtocol.Port : null,
         };
+        if (Rtc.Enabled)
+        {
+            body["rtc"] = true;
+            // Only the primary display is shared so far; offering a switch that does nothing would be worse.
+            displays = displays?.Where(d => d.Primary).Take(1).Select(d => d with { Index = 0 }).ToArray();
+        }
         if (displays is { Length: > 0 }) body["displays"] = displays.Take(16).ToArray();
         // Hardware encoders Sunshine reported; the server negotiates codec and bitrate from them.
         if (encoders is { Count: > 0 }) body["media"] = new { encoders = encoders.Take(3).ToArray(), maxFps = 60 };
         return Host(HttpMethod.Post, "v1/heartbeat", body);
+    }
+
+    /// <summary>Signaling mailbox of a 2.0 session (<c>POST /v1/{host|controller}/sessions/:id/rtc</c>).</summary>
+    internal async Task<RtcReply> ExchangeSignals(bool asHost, string lease, int sent, int after,
+        IReadOnlyList<RtcSignal> messages, CancellationToken token)
+    {
+        var (origin, key) = Endpoint(asHost);
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(token);
+        limit.CancelAfter(TimeSpan.FromSeconds(5));
+        var reply = await SendJson(origin, key, HttpMethod.Post,
+            $"v1/{(asHost ? "host" : "controller")}/sessions/{Guid.Parse(lease):D}/rtc", new { offset = sent, after, messages }, limit.Token);
+        return reply.Deserialize<RtcReply>(Json) ?? throw new InvalidDataException("协商数据无效。");
     }
 
     internal Task Complete(string lease, CancellationToken token)

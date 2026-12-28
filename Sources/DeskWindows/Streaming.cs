@@ -65,6 +65,10 @@ internal sealed class Streaming
     private object stateGate => authorization.Gate;
     internal long HostRevision => authorization.Revision;
     private PeerFileServer? hostFiles;
+
+    /// <summary>2.0 only: starts the media process with the given settings, and where received files go.</summary>
+    internal Func<IReadOnlyDictionary<string, string>, IRtcHelper> RtcLauncher { get; init; } = RtcProcess.Start;
+    internal Func<string> RtcFiles { get; init; } = () => throw new InvalidOperationException("未设置接收目录。");
     private long hostGeneration;
     internal long HostGeneration => Interlocked.Read(ref hostGeneration);
 
@@ -456,7 +460,7 @@ internal sealed class Streaming
         bool ended = envelope.Type is "session-released" or "session-revoked" or "session-expired" or "host-disconnected";
         if (envelope.Type is "session-started" or "consent-approved" &&
             (envelope.Lease ?? envelope.LocalDevice.ActiveSession?.Lease) is { Length: > 0 } started &&
-            authorization.Epoch == source)
+            authorization.Epoch == source && !Rtc.Enabled)
             BeginHostTiming(started, "event");
         return authorization.Hint(source, envelope.LocalDevice.ActiveSession is null, ClearHostLocked,
             ended ? envelope.Lease : null);
@@ -471,26 +475,28 @@ internal sealed class Streaming
             hostFiles = files;
             if (current?.Lease != blockedLease) blockedLease = null;
             if (blockedLease is not null) return false;
-            bool authorized = current?.DirectOnly == true && DeskClient.TailnetAddress(current.ControllerAddress);
+            bool authorized = current?.DirectOnly == true &&
+                (Rtc.Enabled ? current.Rtc == true : DeskClient.TailnetAddress(current.ControllerAddress));
+            // A 2.0 session has no network address: the two devices find each other through the session mailbox.
             (string Lease, string Address)? next = current is null ? null :
-                (current.Lease, authorized ? current.ControllerAddress! : string.Empty);
+                (current.Lease, !authorized ? string.Empty : Rtc.Enabled ? "rtc" : current.ControllerAddress!);
             if (!authorization.Observe(next, current?.Expires, ClearHostLocked))
             {
                 report("被控会话已失效，或协调服务未确认直连和控制端地址。");
                 return false;
             }
-            files.UpdateSession(current?.Lease, current?.Transfer, current?.ControllerAddress);
+            if (!Rtc.Enabled) files.UpdateSession(current?.Lease, current?.Transfer, current?.ControllerAddress);
             pairing.Observe(next?.Lease, next?.Address);
             if (watchedHost == next) return true;
             // A missed SSE event still gets a timeline, starting at this authenticated snapshot instead.
-            if (next is { } observed) BeginHostTiming(observed.Lease, "snapshot");
+            if (next is { } observed && !Rtc.Enabled) BeginHostTiming(observed.Lease, "snapshot");
             hostWatch?.Cancel();
             hostWatch?.Dispose();
             hostWatch = null;
             watchedHost = next;
             if (next is not { } target) return true;
             hostWatch = new CancellationTokenSource();
-            _ = WatchHostPath(target, report, hostWatch.Token);
+            _ = Rtc.Enabled ? ShareScreen(target, current!, report, hostWatch.Token) : WatchHostPath(target, report, hostWatch.Token);
             return true;
         }
     }
@@ -509,18 +515,43 @@ internal sealed class Streaming
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-        catch (Exception error)
+        catch (Exception error) { await EndHostSession(target, $"已停止远程会话：{error.Message}", report, token); }
+    }
+
+    /// <summary>
+    /// 2.0: runs the media process while this session is authorized. Every way of withdrawing access (disconnect,
+    /// expiry, pause, identity change) cancels <paramref name="token"/>, which ends the process.
+    /// </summary>
+    private async Task ShareScreen((string Lease, string Address) target, HostSessionInfo session,
+        Action<string> report, CancellationToken token)
+    {
+        string outcome = "远程会话已结束。";
+        try
         {
-            lock (stateGate)
-            {
-                if (token.IsCancellationRequested || watchedHost != target) return;
-                blockedLease = target.Lease;
-                authorization.Revoke(ClearHostLocked);
-            }
-            report($"已停止远程会话：{error.Message}");
-            try { await client.DisconnectHostSession(target.Lease); }
-            catch (Exception failure) { report($"会话已在本机停止，通知管理服务失败：{failure.Message}"); }
+            // Off the caller's thread: it holds the state lock and may be the UI thread.
+            await Task.Run(() => RtcSession.Run(
+                () => RtcLauncher(Rtc.Settings(session.Stun, session.RtcFileMB, RtcFiles)),
+                (sent, after, messages, stop) => client.ExchangeSignals(true, session.Lease, sent, after, messages, stop),
+                SessionGuard.Log, token), token);
         }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { return; }
+        catch (Exception error) { outcome = $"已停止远程会话：{error.Message}"; }
+        await EndHostSession(target, outcome, report, token);
+    }
+
+    private async Task EndHostSession((string Lease, string Address) target, string outcome,
+        Action<string> report, CancellationToken token)
+    {
+        lock (stateGate)
+        {
+            if (token.IsCancellationRequested || watchedHost != target) return;
+            blockedLease = target.Lease;
+            authorization.Revoke(ClearHostLocked);
+        }
+        report(outcome);
+        try { await client.DisconnectHostSession(target.Lease); }
+        catch (DeskApiException error) when (error.StatusCode is 404 or 409 or 410) { } // The viewer already released it.
+        catch (Exception failure) { report($"会话已在本机停止，通知管理服务失败：{failure.Message}"); }
     }
 
     internal void StopHost() => authorization.Revoke(ClearHostLocked);
