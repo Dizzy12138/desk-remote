@@ -190,8 +190,8 @@ export class Viewer {
           for (const message of reply.messages) await this.#signal(message);
         } catch (error) {
           failures += 1;
-          // Only retry a lost connection. Any answer from the server is final.
-          if (error.status || error.signal || failures > 3) throw error;
+          // Retry a lost connection or a server that is briefly unavailable. Any other answer is final.
+          if (error.status < 500 || error.signal || failures > 3) throw error;
         }
         if (sent === this.outgoing.length) await wait(this.connected ? 500 : 100);
       }

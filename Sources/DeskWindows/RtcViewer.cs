@@ -136,14 +136,20 @@ internal sealed class RtcViewer : Form
         using var deferral = args.GetDeferral();
         try
         {
-            var body = await JsonSerializer.DeserializeAsync<Mail>(args.Request.Content, JsonOptions, stop.Token)
-                ?? throw new JsonException();
+            // The request stream belongs to this thread, so it must be read without leaving it.
+            using var content = new MemoryStream();
+            args.Request.Content.CopyTo(content);
+            var body = JsonSerializer.Deserialize<Mail>(content.ToArray(), JsonOptions) ?? throw new JsonException();
             var reply = await exchange(body.Offset, body.After, body.Messages, stop.Token);
             args.Response = JsonReply(200, reply);
         }
         catch (DeskApiException error) { args.Response = JsonReply(error.StatusCode, new { message = error.Message }); }
         // Anything else is a lost request, which the page retries.
-        catch (Exception) { args.Response = Reply(502, "text/plain", null); }
+        catch (Exception error)
+        {
+            if (!stop.IsCancellationRequested) SessionGuard.Log($"viewer signaling: {error.GetType().Name} {error.Message}");
+            args.Response = Reply(502, "text/plain", null);
+        }
     }
 
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
