@@ -121,7 +121,8 @@ try {
     test -z "$(find /Applications -maxdepth 1 -name 'Desk Remote*.localized')"`);
   await sh(`test ! -e ${networkJob}; if sudo launchctl print system/local.deskremote.network >/dev/null 2>&1; then exit 1; fi
     test "$(ls /Library/PrivilegedHelperTools | grep deskremote)" = local.deskremote.maintenance; grep -q uninstall ${uninstaller}
-    cmp "${agent}" "${bundle}/Contents/Resources/desk-agent"`);
+    cmp "${agent}" "${bundle}/Contents/Resources/desk-agent"
+    test "$(plutil -extract ProgramArguments json -o - "$HOME/Library/LaunchAgents/local.deskremote.agent.plist")" = '["\\/Applications\\/Desk Remote.app\\/Contents\\/MacOS\\/DeskController","run"]'`);
   await until('the new agent, before the app was ever opened', async () => (await devices()).some(d => d.clientVersion === '2.0.0' && d.statusReason === 'capture-permission'), 45);
   console.log('1.x network removed, agent already updated and reporting the missing permission: passed');
   await sleep(1000);

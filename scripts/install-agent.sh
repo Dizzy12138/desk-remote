@@ -163,7 +163,9 @@ if [[ "$upgrade" == 1 ]]; then
         cp -p "$plist" "$backup/old.plist"
         cp "$plist" "$backup/new.plist"
         if [[ "$executable_changed" == 1 ]]; then
-            /usr/bin/plutil -replace ProgramArguments.0 -string "$executable" "$backup/new.plist"
+            # "plutil -replace" inserts when the key path ends in an array index.
+            /usr/bin/plutil -remove ProgramArguments.0 "$backup/new.plist"
+            /usr/bin/plutil -insert ProgramArguments.0 -string "$executable" "$backup/new.plist"
             if [[ -n "$program" ]]; then /usr/bin/plutil -replace Program -string "$executable" "$backup/new.plist"; fi
         fi
         if [[ "$legacy_environment" == 1 ]]; then
