@@ -70,6 +70,17 @@ const viewers = await chromium.launch({ channel: 'chrome', args: ['--autoplay-po
 const visible = await chromium.launch({ channel: 'chrome', headless: false, args: ['--start-maximized'] });
 let passed = false;
 const messages = [];
+const failures = [];
+/** One failing stage does not hide the result of the next. */
+const stage = async (name, work) => {
+  try { await work(); console.log(`${name}: passed`); } catch (error) {
+    failures.push(name);
+    console.error(`${name}: FAILED`, error);
+    await screen(`failed-${failures.length}`);
+    for (const process of ['DeskController', 'DeskRTC']) console.error(`--- ${process}\n${await ui('text', process).catch(e => e.message)}`);
+    console.error(`--- media program\n${messages.join('').slice(-3000)}`);
+  }
+};
 const devices = async () => (await request('GET', '/v1/admin/devices', admin)).data.devices;
 const tccLog = async () => console.log(`--- tccd\n${(await quiet('sudo', ['/usr/bin/log', 'show', '--last', '20s', '--info', '--debug', '--style', 'compact', '--predicate',
   'process == "tccd" AND (eventMessage CONTAINS "ScreenCapture" OR eventMessage CONTAINS "AttributionChain") AND eventMessage CONTAINS[c] "desk"'])).slice(0, 5000)}`);
@@ -189,50 +200,54 @@ try {
   await screen('sharing');
   assert.equal(typeof result, 'number', 'a picture');
 
-  // 3. This desktop in the web viewer, with control allowed from the menu bar like a person would.
-  const desktop = await visible.newPage({ viewport: null });
-  await desktop.setContent(`<!doctype html><title>target</title><style>html,body{margin:0;height:100%;background:#e02020}</style><script>
-    window.seen = [];
-    for (const type of ['mousedown', 'keydown']) addEventListener(type, e => { seen.push({ type, key: e.key }); e.preventDefault(); });
-    </script>`);
-  await quiet('/usr/bin/killall', ['DeskController']);
-  await desktop.bringToFront();
-  await until('this desktop in the picture', async () => await redness(page) > 0.4);
-  await allow('Accessibility', 'com.deskremote.app');
-  await Promise.all([ui('menu', 'DeskRTC', '允许本次键鼠控制'), ui('press', 'DeskRTC', '允许本次控制')]);
-  await until('control', async () => await page.textContent('#viewer-control') === '可控制');
-  const box = await page.locator('#viewer-video').boundingBox();
-  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
-  await sleep(500);
-  await page.keyboard.press('KeyK');
-  await until('input on this desktop', () => desktop.evaluate(() => seen.some(i => i.type === 'mousedown') && seen.some(i => i.key === 'k')));
-  await page.screenshot({ path: join(output, 'web-viewer.png') });
+  await stage('web viewer controls this Mac', async () => {
+    // 3. This desktop in the web viewer, with control allowed from the menu bar like a person would.
+    const desktop = await visible.newPage({ viewport: null });
+    await desktop.setContent(`<!doctype html><title>target</title><style>html,body{margin:0;height:100%;background:#e02020}</style><script>
+      window.seen = [];
+      for (const type of ['mousedown', 'keydown']) addEventListener(type, e => { seen.push({ type, key: e.key }); e.preventDefault(); });
+      </script>`);
+    // Only the window. The agent is the same program, started with "run".
+    await quiet('/usr/bin/pkill', ['-f', 'MacOS/DeskController$']);
+    await desktop.bringToFront();
+    await until('this desktop in the picture', async () => await redness(page) > 0.4);
+    await allow('Accessibility', 'com.deskremote.app');
+    await Promise.all([ui('menu', 'DeskRTC', '允许本次键鼠控制'), ui('press', 'DeskRTC', '允许本次控制')]);
+    await until('control', async () => await page.textContent('#viewer-control') === '可控制');
+    const box = await page.locator('#viewer-video').boundingBox();
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await sleep(500);
+    await page.keyboard.press('KeyK');
+    await until('input on this desktop', () => desktop.evaluate(() => seen.some(i => i.type === 'mousedown') && seen.some(i => i.key === 'k')));
+    await page.screenshot({ path: join(output, 'web-viewer.png') });
+  });
   await close();
-  console.log('web viewer controls this Mac: passed');
 
-  // 4. The app controls a Mac: its own media program receives what the agent's media program sends.
-  const link = (await request('POST', '/v1/admin/controller-invitations', admin, { name: '测试控制端' })).data.link;
-  await run('/usr/bin/open', [link]);
-  await ui('press', 'DeskController', '登记');
-  await until('the app to enroll as a controller', async () =>
-    (await app.desk.db.query('SELECT count(*)::int AS n FROM controller_invitations WHERE redeemed_by IS NOT NULL')).rows[0].n === 1);
-  await ui('type', 'DeskController', '9 位设备码', device.code);
-  await ui('type', 'DeskController', '连接密码或临时密码', await run(agent, ['get-connection-password']));
-  await ui('press', 'DeskController', '连接');
-  await until('both media programs', async () => (await media()).split('\n').length === 2, 20);
-  await until('the picture in the app', async () => (await ui('text', 'DeskController')).includes('正在观看'), 30);
-  await sleep(2500);
-  await screen('mac-to-mac');
-  console.log(`player window: ${(await ui('text', 'DeskRTC')).split('\n').find(line => line.includes('AXWindow'))}`);
-  await ui('press', 'DeskController', '断开远控');
-  await until('both media programs to end', async () => await media() === '', 10);
-  console.log('Mac to Mac on one computer: passed');
+  await stage('Mac to Mac on one computer', async () => {
+    // 4. The app controls a Mac: its own media program receives what the agent's media program sends.
+    const link = (await request('POST', '/v1/admin/controller-invitations', admin, { name: '测试控制端' })).data.link;
+    await run('/usr/bin/open', [link]);
+    await ui('press', 'DeskController', '登记');
+    await until('the app to enroll as a controller', async () =>
+      (await app.desk.db.query('SELECT count(*)::int AS n FROM controller_invitations WHERE redeemed_by IS NOT NULL')).rows[0].n === 1);
+    await ui('type', 'DeskController', '9 位设备码', device.code);
+    await ui('type', 'DeskController', '连接密码或临时密码', await run(agent, ['get-connection-password']));
+    await ui('press', 'DeskController', '连接');
+    await until('both media programs', async () => (await media()).split('\n').length === 2, 20);
+    await until('the picture in the app', async () => (await ui('text', 'DeskController')).includes('正在观看'), 30);
+    await sleep(2500);
+    await screen('mac-to-mac');
+    console.log(`player window: ${(await ui('text', 'DeskRTC')).split('\n').find(line => line.includes('AXWindow'))}`);
+    await ui('press', 'DeskController', '断开远控');
+    await until('both media programs to end', async () => await media() === '', 10);
+  });
 
   // 5. Uninstall with the tool the app uses.
   await run('sudo', [uninstaller, 'uninstall']);
   await sh(`test ! -e "${bundle}"; test ! -e ${uninstaller}; test ! -e "${agent}"; test ! -e "$HOME/Library/LaunchAgents/local.deskremote.agent.plist"
     test -s "${join(support, 'agent.json')}"; if launchctl print ${service} >/dev/null 2>&1; then exit 1; fi; if pkgutil --pkgs | grep deskremote; then exit 1; fi`);
   console.log('uninstall: passed');
+  assert.deepEqual(failures, []);
   passed = true;
 } catch (error) {
   await screen('failed-desktop');
