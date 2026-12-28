@@ -192,6 +192,10 @@ try {
   await page.click('#viewer-close');
   passed = true;
 } catch (error) {
+  const screen = join(output, 'failed-desktop.jpg');
+  await powershell('-File', join(import.meta.dirname, 'windows-ui.ps1'), '-Action', 'Picture', '-Path', screen).catch(() => {});
+  if (existsSync(screen)) console.log(`picture failed-desktop (1024 px wide): data:image/jpeg;base64,${readFileSync(screen).toString('base64')}`);
+  console.log(`the app ${client?.exitCode == null ? 'is running or was not started' : `exited with ${client.exitCode}`}`);
   for (const browser of [viewers, visible]) {
     for (const context of browser.contexts()) {
       for (const [index, page] of context.pages().entries()) await page.screenshot({ path: join(output, `failed-${index}.png`) }).catch(() => {});

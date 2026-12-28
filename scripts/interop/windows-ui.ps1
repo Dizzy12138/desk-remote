@@ -1,6 +1,14 @@
 # Drives the installed Desk Remote window for windows-rtc.mjs, through the same accessibility names a screen reader uses.
-param([Parameter(Mandatory)][ValidateSet('Accept', 'Connect')][string]$Action, [string]$Code, [string]$Password)
+param([Parameter(Mandatory)][ValidateSet('Accept', 'Connect', 'Picture')][string]$Action, [string]$Code, [string]$Password, [string]$Path)
 $ErrorActionPreference = 'Stop'
+if ($Action -eq 'Picture') {
+  Add-Type -AssemblyName System.Drawing, System.Windows.Forms
+  $area = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+  $bitmap = [System.Drawing.Bitmap]::new($area.Width, $area.Height)
+  [System.Drawing.Graphics]::FromImage($bitmap).CopyFromScreen($area.Location, [System.Drawing.Point]::Empty, $area.Size)
+  $bitmap.Save($Path, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+  return
+}
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $auto = [System.Windows.Automation.AutomationElement]
 
@@ -20,7 +28,15 @@ function Find([string]$Name, [System.Windows.Automation.ControlType]$Type, [int]
     }
     Start-Sleep -Milliseconds 300
   }
-  throw "Did not find '$Name' in the Desk Remote window"
+  $seen = foreach ($process in Get-Process -Name 'Desk Remote' -ErrorAction SilentlyContinue) {
+    "process $($process.Id) session $($process.SessionId)"
+    $auto::RootElement.FindAll('Children', [System.Windows.Automation.PropertyCondition]::new($auto::ProcessIdProperty, $process.Id)) | ForEach-Object {
+      "window '$($_.Current.Name)'"
+      $_.FindAll('Descendants', [System.Windows.Automation.Condition]::TrueCondition) | ForEach-Object {
+        "  $($_.Current.ControlType.ProgrammaticName) '$($_.Current.Name)' $($_.Current.IsEnabled)" }
+    }
+  }
+  throw "Did not find '$Name'. Open now:`n$($seen -join "`n")"
 }
 function Press($Element) { $Element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() }
 function Type-Into($Element, [string]$Text) {
