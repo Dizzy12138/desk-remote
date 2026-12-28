@@ -46,8 +46,10 @@ function run([action, name, title, text]) {
           }
         }
       } else {
-        const match = all(process).find(e => label(e).some(t => t.includes(title)) &&
+        const matches = all(process).filter(e => label(e).some(t => t.includes(title)) &&
           (action === 'press' ? /Button|CheckBox/ : /TextField/).test(get(() => e.role())));
+        // "连接" is also part of the switch "允许连接".
+        const match = matches.find(e => label(e).includes(title)) ?? matches[0];
         if (match && get(() => match.enabled()) !== false) {
           try {
             if (action === 'press') { match.actions.byName('AXPress').perform(); return 'ok'; }
