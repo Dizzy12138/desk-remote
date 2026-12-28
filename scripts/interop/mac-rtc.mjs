@@ -1,0 +1,230 @@
+// Installs the 2.0 package on this Mac and uses it, against a real server:
+//   1. upgrade over an older installation with an enrolled agent, then check what is on disk;
+//   2. the screen permission: which program macOS asks about;
+//   3. this Mac shared with the web viewer (picture, mouse, keyboard);
+//   4. the installed app as the controlling side, connected to this Mac's own agent with the real media program on both ends.
+//   node scripts/interop/mac-rtc.mjs <Desk Remote 2.0 pkg> <output directory>
+// Changes system privacy settings and /Applications. For throwaway CI machines only.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { admin, startServer } from '../../server/test/helpers.mjs';
+
+if (process.env.GITHUB_ACTIONS !== 'true') throw new Error('This changes system settings; it only runs on CI machines.');
+const { chromium } = createRequire(import.meta.url)('playwright');
+const [pkg, output] = process.argv.slice(2).map(path => resolve(path));
+const bundle = '/Applications/Desk Remote.app';
+const support = join(homedir(), 'Library/Application Support/DeskRemote');
+const agent = join(support, 'desk-agent');
+const service = `gui/${process.getuid()}/local.deskremote.agent`;
+const cleanups = [];
+const sleep = ms => new Promise(done => { setTimeout(done, ms); });
+// Nothing here may block: the server runs in this process.
+const run = async (file, args, env = {}) => (await promisify(execFile)(file, args, {
+  encoding: 'utf8', maxBuffer: 64e6, timeout: 120_000, env: { ...process.env, ...env } })).stdout.trim();
+const quiet = (...args) => run(...args).catch(error => `${error.stdout ?? ''}${error.stderr ?? error.message}`.trim());
+const sh = script => run('/bin/bash', ['-c', `set -euo pipefail; ${script}`]);
+const ui = (...args) => run('osascript', ['-l', 'JavaScript', join(import.meta.dirname, 'mac-ui.js'), ...args]);
+const until = async (what, check, seconds = 30) => {
+  const deadline = Date.now() + seconds * 1000;
+  for (;;) {
+    const value = await check();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out: ${what}`);
+    await sleep(200);
+  }
+};
+const screen = async name => {
+  const path = join(output, `${name}.png`);
+  await quiet('/usr/sbin/screencapture', ['-x', path]);
+  await quiet('/usr/bin/sips', ['-Z', '1280', '-s', 'format', 'jpeg', '-s', 'formatOptions', '45', path, '--out', join(output, `${name}.jpg`)]);
+  const small = join(output, `${name}.jpg`);
+  if (existsSync(small)) console.log(`picture ${name} (1280 px wide): data:image/jpeg;base64,${readFileSync(small).toString('base64')}`);
+};
+const media = () => quiet('/usr/bin/pgrep', ['-x', 'DeskRTC']);
+const privacy = () => quiet('sudo', ['sqlite3', '/Library/Application Support/com.apple.TCC/TCC.db',
+  "SELECT service, client, client_type, auth_value FROM access WHERE client LIKE '%desk%' OR client LIKE '%Desk%'"]);
+/** What a person does in System Settings. */
+const allow = (feature, client) => run('sudo', ['sqlite3', '/Library/Application Support/com.apple.TCC/TCC.db',
+  `INSERT OR REPLACE INTO access (service, client, client_type, auth_value, auth_reason, auth_version, indirect_object_identifier, flags)
+   VALUES ('kTCCService${feature}', '${client}', ${client.startsWith('/') ? 1 : 0}, 2, 4, 1, 'UNUSED', 0)`]);
+
+const origin = 'http://127.0.0.1:8787';
+// The app refuses to connect to the Mac it runs on. A second address for the same server lets one Mac play both parts.
+const second = 'http://127.0.0.1:8788';
+const { app, request } = await startServer({ after: work => cleanups.push(work) }, { publicUrl: origin });
+for (const port of [8787, 8788]) {
+  const extra = createServer((incoming, response) => app.routing(incoming, response));
+  await new Promise(done => { extra.listen(port, '127.0.0.1', done); });
+  cleanups.unshift(() => { extra.close(); extra.closeAllConnections(); });
+}
+const viewers = await chromium.launch({ channel: 'chrome', args: ['--autoplay-policy=no-user-gesture-required', '--disable-features=WebRtcHideLocalIpsWithMdns'] });
+const visible = await chromium.launch({ channel: 'chrome', headless: false, args: ['--start-maximized'] });
+let passed = false;
+const devices = async () => (await request('GET', '/v1/admin/devices', admin)).data.devices;
+const redness = page => page.evaluate(() => {
+  const canvas = Object.assign(document.createElement('canvas'), { width: 32, height: 18 });
+  const context = canvas.getContext('2d');
+  context.drawImage(document.getElementById('viewer-video'), 0, 0, 32, 18);
+  const { data: pixels } = context.getImageData(0, 0, 32, 18);
+  let red = 0;
+  for (let i = 0; i < pixels.length; i += 4) red += pixels[i] > 150 && pixels[i + 1] < 110 && pixels[i + 2] < 110;
+  return red / 576;
+});
+
+try {
+  const password = 'correct horse battery';
+  const invited = await request('POST', '/v1/admin/users', admin, { email: 'owner@example.com', name: '测试用户', role: 'owner' });
+  await request('POST', '/v1/auth/setup', null, { token: invited.data.setupToken, password });
+  console.log(await run('sw_vers', []));
+
+  // 1. An older installation: other version, bundled streaming programs, no media program, and an enrolled agent.
+  const old = join(output, 'old');
+  await sh(`mkdir -p "${old}/root"; pkgutil --expand-full "${pkg}" "${old}/x"
+    app="${old}/root/Desk Remote.app"; ditto "${old}/x/application.pkg/Payload/Desk Remote.app" "$app"
+    rm -rf "$app/Contents/Frameworks" "$app/Contents/MacOS/DeskRTC"
+    mkdir -p "$app/Contents/Resources/Vendor/Moonlight.app/Contents"; echo old > "$app/Contents/Resources/Vendor/Moonlight.app/Contents/leftover"
+    plutil -replace CFBundleShortVersionString -string 1.0.2 "$app/Contents/Info.plist"; plutil -replace CFBundleVersion -string 1002 "$app/Contents/Info.plist"
+    rm -rf "$app/Contents/Resources/Vendor/Moonlight.app/_"; codesign --force --identifier desk-agent-old --sign - "$app/Contents/Resources/desk-agent"
+    pkgbuild --analyze --root "${old}/root" "${old}/c.plist" >/dev/null; plutil -replace 0.BundleIsRelocatable -bool NO "${old}/c.plist"
+    pkgbuild --root "${old}/root" --component-plist "${old}/c.plist" --install-location /Applications --identifier com.deskremote.app --version 1.0.2 "${old}/old.pkg" >/dev/null
+    sudo installer -pkg "${old}/old.pkg" -target / >/dev/null`);
+  const { invitation } = (await request('POST', '/v1/admin/deployments', admin, { limit: 1 })).data;
+  await run('/bin/bash', [`${bundle}/Contents/Resources/install-agent.sh`, '--url'], {
+    DESK_AGENT_BINARY: `${bundle}/Contents/Resources/desk-agent`,
+    DESK_SETUP_LINK: `deskremote://enroll?server=${encodeURIComponent(second)}&ticket=${invitation}&mode=deploy` });
+  const before = await until('the old agent to enroll', async () => (await devices())[0]);
+  console.log(`older installation enrolled: ${before.code} (${before.status})`);
+
+  const started = Date.now();
+  await run('sudo', ['installer', '-pkg', pkg, '-target', '/']);
+  console.log(`installed in ${((Date.now() - started) / 1000).toFixed(1)} s`);
+  await sh(`codesign --verify --strict --deep "${bundle}"; test ! -e "${bundle}/Contents/Resources/Vendor"
+    test "$(plutil -extract CFBundleShortVersionString raw "${bundle}/Contents/Info.plist")" = 2.0.0
+    test "$(stat -f %Su "${bundle}")" = root; test -z "$(find "${bundle}" -perm -0002 ! -type l)"
+    test -z "$(find /Applications -maxdepth 1 -name 'Desk Remote*.localized')"`);
+  console.log(await sh(`cd "${bundle}"; find . -type f | sort`));
+  console.log(`libraries outside the system: ${await sh(`cd "${bundle}/Contents"; for f in MacOS/DeskController MacOS/DeskRTC Resources/desk-agent; do otool -L "$f" | grep -v ':$' | grep -Ev '^\\s+(/usr/lib|/System)' || true; done | sort -u`)}`);
+  console.log(`Gatekeeper: ${await quiet('/usr/sbin/spctl', ['-a', '-vv', '-t', 'install', pkg])}`);
+
+  await run('/usr/bin/open', [bundle]);
+  await until('the app window', async () => (await ui('text', 'DeskController').catch(() => '')).includes('Desk Remote'));
+  await until('the agent to be replaced', () => sh(`cmp -s "${agent}" "${bundle}/Contents/Resources/desk-agent" && echo same || true`), 40);
+  const device = await until('this Mac to be ready', async () => (await devices()).find(d => d.status === 'ready' && d.rtc && d.clientVersion === '2.0.0'), 60)
+    .catch(async error => { console.error(await devices()); throw error; });
+  assert.equal(device.code, before.code, 'the upgrade keeps the device code');
+  console.log(`upgraded and ready ${((Date.now() - started) / 1000).toFixed(1)} s after the installer started`);
+  await sleep(1500);
+  await screen('app');
+  assert.equal(await media(), '', 'no media program runs while nobody is connected');
+
+  // 2. Which program needs the screen permission?
+  await app.desk.db.query(`INSERT INTO grants (id, org_id, subject_type, subject_id, target_type, target_id, created_at)
+    SELECT gen_random_uuid()::text, org_id, 'user', $1, 'device', $2, 0 FROM devices WHERE id = $2`,
+    [(await app.desk.db.query("SELECT id FROM users WHERE email = 'owner@example.com'")).rows[0].id, device.id]);
+  const page = await viewers.newPage({ viewport: { width: 1280, height: 800 }, locale: 'zh-CN' });
+  await page.goto(`${origin}/mobile`);
+  await page.fill('#mobile-email', 'owner@example.com');
+  await page.fill('#mobile-password', password);
+  await page.click('#mobile-sign-in button.primary');
+  /** Milliseconds until the picture, or the message shown instead. */
+  const open = async () => {
+    await until('the device to be free', async () => {
+      await page.click('#mobile-refresh-devices').catch(() => {});
+      return page.locator('#mobile-device-list button:enabled').count();
+    });
+    const at = Date.now();
+    await page.locator('#mobile-device-list button:enabled').first().click();
+    const result = await until('a picture or a message', () => page.evaluate(() => {
+      const message = document.getElementById('mobile-message');
+      return document.getElementById('viewer-video')?.videoWidth > 0 || (message && !message.hidden && message.textContent);
+    }), 40);
+    return result === true ? Date.now() - at : result;
+  };
+  const close = async () => {
+    if (await page.locator('#viewer-close').isVisible()) await page.click('#viewer-close');
+    await until('the media program to end', async () => await media() === '', 10);
+  };
+  console.log(`privacy entries before: ${await privacy() || 'none'}`);
+  console.log(`without permission: ${await open()}`);
+  await screen('without-permission');
+  await quiet('sudo', ['/usr/bin/log', 'show', '--last', '1m', '--info', '--debug', '--style', 'compact', '--predicate',
+    'process == "tccd" AND (eventMessage CONTAINS "ScreenCapture" OR eventMessage CONTAINS "AttributionChain") AND eventMessage CONTAINS[c] "desk"'])
+    .then(text => console.log(`--- tccd\n${text.slice(0, 5000)}`));
+  console.log(`privacy entries after: ${await privacy() || 'none'}`);
+  await close();
+  await quiet('/usr/bin/pkill', ['-x', 'universalAccessAuthWarn']);
+  await allow('ScreenCapture', 'com.deskremote.app');
+  let result = await open();
+  console.log(`permission for "Desk Remote" only: ${result}`);
+  if (typeof result !== 'number') {
+    await close();
+    await allow('ScreenCapture', agent);
+    result = await open();
+    console.log(`permission for desk-agent too: ${result}`);
+  }
+  await screen('sharing');
+  assert.equal(typeof result, 'number', 'a picture');
+
+  // 3. This desktop in the web viewer, with control allowed from the menu bar like a person would.
+  const desktop = await visible.newPage({ viewport: null });
+  await desktop.setContent(`<!doctype html><title>target</title><style>html,body{margin:0;height:100%;background:#e02020}</style><script>
+    window.seen = [];
+    for (const type of ['mousedown', 'keydown']) addEventListener(type, e => { seen.push({ type, key: e.key }); e.preventDefault(); });
+    </script>`);
+  await quiet('/usr/bin/killall', ['DeskController']);
+  await desktop.bringToFront();
+  await until('this desktop in the picture', async () => await redness(page) > 0.4);
+  await allow('Accessibility', 'com.deskremote.app');
+  await allow('Accessibility', agent);
+  await Promise.all([ui('menu', 'DeskRTC', '允许本次键鼠控制'), ui('press', 'DeskRTC', '允许本次控制')]);
+  await until('control', async () => await page.textContent('#viewer-control') === '可控制');
+  const box = await page.locator('#viewer-video').boundingBox();
+  await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+  await sleep(500);
+  await page.keyboard.press('KeyK');
+  await until('input on this desktop', () => desktop.evaluate(() => seen.some(i => i.type === 'mousedown') && seen.some(i => i.key === 'k')));
+  await page.screenshot({ path: join(output, 'web-viewer.png') });
+  await close();
+  console.log('web viewer controls this Mac: passed');
+
+  // 4. The app controls a Mac: its own media program receives what the agent's media program sends.
+  const link = (await request('POST', '/v1/admin/controller-invitations', admin, { name: '测试控制端' })).data.link;
+  await run('/usr/bin/open', [link]);
+  await ui('press', 'DeskController', '登记');
+  await until('the app to enroll as a controller', async () =>
+    (await app.desk.db.query('SELECT count(*)::int AS n FROM controller_invitations WHERE redeemed_by IS NOT NULL')).rows[0].n === 1);
+  await ui('type', 'DeskController', '9 位设备码', device.code);
+  await ui('type', 'DeskController', '连接密码或临时密码', await run(agent, ['get-connection-password']));
+  await ui('press', 'DeskController', '连接');
+  await until('both media programs', async () => (await media()).split('\n').length === 2, 20);
+  await until('the picture in the app', async () => (await ui('text', 'DeskController')).includes('正在观看'), 30);
+  await sleep(2500);
+  await screen('mac-to-mac');
+  console.log(`player window: ${(await ui('text', 'DeskRTC')).split('\n').find(line => line.includes('AXWindow'))}`);
+  await ui('press', 'DeskController', '断开远控');
+  await until('both media programs to end', async () => await media() === '', 10);
+  console.log('Mac to Mac on one computer: passed');
+  passed = true;
+} catch (error) {
+  await screen('failed-desktop');
+  for (const name of ['DeskController', 'DeskRTC']) console.error(`--- ${name}\n${await ui('text', name).catch(e => e.message)}`);
+  console.error(await quiet('/bin/launchctl', ['print', service]).then(text => text.slice(0, 1500)));
+  for (const log of ['agent.log', 'connect-timing.log']) {
+    const path = join(support, log);
+    if (existsSync(path)) console.error(`--- ${log}\n${readFileSync(path, 'utf8').slice(-3000)}`);
+  }
+  console.error(await privacy(), await devices());
+  throw error;
+} finally {
+  await quiet('/bin/launchctl', ['bootout', service]);
+  await quiet('/usr/bin/killall', ['DeskController']);
+  await Promise.all([viewers.close(), visible.close()]);
+  for (const work of cleanups) await work();
+}
+if (passed) console.log('Mac 2.0 end to end: passed');

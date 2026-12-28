@@ -1,0 +1,54 @@
+// Operates another app's window through the accessibility interface, as a person would.
+//   osascript -l JavaScript mac-ui.js press <process> <title>
+//   osascript -l JavaScript mac-ui.js type  <process> <placeholder> <text>
+//   osascript -l JavaScript mac-ui.js menu  <process> <title>      (an entry of its menu bar icon)
+//   osascript -l JavaScript mac-ui.js text  <process>
+function run([action, name, title, text]) {
+  const events = Application('System Events');
+  const deadline = Date.now() + 20000;
+  const get = work => { try { return work() ?? ''; } catch { return ''; } };
+  const label = e => [get(() => e.name()), get(() => e.description()), get(() => e.value()),
+    get(() => e.attributes.byName('AXPlaceholderValue').value())].map(String);
+  const all = process => {
+    const found = [];
+    const walk = (element, depth) => {
+      found.push(element);
+      if (depth < 25) for (const child of get(() => element.uiElements()) || []) walk(child, depth + 1);
+    };
+    for (const window of get(() => process.windows()) || []) walk(window, 0);
+    return found;
+  };
+  if (action === 'text') {
+    return all(events.processes.byName(name)).map(e => `${get(() => e.role())} ${label(e).filter(Boolean).join(' | ')}`).join('\n');
+  }
+  let problem = 'not found';
+  while (Date.now() < deadline) {
+    const process = events.processes.byName(name);
+    if (get(() => process.exists())) {
+      if (action === 'menu') {
+        for (const bar of get(() => process.menuBars()) || []) {
+          for (const icon of get(() => bar.menuBarItems()) || []) {
+            const item = (get(() => icon.menus[0].menuItems()) || []).find(e => String(get(() => e.name())).includes(title));
+            // Opening the menu blocks until it closes, so choose the entry directly.
+            if (item) { item.actions.byName('AXPress').perform(); return 'ok'; }
+          }
+        }
+      } else {
+        const match = all(process).find(e => label(e).some(t => t.includes(title)) &&
+          (action === 'press' ? /Button|CheckBox/ : /TextField/).test(get(() => e.role())));
+        if (match && get(() => match.enabled()) !== false) {
+          try {
+            if (action === 'press') { match.actions.byName('AXPress').perform(); return 'ok'; }
+            process.frontmost = true;
+            match.focused = true;
+            delay(0.3);
+            events.keystroke(text);
+            return 'ok';
+          } catch (error) { problem = String(error); }
+        }
+      }
+    }
+    delay(0.3);
+  }
+  throw new Error(`${action} "${title}" in ${name}: ${problem}`);
+}
