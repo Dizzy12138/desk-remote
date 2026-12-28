@@ -44,7 +44,11 @@ const CHUNK: usize = 16384;
 
 impl Files {
     pub fn new(folder: PathBuf, limit: u64) -> Self {
-        Self { folder, limit, current: None }
+        Self {
+            folder,
+            limit,
+            current: None,
+        }
     }
 
     /// Handles one channel message and returns the reply, if any.
@@ -52,7 +56,9 @@ impl Files {
         if binary {
             return self.append(data);
         }
-        let message: Message = serde_json::from_slice(data).ok().filter(|_| data.len() <= 2048)?;
+        let message: Message = serde_json::from_slice(data)
+            .ok()
+            .filter(|_| data.len() <= 2048)?;
         if message.kind == "offer" {
             return Some(match self.accept(&message) {
                 Some(incoming) => {
@@ -68,7 +74,14 @@ impl Files {
         match message.kind.as_str() {
             "end" => {
                 let incoming = self.current.take()?;
-                Some(reply(if incoming.publish(&self.folder, message.digest.as_deref()) { "done" } else { "cancel" }, &message.id))
+                Some(reply(
+                    if incoming.publish(&self.folder, message.digest.as_deref()) {
+                        "done"
+                    } else {
+                        "cancel"
+                    },
+                    &message.id,
+                ))
             }
             "cancel" => {
                 self.stop();
@@ -99,13 +112,21 @@ impl Files {
     fn accept(&self, offer: &Message) -> Option<Incoming> {
         let size = offer.size.filter(|s| *s <= self.limit)?;
         // The id becomes part of a file name.
-        let plain = offer.id.len() <= 64 && offer.id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let plain = offer.id.len() <= 64
+            && offer
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-');
         if self.current.is_some() || !plain || offer.id.is_empty() {
             return None;
         }
         let name = safe_name(offer.name.as_deref()?)?;
         let staging = self.folder.join(format!(".desk-{}.part", offer.id));
-        let file = OpenOptions::new().write(true).create_new(true).open(&staging).ok()?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staging)
+            .ok()?;
         Some(Incoming {
             id: offer.id.clone(),
             name,
@@ -120,7 +141,9 @@ impl Files {
 
     fn append(&mut self, data: &[u8]) -> Option<Message> {
         let incoming = self.current.as_mut()?;
-        let fits = !data.is_empty() && data.len() <= CHUNK && data.len() as u64 <= incoming.size - incoming.count;
+        let fits = !data.is_empty()
+            && data.len() <= CHUNK
+            && data.len() as u64 <= incoming.size - incoming.count;
         if !fits || incoming.file.write_all(data).is_err() {
             return self.abort();
         }
@@ -144,8 +167,12 @@ impl Incoming {
     }
 
     fn publish(self, folder: &Path, digest: Option<&str>) -> bool {
-        let expected = base64::engine::general_purpose::STANDARD.encode(self.checksum.clone().finalize());
-        if self.count != self.size || digest != Some(expected.as_str()) || self.file.sync_all().is_err() {
+        let expected =
+            base64::engine::general_purpose::STANDARD.encode(self.checksum.clone().finalize());
+        if self.count != self.size
+            || digest != Some(expected.as_str())
+            || self.file.sync_all().is_err()
+        {
             self.discard();
             return false;
         }
@@ -158,8 +185,14 @@ impl Incoming {
             let published = match fs::hard_link(&self.staging, &target) {
                 Ok(()) => true,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => OpenOptions::new().write(true).create_new(true).open(&target).is_ok()
-                    && fs::copy(&self.staging, &target).is_ok_and(|n| n == self.size),
+                Err(_) => {
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)
+                        .is_ok()
+                        && fs::copy(&self.staging, &target).is_ok_and(|n| n == self.size)
+                }
             };
             self.discard();
             return published;
@@ -170,7 +203,13 @@ impl Incoming {
 }
 
 fn reply(kind: &str, id: &str) -> Message {
-    Message { kind: kind.into(), id: id.into(), name: None, size: None, digest: None }
+    Message {
+        kind: kind.into(),
+        id: id.into(),
+        name: None,
+        size: None,
+        digest: None,
+    }
 }
 
 fn numbered(name: &str, copy: u32) -> String {
@@ -183,20 +222,43 @@ fn numbered(name: &str, copy: u32) -> String {
 
 /// A plain Windows file name, or None when nothing sensible is left.
 fn safe_name(name: &str) -> Option<String> {
-    if name.is_empty() || name.len() > 255 || name.contains(['/', '\\', ':']) || name.starts_with('.') {
+    if name.is_empty()
+        || name.len() > 255
+        || name.contains(['/', '\\', ':'])
+        || name.starts_with('.')
+    {
         return None;
     }
     let cleaned: String = name
         .chars()
-        .map(|c| if c.is_control() || "<>\"|?*".contains(c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || "<>\"|?*".contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
     let cleaned = cleaned.trim_end_matches([' ', '.']).to_owned();
     let stem = cleaned.split('.').next()?.trim_end().to_ascii_uppercase();
-    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-        || (stem.chars().count() == 4
-            && (stem.starts_with("COM") || stem.starts_with("LPT"))
-            && stem.chars().last().is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c)));
-    if cleaned.is_empty() { None } else { Some(if device { format!("_{cleaned}") } else { cleaned }) }
+    let device = matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || (stem.chars().count() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && stem
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_digit() || "¹²³".contains(c)));
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(if device {
+            format!("_{cleaned}")
+        } else {
+            cleaned
+        })
+    }
 }
 
 #[cfg(test)]
@@ -210,8 +272,17 @@ mod tests {
         path
     }
 
-    fn send(files: &mut Files, id: &str, name: &str, data: &[u8], digest: Option<String>) -> String {
-        let offer = format!(r#"{{"kind":"offer","id":"{id}","name":"{name}","size":{}}}"#, data.len());
+    fn send(
+        files: &mut Files,
+        id: &str,
+        name: &str,
+        data: &[u8],
+        digest: Option<String>,
+    ) -> String {
+        let offer = format!(
+            r#"{{"kind":"offer","id":"{id}","name":"{name}","size":{}}}"#,
+            data.len()
+        );
         let answer = files.receive(false, offer.as_bytes()).unwrap().kind;
         if answer != "accept" {
             return answer;
@@ -219,8 +290,16 @@ mod tests {
         for chunk in data.chunks(CHUNK) {
             assert!(files.receive(true, chunk).is_none());
         }
-        let digest = digest.unwrap_or_else(|| base64::engine::general_purpose::STANDARD.encode(Sha256::digest(data)));
-        files.receive(false, format!(r#"{{"kind":"end","id":"{id}","digest":"{digest}"}}"#).as_bytes()).unwrap().kind
+        let digest = digest.unwrap_or_else(|| {
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(data))
+        });
+        files
+            .receive(
+                false,
+                format!(r#"{{"kind":"end","id":"{id}","digest":"{digest}"}}"#).as_bytes(),
+            )
+            .unwrap()
+            .kind
     }
 
     #[test]
@@ -232,9 +311,16 @@ mod tests {
         assert_eq!(send(&mut files, "A-2", "报告.txt", b"other", None), "done");
         assert_eq!(fs::read(path.join("报告.txt")).unwrap(), data);
         assert_eq!(fs::read(path.join("报告 (1).txt")).unwrap(), b"other");
-        assert_eq!(send(&mut files, "A-3", "bad.txt", b"x", Some("AAAA".into())), "cancel");
+        assert_eq!(
+            send(&mut files, "A-3", "bad.txt", b"x", Some("AAAA".into())),
+            "cancel"
+        );
         assert_eq!(send(&mut files, "A-4", "empty", b"", None), "done");
-        assert_eq!(fs::read_dir(&path).unwrap().count(), 3, "no partial file remains");
+        assert_eq!(
+            fs::read_dir(&path).unwrap().count(),
+            3,
+            "no partial file remains"
+        );
         fs::remove_dir_all(path).unwrap();
     }
 
@@ -243,13 +329,21 @@ mod tests {
         let path = folder("refuse");
         let mut files = Files::new(path.clone(), 100);
         for name in ["../x", r"a\\b", "c:x", ".hidden", ""] {
-            assert_eq!(send(&mut files, "B-1", name, b"x", None), "cancel", "{name}");
+            assert_eq!(
+                send(&mut files, "B-1", name, b"x", None),
+                "cancel",
+                "{name}"
+            );
         }
         assert_eq!(send(&mut files, "../../x", "x", b"x", None), "cancel");
         assert_eq!(send(&mut files, "B-2", "big", &[0; 101], None), "cancel");
-        files.receive(false, br#"{"kind":"offer","id":"B-3","name":"n","size":2}"#).unwrap();
+        files
+            .receive(false, br#"{"kind":"offer","id":"B-3","name":"n","size":2}"#)
+            .unwrap();
         assert_eq!(files.receive(true, b"abc").unwrap().kind, "cancel");
-        files.receive(false, br#"{"kind":"offer","id":"B-4","name":"n","size":2}"#).unwrap();
+        files
+            .receive(false, br#"{"kind":"offer","id":"B-4","name":"n","size":2}"#)
+            .unwrap();
         drop(files);
         assert_eq!(fs::read_dir(&path).unwrap().count(), 0);
         fs::remove_dir_all(path).unwrap();

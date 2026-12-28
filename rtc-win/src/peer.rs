@@ -3,7 +3,9 @@
 use crate::files::{Files, Message};
 use crate::net::{Discovery, Sockets};
 use crate::policy::{Ceiling, Quality, Resolution, acceptable_answer, direct_candidate};
-use crate::protocol::{Action, FILE_CHANNEL, INPUT_CHANNEL, Kind, SOUND_CHANNEL, Signal, sound_packet};
+use crate::protocol::{
+    Action, FILE_CHANNEL, INPUT_CHANNEL, Kind, SOUND_CHANNEL, Signal, sound_packet,
+};
 use crate::{Event, Input, Shared, log};
 use std::net::ToSocketAddrs;
 use std::sync::Arc;
@@ -55,7 +57,12 @@ struct Peer {
     changed: Instant,
 }
 
-pub fn run(events: Sender<Event>, queue: Receiver<Event>, shared: Arc<Shared>, input: Box<dyn Input>) -> Result<(), String> {
+pub fn run(
+    events: Sender<Event>,
+    queue: Receiver<Event>,
+    shared: Arc<Shared>,
+    input: Box<dyn Input>,
+) -> Result<(), String> {
     let mut peer = Peer::new(events, shared, input)?;
     let result = peer.serve(&queue);
     // Never leave a key or button held on this computer.
@@ -69,18 +76,30 @@ pub fn run(events: Sender<Event>, queue: Receiver<Event>, shared: Arc<Shared>, i
 }
 
 fn channel(label: &str, id: u16) -> ChannelConfig {
-    ChannelConfig { label: label.into(), negotiated: Some(id), ..Default::default() }
+    ChannelConfig {
+        label: label.into(),
+        negotiated: Some(id),
+        ..Default::default()
+    }
 }
 
 fn emit(kind: &str, value: String) {
     use std::io::Write;
-    let line = serde_json::to_string(&Signal { kind: kind.into(), value }).expect("plain structure");
+    let line = serde_json::to_string(&Signal {
+        kind: kind.into(),
+        value,
+    })
+    .expect("plain structure");
     let mut out = std::io::stdout().lock();
     let _ = writeln!(out, "{line}").and_then(|()| out.flush());
 }
 
 impl Peer {
-    fn new(events: Sender<Event>, shared: Arc<Shared>, input: Box<dyn Input>) -> Result<Self, String> {
+    fn new(
+        events: Sender<Event>,
+        shared: Arc<Shared>,
+        input: Box<dyn Input>,
+    ) -> Result<Self, String> {
         let sockets = Sockets::open(&events).map_err(|e| format!("network: {e}"))?;
         let mut extensions = ExtensionMap::standard();
         extensions.set(5, Extension::PlayoutDelay);
@@ -92,19 +111,34 @@ impl Peer {
             .set_send_buffer_video(4096)
             .set_stats_interval(Some(Duration::from_secs(1)));
         // Constrained baseline, level 5.2: 4K at 60 frames, decoded by every browser.
-        config.codec_config().add_h264(96.into(), Some(97.into()), true, 0x42e034);
+        config
+            .codec_config()
+            .add_h264(96.into(), Some(97.into()), true, 0x42e034);
         let mut rtc = config.build(Instant::now());
         let mut changes = rtc.sdp_api();
-        let mid = changes.add_media(MediaKind::Video, Direction::SendOnly, Some("desk".into()), Some("desktop".into()), None);
+        let mid = changes.add_media(
+            MediaKind::Video,
+            Direction::SendOnly,
+            Some("desk".into()),
+            Some("desktop".into()),
+            None,
+        );
         let control = changes.add_channel_with_config(channel("desk.input.v1", INPUT_CHANNEL));
         let sound = changes.add_channel_with_config(ChannelConfig {
             ordered: false,
             reliability: Reliability::MaxRetransmits { retransmits: 0 },
             ..channel("desk.sound.v1", SOUND_CHANNEL)
         });
-        let limit = std::env::var("DESK_FILE_MB").ok().and_then(|v| v.parse::<u64>().ok()).filter(|v| (1..=102_400).contains(v));
-        let files = limit.zip(std::env::var_os("DESK_RECEIVE_DIR")).map(|(mb, folder)| Files::new(folder.into(), mb << 20));
-        let transfer = files.is_some().then(|| changes.add_channel_with_config(channel("desk.files.v1", FILE_CHANNEL)));
+        let limit = std::env::var("DESK_FILE_MB")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| (1..=102_400).contains(v));
+        let files = limit
+            .zip(std::env::var_os("DESK_RECEIVE_DIR"))
+            .map(|(mb, folder)| Files::new(folder.into(), mb << 20));
+        let transfer = files
+            .is_some()
+            .then(|| changes.add_channel_with_config(channel("desk.files.v1", FILE_CHANNEL)));
         let (offer, pending) = changes.apply().ok_or("SDP creation failed")?;
         // The description goes first and carries no candidates; they follow one by one.
         emit("offer", offer.to_sdp_string());
@@ -137,11 +171,18 @@ impl Peer {
             wanted: None,
             changed: Instant::now(),
         };
-        let hosts: Vec<_> = peer.sockets.addresses().filter_map(|a| Candidate::host(a, "udp").ok()).collect();
+        let hosts: Vec<_> = peer
+            .sockets
+            .addresses()
+            .filter_map(|a| Candidate::host(a, "udp").ok())
+            .collect();
         for candidate in hosts {
             peer.offer_candidate(candidate);
         }
-        Discovery::resolve(&std::env::var("DESK_STUN").unwrap_or_default(), &peer.events);
+        Discovery::resolve(
+            &std::env::var("DESK_STUN").unwrap_or_default(),
+            &peer.events,
+        );
         peer.retarget();
         Ok(peer)
     }
@@ -169,7 +210,10 @@ impl Peer {
             if self.lost.is_some_and(|at| now - at > LOST) {
                 return Err("P2P failed".into());
             }
-            if let Some(quality) = self.wanted.filter(|_| now - self.changed >= Duration::from_millis(500)) {
+            if let Some(quality) = self
+                .wanted
+                .filter(|_| now - self.changed >= Duration::from_millis(500))
+            {
                 self.wanted = None;
                 self.choose(quality);
             }
@@ -179,7 +223,9 @@ impl Peer {
                     self.answer_file(&reply);
                 }
             }
-            let wait = until.saturating_duration_since(now).min(Duration::from_millis(250));
+            let wait = until
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(250));
             match queue.recv_timeout(wait) {
                 Ok(event) => {
                     if !self.handle(event)? {
@@ -189,14 +235,20 @@ impl Peer {
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => return Ok(()),
             }
-            self.rtc.handle_input(str0m::Input::Timeout(Instant::now())).map_err(|e| format!("transport: {e}"))?;
+            self.rtc
+                .handle_input(str0m::Input::Timeout(Instant::now()))
+                .map_err(|e| format!("transport: {e}"))?;
         }
     }
 
     /// Sends everything the session has to send and returns when it next needs time.
     fn pump(&mut self) -> Result<Instant, String> {
         loop {
-            match self.rtc.poll_output().map_err(|e| format!("transport: {e}"))? {
+            match self
+                .rtc
+                .poll_output()
+                .map_err(|e| format!("transport: {e}"))?
+            {
                 Output::Timeout(at) => return Ok(at),
                 Output::Transmit(t) => self.sockets.send(t.source, t.destination, &t.contents),
                 Output::Event(event) => self.session(event)?,
@@ -207,9 +259,16 @@ impl Peer {
     /// Returns false when the session is over.
     fn handle(&mut self, event: Event) -> Result<bool, String> {
         match event {
-            Event::Packet { local, source, data, at } => {
+            Event::Packet {
+                local,
+                source,
+                data,
+                at,
+            } => {
                 if let Some((base, public)) = self.discovery.answer(source, &data) {
-                    if public != base && let Ok(candidate) = Candidate::server_reflexive(public, base, "udp") {
+                    if public != base
+                        && let Ok(candidate) = Candidate::server_reflexive(public, base, "udp")
+                    {
                         self.offer_candidate(candidate);
                     }
                     return Ok(true);
@@ -217,7 +276,9 @@ impl Peer {
                 if let Ok(receive) = Receive::new(Protocol::Udp, source, local, &data) {
                     let input = str0m::Input::Receive(at, receive);
                     if self.rtc.accepts(&input) {
-                        self.rtc.handle_input(input).map_err(|e| format!("transport: {e}"))?;
+                        self.rtc
+                            .handle_input(input)
+                            .map_err(|e| format!("transport: {e}"))?;
                     }
                 }
             }
@@ -229,11 +290,12 @@ impl Peer {
             }
             Event::Sound(samples) => {
                 // Late sound is worthless, so drop it while other messages are waiting.
-                if self.open.contains(&self.sound) && let Some(mut channel) = self.rtc.channel(self.sound) {
-                    if channel.buffered_amount() < 16_384 {
-                        self.sequence = self.sequence.wrapping_add(1);
-                        let _ = channel.write(true, &sound_packet(self.sequence, &samples));
-                    }
+                if self.open.contains(&self.sound)
+                    && let Some(mut channel) = self.rtc.channel(self.sound)
+                    && channel.buffered_amount() < 16_384
+                {
+                    self.sequence = self.sequence.wrapping_add(1);
+                    let _ = channel.write(true, &sound_packet(self.sequence, &samples));
                 }
             }
             Event::Broken(reason) => return Err(format!("capture: {reason}")),
@@ -256,8 +318,12 @@ impl Peer {
             }
             "answer" if acceptable_answer(&signal.value) => {
                 let pending = self.pending.take().ok_or("unexpected SDP")?;
-                let answer = SdpAnswer::from_sdp_string(&signal.value).map_err(|_| "unexpected SDP")?;
-                self.rtc.sdp_api().accept_answer(pending, answer).map_err(|_| "unexpected SDP")?;
+                let answer =
+                    SdpAnswer::from_sdp_string(&signal.value).map_err(|_| "unexpected SDP")?;
+                self.rtc
+                    .sdp_api()
+                    .accept_answer(pending, answer)
+                    .map_err(|_| "unexpected SDP")?;
                 for line in std::mem::take(&mut self.early) {
                     self.add_candidate(&line);
                 }
@@ -275,10 +341,15 @@ impl Peer {
             let (host, port) = (fields[4].to_owned(), fields[5].parse::<u16>().unwrap_or(0));
             let (line, events) = (line.to_owned(), self.events.clone());
             std::thread::spawn(move || {
-                let Ok(mut found) = (host.as_str(), port).to_socket_addrs() else { return };
+                let Ok(mut found) = (host.as_str(), port).to_socket_addrs() else {
+                    return;
+                };
                 if let Some(address) = found.find(|a| !a.ip().is_loopback()) {
                     let value = line.replacen(&host, &address.ip().to_string(), 1);
-                    let _ = events.send(Event::Signal(Signal { kind: "ice".into(), value }));
+                    let _ = events.send(Event::Signal(Signal {
+                        kind: "ice".into(),
+                        value,
+                    }));
                 }
             });
             return;
@@ -296,12 +367,16 @@ impl Peer {
             self.shared.keyframe.store(true, Relaxed);
             return Ok(());
         };
-        let Some(writer) = self.rtc.writer(self.mid) else { return Ok(()) };
+        let Some(writer) = self.rtc.writer(self.mid) else {
+            return Ok(());
+        };
         if !self.started {
             self.started = true;
             log("first_frame_sent");
         }
-        let time = MediaTime::from_90khz((at.saturating_duration_since(self.start).as_micros() * 9 / 100) as u64);
+        let time = MediaTime::from_90khz(
+            (at.saturating_duration_since(self.start).as_micros() * 9 / 100) as u64,
+        );
         writer
             .playout_delay(MediaTime::from_millis(0), MediaTime::from_millis(0))
             .write(pt, at, time, data)
@@ -313,10 +388,11 @@ impl Peer {
         match event {
             E::Connected => {
                 self.connected = true;
-                self.pt = self
-                    .rtc
-                    .writer(self.mid)
-                    .and_then(|w| w.payload_params().find(|p| p.spec().codec == Codec::H264).map(|p| p.pt()));
+                self.pt = self.rtc.writer(self.mid).and_then(|w| {
+                    w.payload_params()
+                        .find(|p| p.spec().codec == Codec::H264)
+                        .map(|p| p.pt())
+                });
                 if self.pt.is_none() {
                     return Err("viewer has no H.264".into());
                 }
@@ -324,7 +400,8 @@ impl Peer {
                 log("connected");
             }
             E::IceConnectionStateChange(state) => {
-                self.lost = (self.connected && state == IceConnectionState::Disconnected).then(Instant::now);
+                self.lost = (self.connected && state == IceConnectionState::Disconnected)
+                    .then(Instant::now);
             }
             E::KeyframeRequest(_) => self.shared.keyframe.store(true, Relaxed),
             E::EgressBitrateEstimate(BweKind::Twcc { estimate, .. }) => {
@@ -352,7 +429,10 @@ impl Peer {
                         self.act(action);
                     }
                 } else if Some(message.id) == self.transfer
-                    && let Some(reply) = self.files.as_mut().and_then(|f| f.receive(message.binary, &message.data))
+                    && let Some(reply) = self
+                        .files
+                        .as_mut()
+                        .and_then(|f| f.receive(message.binary, &message.data))
                 {
                     log(format!("file={}", reply.kind));
                     self.answer_file(&reply);
@@ -387,7 +467,11 @@ impl Peer {
 
     fn answer_file(&mut self, reply: &Message) {
         if let Some(id) = self.transfer {
-            self.send(id, false, &serde_json::to_vec(reply).expect("plain structure"));
+            self.send(
+                id,
+                false,
+                &serde_json::to_vec(reply).expect("plain structure"),
+            );
         }
     }
 
@@ -405,14 +489,25 @@ impl Peer {
     fn retarget(&mut self) {
         // Leave room for retransmissions, sound and input.
         let room = self.estimate.unwrap_or(INITIAL_BPS) * 9 / 10;
-        self.shared.bitrate.store(room.min(self.ceiling.bps).max(300_000), Relaxed);
-        self.shared.limit.store(self.resolution.current.height(), Relaxed);
-        self.rtc.bwe().set_bitrate(Bitrate::ZERO, Bitrate::bps(self.ceiling.maximum()));
+        self.shared
+            .bitrate
+            .store(room.min(self.ceiling.bps).max(300_000), Relaxed);
+        self.shared
+            .limit
+            .store(self.resolution.current.height(), Relaxed);
+        self.rtc
+            .bwe()
+            .set_bitrate(Bitrate::ZERO, Bitrate::bps(self.ceiling.maximum()));
     }
 
     fn report(&mut self, stats: &str0m::stats::PeerStats) -> Result<(), String> {
-        let Some(pair) = &stats.selected_candidate_pair else { return Ok(()) };
-        let rtt = stats.rtt.or(pair.current_round_trip_time).map_or(0.0, |r| r.as_secs_f64());
+        let Some(pair) = &stats.selected_candidate_pair else {
+            return Ok(());
+        };
+        let rtt = stats
+            .rtt
+            .or(pair.current_round_trip_time)
+            .map_or(0.0, |r| r.as_secs_f64());
         let available = self.estimate.map(|e| e as f64);
         if self.quality == Quality::Auto && self.resolution.update(available) {
             self.retarget();

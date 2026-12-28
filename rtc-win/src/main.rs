@@ -5,6 +5,8 @@
 //!
 //! Environment: DESK_STUN (comma separated stun: URLs), DESK_FILE_MB and DESK_RECEIVE_DIR (both enable receiving files).
 
+#[cfg(any(windows, test))]
+mod convert;
 mod files;
 #[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -32,12 +34,20 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub enum Event {
-    Packet { local: SocketAddr, source: SocketAddr, data: Vec<u8>, at: Instant },
+    Packet {
+        local: SocketAddr,
+        source: SocketAddr,
+        data: Vec<u8>,
+        at: Instant,
+    },
     /// A resolved discovery server.
     Stun(SocketAddr),
     Signal(Signal),
     /// Encoded picture (Annex B) and when it was captured.
-    Frame { data: Vec<u8>, at: Instant },
+    Frame {
+        data: Vec<u8>,
+        at: Instant,
+    },
     /// 48 kHz interleaved stereo, at most 5 ms.
     Sound(Vec<i16>),
     /// Capture or encoding cannot continue.
@@ -72,7 +82,10 @@ pub fn log(line: impl AsRef<str>) {
 fn read_signals(events: Sender<Event>) {
     std::thread::spawn(move || {
         for line in std::io::stdin().lock().lines() {
-            let signal = line.ok().filter(|l| l.len() <= 65536).and_then(|l| serde_json::from_str(&l).ok());
+            let signal = line
+                .ok()
+                .filter(|l| l.len() <= 65536)
+                .and_then(|l| serde_json::from_str(&l).ok());
             let Some(signal) = signal else { break };
             if events.send(Event::Signal(signal)).is_err() {
                 return;

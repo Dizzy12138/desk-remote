@@ -9,7 +9,10 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 const COOKIE: u32 = 0x2112_a442;
-const PUBLIC_STUN: [&str; 2] = ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"];
+const PUBLIC_STUN: [&str; 2] = [
+    "stun:stun.l.google.com:19302",
+    "stun:stun.cloudflare.com:3478",
+];
 
 pub struct Sockets {
     list: Vec<(SocketAddr, Arc<UdpSocket>)>,
@@ -29,7 +32,10 @@ fn usable(ip: IpAddr) -> bool {
         }
         IpAddr::V6(v) => {
             let s = v.segments();
-            !(v.is_loopback() || v.is_unspecified() || s[0] & 0xffc0 == 0xfe80 || s[..3] == [0xfd7a, 0x115c, 0xa1e0])
+            !(v.is_loopback()
+                || v.is_unspecified()
+                || s[0] & 0xffc0 == 0xfe80
+                || s[..3] == [0xfd7a, 0x115c, 0xa1e0])
         }
     }
 }
@@ -37,14 +43,20 @@ fn usable(ip: IpAddr) -> bool {
 impl Sockets {
     /// Binds one socket per address and starts a reader for each.
     pub fn open(events: &Sender<Event>) -> std::io::Result<Self> {
-        let mut addresses: Vec<IpAddr> = if_addrs::get_if_addrs()?.iter().map(|i| i.ip()).filter(|ip| usable(*ip)).collect();
+        let mut addresses: Vec<IpAddr> = if_addrs::get_if_addrs()?
+            .iter()
+            .map(|i| i.ip())
+            .filter(|ip| usable(*ip))
+            .collect();
         addresses.sort_by_key(|ip| (ip.is_ipv6(), *ip));
         addresses.dedup();
         let mut list = Vec::new();
         // The lease mailbox holds 65 messages per direction, so keep room for the offer and discovered addresses.
         for ip in addresses.into_iter().take(16) {
             let Ok(socket) = bind(ip) else { continue };
-            let Ok(local) = socket.local_addr() else { continue };
+            let Ok(local) = socket.local_addr() else {
+                continue;
+            };
             let socket = Arc::new(socket);
             let (reader, events) = (socket.clone(), events.clone());
             std::thread::spawn(move || {
@@ -53,7 +65,15 @@ impl Sockets {
                     match reader.recv_from(&mut buffer) {
                         Ok((n, source)) => {
                             let data = buffer[..n].to_vec();
-                            if events.send(Event::Packet { local, source, data, at: Instant::now() }).is_err() {
+                            if events
+                                .send(Event::Packet {
+                                    local,
+                                    source,
+                                    data,
+                                    at: Instant::now(),
+                                })
+                                .is_err()
+                            {
                                 return;
                             }
                         }
@@ -83,7 +103,11 @@ impl Sockets {
 }
 
 fn bind(ip: IpAddr) -> std::io::Result<UdpSocket> {
-    let socket = Socket::new(Domain::for_address((ip, 0).into()), Type::DGRAM, Some(Protocol::UDP))?;
+    let socket = Socket::new(
+        Domain::for_address((ip, 0).into()),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
     socket.bind(&SocketAddr::new(ip, 0).into())?;
     let socket: UdpSocket = socket.into();
     // A 4K key frame is several hundred packets.
@@ -101,7 +125,11 @@ pub struct Discovery {
 
 impl Discovery {
     pub fn new() -> Self {
-        Self { pending: HashMap::new(), next: Instant::now(), round: 0 }
+        Self {
+            pending: HashMap::new(),
+            next: Instant::now(),
+            round: 0,
+        }
     }
 
     /// Resolves the servers without holding up the connection; the addresses arrive as an event.
@@ -112,12 +140,20 @@ impl Discovery {
             .take(4)
             .chain(PUBLIC_STUN)
             .map(|s| s["stun:".len()..].to_owned())
-            .map(|s| if s.rsplit_once(':').is_some() { s } else { format!("{s}:3478") })
+            .map(|s| {
+                if s.rsplit_once(':').is_some() {
+                    s
+                } else {
+                    format!("{s}:3478")
+                }
+            })
             .collect();
         for server in servers {
             let events = events.clone();
             std::thread::spawn(move || {
-                let Ok(mut found) = server.to_socket_addrs() else { return };
+                let Ok(mut found) = server.to_socket_addrs() else {
+                    return;
+                };
                 if let Some(address) = found.find(|a| a.is_ipv4() && usable(a.ip())) {
                     let _ = events.send(Event::Stun(address));
                 }
@@ -204,7 +240,10 @@ mod tests {
         reply.extend(id);
         reply.extend([0x80, 0x22, 0, 3, b'a', b'b', b'c', 0]); // SOFTWARE, padded
         reply.extend([0, 0x20, 0, 8, 0, 1, 0x32, 0x46, 0xe1, 0x12, 0xa6, 0x43]);
-        assert_eq!(mapped_address(&reply), Some("192.0.2.1:4948".parse().unwrap()));
+        assert_eq!(
+            mapped_address(&reply),
+            Some("192.0.2.1:4948".parse().unwrap())
+        );
         for n in 0..reply.len() {
             assert_eq!(mapped_address(&reply[..n]), None);
         }
@@ -212,7 +251,15 @@ mod tests {
 
     #[test]
     fn skips_addresses_that_cannot_be_direct() {
-        for ip in ["127.0.0.1", "169.254.1.1", "100.100.1.1", "198.18.0.1", "::1", "fe80::1", "fd7a:115c:a1e0::1"] {
+        for ip in [
+            "127.0.0.1",
+            "169.254.1.1",
+            "100.100.1.1",
+            "198.18.0.1",
+            "::1",
+            "fe80::1",
+            "fd7a:115c:a1e0::1",
+        ] {
             assert!(!usable(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["192.168.1.2", "10.0.0.1", "100.1.1.1", "2001:db8::1"] {

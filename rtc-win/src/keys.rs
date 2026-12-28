@@ -111,7 +111,8 @@ pub fn scan_code(mac: i64) -> Option<u16> {
 }
 
 /// Modifier bit in an action's `flags` and the Mac key that stands for it.
-pub const MODIFIERS: [(i64, i64); 4] = [(0x20000, 56), (0x40000, 59), (0x80000, 58), (0x100000, 55)];
+pub const MODIFIERS: [(i64, i64); 4] =
+    [(0x20000, 56), (0x40000, 59), (0x80000, 58), (0x100000, 55)];
 
 /// Whether `mac` is itself a modifier key (left or right).
 pub fn is_modifier(mac: i64) -> bool {
@@ -138,7 +139,11 @@ mod tests {
         let mut seen = HashMap::new();
         for mac in 0..128 {
             if let Some(code) = scan_code(mac) {
-                assert_eq!(seen.insert(code, mac), None, "scan code {code:#x} is used twice");
+                assert_eq!(
+                    seen.insert(code, mac),
+                    None,
+                    "scan code {code:#x} is used twice"
+                );
             }
         }
         assert!(seen.len() > 95);
@@ -148,7 +153,13 @@ mod tests {
     #[test]
     fn covers_the_browser_key_table() {
         let source = include_str!("../../server/web/viewer.js");
-        let table = source.split("Object.entries({").nth(1).unwrap().split("}));").next().unwrap();
+        let table = source
+            .split("Object.entries({")
+            .nth(1)
+            .unwrap()
+            .split("}));")
+            .next()
+            .unwrap();
         let mut count = 0;
         for entry in table.split(',').filter(|e| e.contains(':')) {
             let code: i64 = entry.split(':').nth(1).unwrap().trim().parse().unwrap();

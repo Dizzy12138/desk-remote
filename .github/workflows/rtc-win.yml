@@ -1,0 +1,79 @@
+name: rtc-win
+# Desk Remote 2.0 media host for Windows (WebRTC): transport tests, then the shipped binary on a real Windows desktop.
+on:
+  push:
+    paths: ['rtc-win/**', 'server/web/viewer.js', 'server/web/sound.js', '.github/workflows/rtc-win.yml']
+  pull_request:
+    paths: ['rtc-win/**', 'server/web/viewer.js', 'server/web/sound.js', '.github/workflows/rtc-win.yml']
+permissions:
+  contents: read
+concurrency:
+  group: rtc-win-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: rtc-win
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Windows cross toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-mingw-w64-x86-64
+          rustup show active-toolchain
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            rtc-win/target
+          key: rtc-win-${{ hashFiles('rtc-win/Cargo.lock', 'rtc-win/rust-toolchain.toml') }}
+      - name: Format, lint and unit tests
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo clippy --locked --release --target x86_64-pc-windows-gnu -- -D warnings
+          cargo test --locked
+      - name: Build DeskRTC.exe
+        run: cargo build --locked --release --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desk-rtc-windows
+          path: rtc-win/target/x86_64-pc-windows-gnu/release/DeskRTC.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # The runner has a real desktop but no graphics card, so this covers the software encoder.
+  desktop:
+    runs-on: windows-latest
+    needs: build
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: desk-rtc-windows
+          path: local
+      - name: Install Playwright (uses the installed Chrome)
+        shell: bash
+        working-directory: rtc-win
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: npm install --no-save --no-audit --no-fund playwright@1.57.0
+      - name: View and control this desktop from a browser
+        shell: bash
+        env:
+          DESK_BROWSER_CHANNEL: chrome
+          DESK_MIN_FPS: '15'
+        run: |
+          mkdir -p local/shots
+          node rtc-win/tests/browser.mjs local/DeskRTC.exe local/shots
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rtc-win-shots
+          path: local/shots
+          if-no-files-found: ignore
+          retention-days: 7

@@ -109,12 +109,19 @@ pub struct Resolution {
 
 impl Resolution {
     pub fn new() -> Self {
-        Self { current: Quality::FullHd, votes: 0 }
+        Self {
+            current: Quality::FullHd,
+            votes: 0,
+        }
     }
 
     pub fn choose(&mut self, quality: Quality) {
         self.votes = 0;
-        self.current = if quality == Quality::Auto { Quality::FullHd } else { quality };
+        self.current = if quality == Quality::Auto {
+            Quality::FullHd
+        } else {
+            quality
+        };
     }
 
     /// One estimate per second. Returns whether the resolution changed.
@@ -129,7 +136,11 @@ impl Resolution {
         if self.votes < if self.current == Quality::Hd { 8 } else { 3 } {
             return false;
         }
-        self.current = if self.current == Quality::Hd { Quality::FullHd } else { Quality::Hd };
+        self.current = if self.current == Quality::Hd {
+            Quality::FullHd
+        } else {
+            Quality::Hd
+        };
         self.votes = 0;
         true
     }
@@ -141,7 +152,9 @@ pub fn encoded_size(width: u32, height: u32, limit: u32) -> (u32, u32) {
     let even = |v: f64| ((v / 2.0).round() as u32 * 2).max(2);
     let (w, h) = (f64::from(width.max(2)), f64::from(height.max(2)));
     // H.264 level 5.2 and hardware encoders stop at 4096 pixels.
-    let scale = (f64::from(limit) / w.min(h)).min(4096.0 / w.max(h)).min(1.0);
+    let scale = (f64::from(limit) / w.min(h))
+        .min(4096.0 / w.max(h))
+        .min(1.0);
     (even(w * scale), even(h * scale))
 }
 
@@ -151,8 +164,12 @@ mod tests {
 
     #[test]
     fn candidates_are_direct_udp() {
-        assert!(direct_candidate("candidate:1 1 udp 5 192.0.2.1 4567 typ host"));
-        assert!(direct_candidate("candidate:1 1 UDP 5 a.local 4567 typ srflx raddr 0.0.0.0 rport 0"));
+        assert!(direct_candidate(
+            "candidate:1 1 udp 5 192.0.2.1 4567 typ host"
+        ));
+        assert!(direct_candidate(
+            "candidate:1 1 UDP 5 a.local 4567 typ srflx raddr 0.0.0.0 rport 0"
+        ));
         for bad in [
             "",
             "candidate:1 1 tcp 5 192.0.2.1 9 typ host",
@@ -168,8 +185,12 @@ mod tests {
         let good = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=fingerprint:sha-256 AA\r\n\
                     m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n";
         assert!(acceptable_answer(good));
-        assert!(!acceptable_answer(&format!("{good}a=candidate:1 1 udp 1 1.1.1.1 1 typ relay\r\n")));
-        assert!(!acceptable_answer(&format!("{good}m=audio 9 UDP/TLS/RTP/SAVPF 0\r\n")));
+        assert!(!acceptable_answer(&format!(
+            "{good}a=candidate:1 1 udp 1 1.1.1.1 1 typ relay\r\n"
+        )));
+        assert!(!acceptable_answer(&format!(
+            "{good}m=audio 9 UDP/TLS/RTP/SAVPF 0\r\n"
+        )));
         assert!(!acceptable_answer(&good.replace("sha-256", "sha-1")));
     }
 

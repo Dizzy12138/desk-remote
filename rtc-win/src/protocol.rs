@@ -41,7 +41,14 @@ pub struct Action {
 
 impl Action {
     pub fn new(kind: Kind) -> Self {
-        Self { kind, x: 0.0, y: 0.0, code: 0, flags: 0, delta: 0 }
+        Self {
+            kind,
+            x: 0.0,
+            y: 0.0,
+            code: 0,
+            flags: 0,
+            delta: 0,
+        }
     }
 
     pub fn parse(data: &[u8]) -> Option<Self> {
@@ -82,8 +89,13 @@ mod tests {
 
     #[test]
     fn actions_match_the_viewer() {
-        let action = Action::parse(br#"{"kind":"keyDown","x":0,"y":0,"code":8,"flags":1048576,"delta":0}"#).unwrap();
-        assert_eq!((action.kind, action.code, action.flags), (Kind::KeyDown, 8, 0x100000));
+        let action =
+            Action::parse(br#"{"kind":"keyDown","x":0,"y":0,"code":8,"flags":1048576,"delta":0}"#)
+                .unwrap();
+        assert_eq!(
+            (action.kind, action.code, action.flags),
+            (Kind::KeyDown, 8, 0x100000)
+        );
         for bad in [
             r#"{"kind":"move","x":0.5,"y":0.5,"code":0,"flags":0}"#,
             r#"{"kind":"move","x":1.5,"y":0.5,"code":0,"flags":0,"delta":0}"#,
@@ -94,7 +106,10 @@ mod tests {
             assert!(Action::parse(bad.as_bytes()).is_none(), "{bad}");
         }
         let allowed = String::from_utf8(Action::new(Kind::ViewOnly).bytes()).unwrap();
-        assert_eq!(allowed, r#"{"kind":"viewOnly","x":0.0,"y":0.0,"code":0,"flags":0,"delta":0}"#);
+        assert_eq!(
+            allowed,
+            r#"{"kind":"viewOnly","x":0.0,"y":0.0,"code":0,"flags":0,"delta":0}"#
+        );
     }
 
     #[test]
