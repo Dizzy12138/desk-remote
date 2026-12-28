@@ -39,7 +39,10 @@ struct PermissionHelp: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             if RTCBuild.enabled {
-                Text("请确认已安装完整的 Desk Remote 2.0，并检查屏幕录制权限。")
+                Text(reason == "capture-permission"
+                     ? "对方还看不到这台 Mac 的画面。请在「系统设置 › 隐私与安全性 › 屏幕与系统音频录制」中打开「Desk Remote」。系统随后询问能否直接访问屏幕时，请选「允许」。"
+                     : "请确认已安装完整的 Desk Remote 2.0，并检查屏幕录制权限。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Button("打开录屏设置") { HostPermissions.open("Privacy_ScreenCapture") }
             } else if reason == "capture" && !HostCapability.canHost {
                 Text(HostCapability.unsupportedHostMessage)

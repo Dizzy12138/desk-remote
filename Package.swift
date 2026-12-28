@@ -22,7 +22,7 @@ var targets: [Target] = [
     .executableTarget(name: "DeskAgentCLI", dependencies: ["DeskAgent"]),
     .executableTarget(
         name: "DeskController",
-        dependencies: ["DeskCore"] + (nativePlayer ? ["DeskStream"] : []),
+        dependencies: ["DeskCore", "DeskAgent"] + (nativePlayer ? ["DeskStream"] : []),
         swiftSettings: nativePlayer ? [.define("DESK_NATIVE_PLAYER")] : []
     ),
     .testTarget(name: "DeskCoreTests", dependencies: ["DeskCore"]),

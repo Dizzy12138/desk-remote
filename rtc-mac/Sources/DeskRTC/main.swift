@@ -1,4 +1,5 @@
 import AppKit
+import ScreenCaptureKit
 import WebRTC
 
 func logLine(_ s: String) { FileHandle.standardError.write(Data((s + "\n").utf8)) }
@@ -8,6 +9,31 @@ func fail(_ s: String) -> Never {
 }
 let start = CACurrentMediaTime()
 let args = CommandLine.arguments
+if args.count == 3, args[1] == "permission" {
+  if args[2] == "test" {
+    // The question macOS 15 asks on the first capture stays open for as long as this waits.
+    DispatchQueue.global().asyncAfter(deadline: .now() + 300) { exit(2) }
+    _ = NSApplication.shared
+    Task {
+      do {
+        let content = try await SCShareableContent.excludingDesktopWindows(
+          false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first else { exit(1) }
+        let small = SCStreamConfiguration()
+        small.width = 64
+        small.height = 36
+        _ = try await SCScreenshotManager.captureImage(
+          contentFilter: SCContentFilter(display: display, excludingWindows: []),
+          configuration: small)
+        exit(0)
+      } catch { exit(1) }
+    }
+    dispatchMain()
+  }
+  if CGPreflightScreenCaptureAccess() { exit(0) }
+  if args[2] == "request" { _ = CGRequestScreenCaptureAccess() }
+  exit(3)
+}
 guard args.count == 3,
   ["loop", "host", "view", "test-host", "window", "pattern"].contains(args[1]),
   let duration = Int(args[2])

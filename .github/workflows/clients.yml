@@ -101,6 +101,8 @@ jobs:
           "$bin/initdb" -D "$RUNNER_TEMP/pg" -U desk -A trust >/dev/null
           "$bin/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-k $RUNNER_TEMP" -w -l "$RUNNER_TEMP/pg.log" start
           "$bin/createdb" -h 127.0.0.1 -U desk desk
+      - name: Test the installer scripts against a fixture
+        run: python3 scripts/test-mac-upgrade.py
       - name: Install and use the package
         timeout-minutes: 12
         env:

@@ -1,4 +1,5 @@
 import AppKit
+import DeskAgent
 import DeskCore
 import SwiftUI
 
@@ -30,6 +31,21 @@ private final class DesktopLifecycle: NSObject, NSApplicationDelegate {
 }
 
 @main
+enum DeskMain {
+    @MainActor static func main() {
+        // The 2.0 login item runs the application itself, without a window. macOS then asks for and lists the screen
+        // and input permissions as "Desk Remote" instead of a separate "desk-agent".
+        if RTCBuild.enabled, Array(CommandLine.arguments.dropFirst()) == ["run"] {
+            Task { @MainActor in
+                await DeskAgent.runCommand()
+                exit(0)
+            }
+            dispatchMain()
+        }
+        DeskControllerApp.main()
+    }
+}
+
 struct DeskControllerApp: App {
     @NSApplicationDelegateAdaptor(DesktopLifecycle.self) private var lifecycle
     @State private var model = ControllerModel()

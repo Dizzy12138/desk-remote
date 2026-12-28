@@ -122,19 +122,21 @@ try {
   await sh(`test ! -e ${networkJob}; if sudo launchctl print system/local.deskremote.network >/dev/null 2>&1; then exit 1; fi
     test "$(ls /Library/PrivilegedHelperTools | grep deskremote)" = local.deskremote.maintenance; grep -q uninstall ${uninstaller}
     cmp "${agent}" "${bundle}/Contents/Resources/desk-agent"`);
-  await until('the new agent, before the app was ever opened', async () => (await devices()).some(d => d.status === 'ready' && d.rtc), 45);
-  console.log('1.x network removed, agent already updated and ready: passed');
-  console.log(await sh(`cd "${bundle}"; find . -type f | sort`));
+  await until('the new agent, before the app was ever opened', async () => (await devices()).some(d => d.clientVersion === '2.0.0' && d.statusReason === 'capture-permission'), 45);
+  console.log('1.x network removed, agent already updated and reporting the missing permission: passed');
+  await sleep(1000);
+  await screen('permission-request');
+  console.log(await sh(`cd "${bundle}"; find . -type f ! -path '*/Headers/*' | sort`));
   console.log(`libraries outside the system: ${await sh(`cd "${bundle}/Contents"; for f in MacOS/DeskController MacOS/DeskRTC Resources/desk-agent; do otool -L "$f" | grep -v ':$' | grep -Ev '^\\s+(/usr/lib|/System)' || true; done | sort -u`)}`);
   console.log(`Gatekeeper: ${await quiet('/usr/sbin/spctl', ['-a', '-vv', '-t', 'install', pkg])}`);
 
   await run('/usr/bin/open', [bundle]);
   await until('the app window', async () => (await ui('text', 'DeskController').catch(() => '')).includes('Desk Remote'));
   await until('the agent to be replaced', () => sh(`cmp -s "${agent}" "${bundle}/Contents/Resources/desk-agent" && echo same || true`), 40);
-  const device = await until('this Mac to be ready', async () => (await devices()).find(d => d.status === 'ready' && d.rtc && d.clientVersion === '2.0.0'), 60)
+  const device = await until('this Mac to report', async () => (await devices()).find(d => d.rtc && d.clientVersion === '2.0.0'), 60)
     .catch(async error => { console.error(await devices()); throw error; });
   assert.equal(device.code, before.code, 'the upgrade keeps the device code');
-  console.log(`upgraded and ready ${((Date.now() - started) / 1000).toFixed(1)} s after the installer started`);
+  console.log(`upgraded after ${((Date.now() - started) / 1000).toFixed(1)} s`);
   await sleep(1500);
   await screen('app');
   assert.equal(await media(), '', 'no media program runs while nobody is connected');
@@ -166,31 +168,19 @@ try {
     if (await page.locator('#viewer-close').isVisible()) await page.click('#viewer-close');
     await until('the media program to end', async () => await media() === '', 10);
   };
-  console.log(`privacy entries before: ${await privacy() || 'none'}`);
-  console.log(`without permission: ${await open()}`);
-  await screen('without-permission');
-  await tccLog();
-  console.log(`privacy entries after: ${await privacy() || 'none'}`);
-  await close();
-  await quiet('/usr/bin/pkill', ['-x', 'universalAccessAuthWarn']);
+  const entries = await privacy();
+  console.log(`privacy entries: ${entries || 'none'}`);
+  assert.ok(!entries.includes('desk-agent'), 'macOS lists only "Desk Remote"');
   await allow('ScreenCapture', 'com.deskremote.app');
-  let result = await open();
-  console.log(`permission for "Desk Remote" only: ${result}`);
-  if (typeof result !== 'number') {
-    await close();
-    // The same media program, responsible for itself.
-    await run('/bin/launchctl', ['submit', '-l', 'desk.probe', '-e', join(output, 'probe.txt'), '--', `${bundle}/Contents/MacOS/DeskRTC`, 'host', '8']);
-    await sleep(5000);
-    console.log(`media program on its own: ${readFileSync(join(output, 'probe.txt'), 'utf8').slice(0, 1200)}`);
-    await tccLog();
-    await quiet('/bin/launchctl', ['remove', 'desk.probe']);
-    console.log(`privacy entries: ${await privacy()}`);
-    await until('the probe to end', async () => await media() === '', 10);
-    await allow('ScreenCapture', agent);
-    result = await open();
-    console.log(`permission for desk-agent too: ${result}`);
-  }
+  await until('this Mac to be ready once allowed', async () => (await devices()).some(d => d.status === 'ready'), 20);
+  // macOS 15 asks once more. It has to ask now, not when somebody connects.
+  await sleep(2500);
+  await screen('second-question');
+  console.log(`second question answered in ${await ui('dialog', '-', 'Allow')}`);
+  const result = await open();
+  console.log(`web viewer: ${typeof result === 'number' ? `picture ${result} ms after the click` : result}`);
   await screen('sharing');
+  await tccLog();
   assert.equal(typeof result, 'number', 'a picture');
 
   // 3. This desktop in the web viewer, with control allowed from the menu bar like a person would.
@@ -203,7 +193,6 @@ try {
   await desktop.bringToFront();
   await until('this desktop in the picture', async () => await redness(page) > 0.4);
   await allow('Accessibility', 'com.deskremote.app');
-  await allow('Accessibility', agent);
   await Promise.all([ui('menu', 'DeskRTC', '允许本次键鼠控制'), ui('press', 'DeskRTC', '允许本次控制')]);
   await until('control', async () => await page.textContent('#viewer-control') === '可控制');
   const box = await page.locator('#viewer-video').boundingBox();

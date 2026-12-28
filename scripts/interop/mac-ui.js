@@ -3,6 +3,7 @@
 //   osascript -l JavaScript mac-ui.js type  <process> <placeholder> <text>
 //   osascript -l JavaScript mac-ui.js menu  <process> <title>      (an entry of its menu bar icon)
 //   osascript -l JavaScript mac-ui.js text  <process>
+//   osascript -l JavaScript mac-ui.js dialog - <button>               (a question from macOS)
 function run([action, name, title, text]) {
   const events = Application('System Events');
   const deadline = Date.now() + 20000;
@@ -20,6 +21,17 @@ function run([action, name, title, text]) {
   };
   if (action === 'text') {
     return all(events.processes.byName(name)).map(e => `${get(() => e.role())} ${label(e).filter(Boolean).join(' | ')}`).join('\n');
+  }
+  if (action === 'dialog') {
+    // System questions belong to different helper processes, so look for the button everywhere.
+    while (Date.now() < deadline) {
+      for (const process of events.processes()) {
+        const button = all(process).find(e => get(() => e.role()) === 'AXButton' && get(() => e.name()) === title);
+        if (button) { const owner = process.name(); button.actions.byName('AXPress').perform(); return owner; }
+      }
+      delay(0.3);
+    }
+    throw new Error(`no dialog with "${title}"`);
   }
   let problem = 'not found';
   while (Date.now() < deadline) {

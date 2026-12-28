@@ -601,6 +601,7 @@ package enum DeskAgent {
 
     private static func monitorManaged(api: DeskAPI) async throws {
         let rtc = RTCReception()
+        var captureAllowed = false, captureRequested = false
         let sunshine = ManagedSunshine(directory: stateFile.deletingLastPathComponent().appending(path: "Sunshine"))
         if HostSessionControls.needsAgentAccessibility {
             // Ask once, from the process that needs it, so desk-agent appears in the Accessibility list.
@@ -729,11 +730,17 @@ package enum DeskAgent {
                 await rtc.observe(active, generation: generation, api: api)
                 if ContinuousClock.now >= nextHeartbeat {
                     let ready = FileManager.default.isExecutableFile(atPath: RTCBuild.executable.path)
+                    if ready, !captureAllowed {
+                        captureAllowed = await RTCReception.permission(captureRequested ? "check" : "request")
+                        captureRequested = true
+                        if captureAllowed { Task { await RTCReception.permission("test") } }
+                    }
                     do {
-                        try await api.heartbeat(ready: ready, address: nil, issue: ready ? nil : .stream,
+                        try await api.heartbeat(ready: ready && captureAllowed, address: nil,
+                            issue: !ready ? .stream : captureAllowed ? nil : .capturePermission,
                             unattended: false, displays: Array(enumerateDisplays().prefix(1)),
                             encoders: ["h264"], reportsP2PFilePort: true)
-                        nextHeartbeat = .now + .seconds(25)
+                        nextHeartbeat = .now + .seconds(ready && !captureAllowed ? 5 : 25)
                     } catch {
                         _ = await authorization.failed(error)
                         nextHeartbeat = .now + .seconds(2)

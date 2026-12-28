@@ -24,6 +24,14 @@ if [[ ! -f "$source_binary" || ! -x "$source_binary" || -L "$source_binary" ]]; 
     exit 1
 fi
 
+# The 2.0 application runs as its own login item, so that macOS lists the screen permission as "Desk Remote".
+executable="$destination"
+contents="${source_binary%/Resources/desk-agent}"
+if [[ "$source_binary" == /Applications/*.app/Contents/Resources/desk-agent && -x "$contents/MacOS/DeskRTC" &&
+      -x "$contents/MacOS/DeskController" ]]; then
+    executable="$contents/MacOS/DeskController"
+fi
+
 # Check before chmod, copying or launching. A dangling link is not an absent identity.
 reject_path() {
     printf '%s\n' "安装路径异常，已保留原文件。请检查文件类型、归属和链接：$1" >&2
@@ -41,6 +49,7 @@ done
 
 upgrade=0
 legacy_environment=0
+executable_changed=0
 if [[ "${1:-}" == --upgrade-existing ]]; then
     # Never create an identity or a missing startup job during an application upgrade.
     [[ -f "$identity" && -f "$plist" ]] || exit 0
@@ -121,11 +130,13 @@ binary_changed=0
 if [[ ! -x "$destination" ]] || ! cmp -s "$source_binary" "$destination"; then binary_changed=1; fi
 if [[ "$upgrade" == 1 ]]; then
     [[ -s "$identity" ]] || exit 0
+    registered="$(/usr/bin/plutil -extract ProgramArguments.0 raw "$plist")"
     [[ "$(/usr/bin/plutil -extract Label raw "$plist")" == "$label" &&
-       "$(/usr/bin/plutil -extract ProgramArguments.0 raw "$plist")" == "$destination" &&
+       ( "$registered" == "$destination" || "$registered" == "$executable" ) &&
        "$(/usr/bin/plutil -extract ProgramArguments.1 raw "$plist")" == run ]] || reject_path "$plist"
     program="$(/usr/bin/plutil -extract Program raw "$plist" 2>/dev/null)" || program=""
-    [[ -z "$program" || "$program" == "$destination" ]] || reject_path "$plist"
+    [[ -z "$program" || "$program" == "$registered" ]] || reject_path "$plist"
+    if [[ "$registered" != "$executable" ]]; then executable_changed=1; fi
     enabled=1
     if agent_enabled; then :
     elif [[ $? == 1 ]]; then enabled=0
@@ -135,7 +146,7 @@ if [[ "$upgrade" == 1 ]]; then
     fi
     was_loaded=0
     if [[ "$enabled" == 1 ]] && loaded; then was_loaded=1; fi
-    if [[ "$binary_changed" == 0 && "$legacy_environment" == 0 ]] &&
+    if [[ "$binary_changed" == 0 && "$legacy_environment" == 0 && "$executable_changed" == 0 ]] &&
        [[ "$was_loaded" == 1 || "$enabled" == 0 ]]; then exit 0; fi
 
     stopping=0 starting=0 committed=0 replaced_binary=0 replaced_plist=0
@@ -148,11 +159,17 @@ if [[ "$upgrade" == 1 ]]; then
         if [[ -f "$destination" ]]; then cp -p "$destination" "$backup/old"; fi
         install -m 700 "$source_binary" "$backup/new"
     fi
-    if [[ "$legacy_environment" == 1 ]]; then
+    if [[ "$legacy_environment" == 1 || "$executable_changed" == 1 ]]; then
         cp -p "$plist" "$backup/old.plist"
         cp "$plist" "$backup/new.plist"
-        /usr/bin/plutil -remove EnvironmentVariables.DESK_AGENT_USE_KEYCHAIN "$backup/new.plist"
-        if [[ -z "$(/usr/bin/plutil -extract EnvironmentVariables raw "$backup/new.plist")" ]]; then
+        if [[ "$executable_changed" == 1 ]]; then
+            /usr/bin/plutil -replace ProgramArguments.0 -string "$executable" "$backup/new.plist"
+            if [[ -n "$program" ]]; then /usr/bin/plutil -replace Program -string "$executable" "$backup/new.plist"; fi
+        fi
+        if [[ "$legacy_environment" == 1 ]]; then
+            /usr/bin/plutil -remove EnvironmentVariables.DESK_AGENT_USE_KEYCHAIN "$backup/new.plist"
+        fi
+        if [[ "$legacy_environment" == 1 && -z "$(/usr/bin/plutil -extract EnvironmentVariables raw "$backup/new.plist")" ]]; then
             /usr/bin/plutil -remove EnvironmentVariables "$backup/new.plist"
         fi
         if ! /usr/bin/plutil -extract KeepAlive xml1 -o - "$backup/new.plist" >/dev/null 2>&1; then
@@ -170,7 +187,7 @@ if [[ "$upgrade" == 1 ]]; then
         replaced_binary=1
         mv -f "$backup/new" "$destination"
     fi
-    if [[ "$legacy_environment" == 1 ]]; then
+    if [[ "$legacy_environment" == 1 || "$executable_changed" == 1 ]]; then
         replaced_plist=1
         mv -f "$backup/new.plist" "$plist"
     fi
@@ -217,7 +234,7 @@ trap 'rm -f "$temp_plist"' EXIT
 /usr/bin/plutil -create xml1 "$temp_plist"
 /usr/bin/plutil -insert Label -string "$label" "$temp_plist"
 /usr/bin/plutil -insert ProgramArguments -array "$temp_plist"
-/usr/bin/plutil -insert ProgramArguments.0 -string "$destination" "$temp_plist"
+/usr/bin/plutil -insert ProgramArguments.0 -string "$executable" "$temp_plist"
 /usr/bin/plutil -insert ProgramArguments.1 -string run "$temp_plist"
 /usr/bin/plutil -insert RunAtLoad -bool YES "$temp_plist"
 # Restart only after a crash or transient failure. `desk-agent run` exits 0 when the device is not registered
