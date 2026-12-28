@@ -175,7 +175,7 @@ jobs:
   # Windows runner. No secrets are used.
   windows-msi:
     runs-on: windows-latest
-    needs: windows-network
+    needs: [windows-network, windows-rtc-program]
     timeout-minutes: 60
     defaults:
       run:
@@ -205,6 +205,10 @@ jobs:
         with:
           name: direct-win
           path: local/direct-win
+      - uses: actions/download-artifact@v4
+        with:
+          name: rtc-win
+          path: local/rtc-win
       - uses: actions/cache@v4
         with:
           path: local/windows-vendor
@@ -217,15 +221,19 @@ jobs:
         run: dotnet build Sources/DeskWindows/DeskWindows.csproj --configuration Release -warnaserror
       - name: Check MSI authoring
         run: python3 scripts/test-msi.py
-      - name: Build EXE and MSI (1.0.1 and an upgrade build 1.0.2)
+      - name: Build EXE and MSI (1.0.1, an upgrade build 1.0.2, and 2.0.0)
         run: |
           mkdir -p local/ci
           DESK_VERSION=1.0.1 DESK_WINDOWS_OUTPUT="$PWD/local/ci/DeskRemote-1.0.1.exe" \
             DESK_WINDOWS_MSI_OUTPUT="$PWD/local/ci/DeskRemote-1.0.1.msi" bash scripts/build-windows.sh
           DESK_VERSION=1.0.2 DESK_WINDOWS_OUTPUT="$PWD/local/ci/DeskRemote-1.0.2.exe" \
             DESK_WINDOWS_MSI_OUTPUT="$PWD/local/ci/DeskRemote-1.0.2.msi" bash scripts/build-windows.sh
+          DESK_RTC2=1 DESK_WINDOWS_OUTPUT="$PWD/local/ci/DeskRemote-2.0.0.exe" \
+            DESK_WINDOWS_MSI_OUTPUT="$PWD/local/ci/DeskRemote-2.0.0.msi" bash scripts/build-windows.sh
           ls -l local/ci
       - name: Install, repair, upgrade and uninstall the MSI
+        # A hung installer must still leave its logs behind (uploaded below).
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -295,6 +303,29 @@ jobs:
             throw "Installation folder remains after uninstall: $root"
           }
           Write-Host 'OK uninstalled'
+
+          # 1.x to 2.0: the virtual network, capture and player components have to disappear, whichever way it is installed.
+          function Assert-Rtc([string]$How) {
+            $files = @(Get-ChildItem -LiteralPath $root -Recurse -Force | Where-Object Name -NotLike 'install*.json' | Select-Object -ExpandProperty Name | Sort-Object)
+            if (Compare-Object $files @('Desk Remote.exe', 'DeskRTC.exe', 'THIRD-PARTY.txt')) { throw "$How left: $($files -join ', ')" }
+            if (Get-Service -Name DeskRemoteNetwork -ErrorAction SilentlyContinue) { throw "$How kept the network service" }
+            $found = @(Get-NetFirewallRule -DisplayName 'Desk Remote*' | Select-Object -ExpandProperty DisplayName)
+            if (Compare-Object $found @('Desk Remote RTC UDP')) { throw "$How firewall rules: $($found -join ', ')" }
+            Write-Host "OK $How"
+          }
+          Invoke-Msi 'reinstall-1.0.2' @('/i', "`"$ci\DeskRemote-1.0.2.msi`"")
+          Assert-Installed '1.0.2'
+          Invoke-Msi 'upgrade-2.0.0' @('/i', "`"$ci\DeskRemote-2.0.0.msi`"")
+          Assert-Rtc 'MSI upgrade to 2.0'
+          Invoke-Msi 'uninstall-2.0.0' @('/x', "`"$ci\DeskRemote-2.0.0.msi`"")
+          if (Test-Path -LiteralPath $root) { throw '2.0 files remain after uninstall' }
+
+          foreach ($version in '1.0.2', '2.0.0') {
+            $process = Start-Process -FilePath "$ci\DeskRemote-$version.exe" -ArgumentList '--desk-install' -PassThru
+            if (-not $process.WaitForExit(180000)) { $process.Kill(); throw "EXE $version did not finish installing" }
+            if ($process.ExitCode -ne 0) { throw "EXE $version failed: $($process.ExitCode)" }
+          }
+          Assert-Rtc 'EXE upgrade to 2.0'
       - name: Collect maintenance logs
         if: always()
         shell: pwsh
