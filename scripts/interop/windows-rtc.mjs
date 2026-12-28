@@ -1,7 +1,8 @@
 // Installs the 2.0 MSI on this Windows PC and uses it both ways, against a real server:
 //   1. the unattended service shares this desktop with the web viewer (picture, input, file, hand-back);
 //   2. the installed app controls another device, which a browser page stands in for;
-//   3. the lock screen stays visible and usable, which only the service can do.
+//   3. the lock screen stays visible, which only the service can do. Whether it can be operated is not tested: the CI
+//      machine asks for Ctrl+Alt+Del, which Windows does not accept from software.
 //   node scripts/interop/windows-rtc.mjs <DeskRemote 2.0 msi> <output directory>
 // Needs PostgreSQL (DESK_TEST_DATABASE_URL), Chrome, administrator rights, the host name DESK_E2E_HOST pointing here, and
 // DESK_E2E_PFX (password "desk"), a certificate for that name which this PC trusts. For throwaway test machines only.
@@ -188,7 +189,7 @@ try {
   await sleep(2500);
   await keep(page, 'lock-screen-after-key');
   assert.notEqual(await helpers(), '', 'the session survives locking');
-  console.log('lock screen: passed');
+  console.log('lock screen visible: passed');
   await page.click('#viewer-close');
   passed = true;
 } catch (error) {

@@ -13,7 +13,9 @@ Windows 2.0 与 [Mac 2.0](mac-rtc2-preview.md) 使用同一套 WebRTC 直连协�
 
 ## 登录前与锁屏
 
-未启用无人值守服务时，媒体进程以当前用户身份运行，看不到锁屏和 UAC 弹窗：画面会停住，最多等待 5 分钟，解锁后继续。启用服务后由系统账户采集，锁屏、登录界面和 UAC 均应可见、可操作。
+未启用无人值守服务时，媒体进程以当前用户身份运行，看不到锁屏和 UAC 弹窗：画面会停住，最多等待 5 分钟，解锁后继续。启用服务后由系统账户采集，锁屏时画面不中断（CI 已验证）。登录界面和 UAC 走同一条路径，尚待真机确认。
+
+要求按 Ctrl+Alt+Del 才能解锁的电脑（常见于域环境和 Windows Server），目前无法远程解锁：Windows 默认不接受软件发出的这组按键。
 
 收到的文件：客户端运行时保存在「下载/DeskRemote」，服务运行时保存在 `C:\ProgramData\DeskRemote\Transfers`。同名文件不会被覆盖。
 
@@ -48,11 +50,12 @@ DESK_RTC2=1 DESK_BUILD_MODE=test DESK_DEFAULT_SERVER=https://服务地址 bash s
 ## 自动验证
 
 - `rtc-win` 工作流：在真实 Windows 桌面上运行 `DeskRTC.exe`，由浏览器观看并操作。
-- `clients` 工作流的 `windows-rtc`：安装 MSI，用真实服务端验证无人值守服务被控、客户端控制另一台设备、传文件和锁屏，然后卸载。脚本为 `scripts/interop/windows-rtc.mjs`。
+- `clients` 工作流的 `windows-rtc`：安装 MSI，用真实服务端验证无人值守服务被控、客户端控制另一台设备、传文件和锁屏画面，然后卸载。脚本为 `scripts/interop/windows-rtc.mjs`。
 - `clients` 工作流的 `windows-msi`：分别用 MSI 和 EXE 从 1.x 升级到 2.0。
 
 ## 未验收
 
 - CI 机器没有显卡，硬件编码（NVIDIA、AMD、Intel）与 4K 帧率需要真机测试。
-- 声音、UAC 弹窗、重启后登录前的连接、跨网直连、弱网和长时间稳定性需要真机测试。
+- 锁屏界面的键鼠操作、声音、UAC 弹窗、重启后登录前的连接、跨网直连、弱网和长时间稳定性需要真机测试。
+- 首次打开控制窗口需要初始化 WebView2，在无显卡的 CI 机器上约 6 秒，真机耗时待测。
 - 目前只共享主显示器。控制端不能接收被控端发来的文件，也不能直接输入中文（可用远程电脑的输入法）。
