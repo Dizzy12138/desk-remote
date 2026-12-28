@@ -83,7 +83,26 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
   private var keys = Set<Int>()
   private var buttons = Set<Int>()
   private var point = CGPoint.zero
+  private var clicks = Clicks()
   private(set) var enabled = false
+  // Set by the agent only for this organization's own controllers, never for one-time assistance.
+  private let controller = ProcessInfo.processInfo.environment["DESK_TRUSTABLE"]
+  private static let trustKey = "rtcAlwaysAllowedControllers"
+  private weak var forget: NSMenuItem?
+  private var trusted: Bool {
+    get {
+      guard canGrant, host, let controller else { return false }
+      return (UserDefaults.standard.stringArray(forKey: Self.trustKey) ?? []).contains(controller)
+    }
+    set {
+      guard canGrant, host, let controller else { return }
+      var list = UserDefaults.standard.stringArray(forKey: Self.trustKey) ?? []
+      list.removeAll { $0 == controller }
+      if newValue { list.append(controller) }
+      UserDefaults.standard.set(list, forKey: Self.trustKey)
+      forget?.isHidden = !newValue
+    }
+  }
   var displayID = CGMainDisplayID()
   var qualityChanged: ((Quality) -> Void)?
   var onReady: (() -> Void)?
@@ -104,6 +123,22 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
     button.target = self
     item.menu?.insertItem(button, at: 0)
     toggle = button
+    let entry = NSMenuItem(
+      title: "不再自动允许此控制端", action: #selector(distrust), keyEquivalent: "")
+    entry.target = self
+    entry.isHidden = !trusted
+    item.menu?.insertItem(entry, at: 1)
+    forget = entry
+  }
+  @objc private func distrust() {
+    trusted = false
+    revoke()
+  }
+  private func grant() {
+    enabled = true
+    status?.button?.title = "正在被控制"
+    toggle?.title = "停止键鼠控制"
+    send(Action(kind: .allowed))
   }
   @objc private func change() {
     guard canGrant, host, displayID != 0, channel.readyState == .open else { return }
@@ -113,9 +148,14 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
     }
     let alert = NSAlert()
     alert.messageText = "允许当前观看者控制此 Mac？"
-    alert.informativeText = "对方将能操作鼠标和键盘。可随时在屏幕顶部停止控制，断开后授权失效。"
+    alert.informativeText = "对方将能操作鼠标和键盘。可随时在屏幕顶部停止控制，默认断开后授权失效。"
     alert.addButton(withTitle: "仅观看")
     alert.addButton(withTitle: "允许本次控制")
+    if controller != nil {
+      alert.showsSuppressionButton = true
+      alert.suppressionButton?.title = "以后自动允许这个控制端（无人值守时也能操作）"
+      alert.suppressionButton?.state = trusted ? .on : .off
+    }
     NSApp.activate(ignoringOtherApps: true)
     guard alert.runModal() == .alertSecondButtonReturn, channel.readyState == .open else { return }
     guard AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) else {
@@ -126,10 +166,8 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
       help.runModal()
       return
     }
-    enabled = true
-    status?.button?.title = "正在被控制"
-    toggle?.title = "停止键鼠控制"
-    send(Action(kind: .allowed))
+    if controller != nil { trusted = alert.suppressionButton?.state == .on }
+    grant()
   }
   func revokeHost() { if host { revoke() } }
   func revoke() {
@@ -157,6 +195,7 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
         self.revoke()
       } else if self.host {
         self.send(Action(kind: .viewOnly))
+        if self.trusted && AXIsProcessTrusted() { self.grant() }
       }
     }
   }
@@ -252,6 +291,13 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
         event = CGEvent(
           mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
           mouseButton: right ? .right : .left)
+        if a.kind == .down {
+          _ = clicks.press(
+            a.code, at: point, time: CACurrentMediaTime(), interval: NSEvent.doubleClickInterval)
+        }
+        if type != .mouseMoved {
+          event?.setIntegerValueField(.mouseEventClickState, value: Int64(clicks.count))
+        }
       }
     }
     event?.flags = CGEventFlags(rawValue: a.flags).intersection([

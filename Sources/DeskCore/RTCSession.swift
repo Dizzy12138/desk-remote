@@ -185,7 +185,9 @@ public actor RTCSession {
         if process.isRunning { process.terminate() }
     }
 
+    /// `trustable` identifies the controller for the host's "always allow" choice; nil means ask every time.
     public func run(api: DeskAPI, lease: String, host: Bool, fileMB: Int? = nil,
+                    stun: [String]? = nil, trustable: String? = nil,
                     onFrame: @escaping @Sendable () async -> Void = {}) async throws {
         guard !stopped, UUID(uuidString: lease) != nil, !process.isRunning else { throw CancellationError() }
         let output = Pipe(), diagnostics = Pipe()
@@ -200,6 +202,8 @@ public actor RTCSession {
         process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin"]
         if RTCBuild.lab { process.environment?["DESK_LAB_DISCOVERY"] = "1" }
         if let fileMB, (1...102400).contains(fileMB) { process.environment?["DESK_FILE_MB"] = String(fileMB) }
+        if let stun, !stun.isEmpty { process.environment?["DESK_STUN"] = stun.joined(separator: ",") }
+        if host, let trustable { process.environment?["DESK_TRUSTABLE"] = trustable }
         if !host {
             process.environment?["DESK_QUALITY"] = String(UserDefaults.standard.integer(forKey: "rtcQuality"))
         }

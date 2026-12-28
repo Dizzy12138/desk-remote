@@ -305,7 +305,7 @@ export async function startSession(app, { controller, device, method, rtc = fals
   if (!source) {
     if (rtc && replaced.some(row => row.state === 'active')) await publishLeasePolicy(app, deviceShard, lease);
     await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
-    return { lease, state: 'active', expires, ...(rtc ? { deviceID: device.id, rtc: true, rtcFileMB: orgPolicy?.allow_file_transfer ? capabilities.maxFileTransferMb : 0 } : {}), address: device.address, displayIndex, displays, capabilities, stream, p2p };
+    return { lease, state: 'active', expires, ...(rtc ? { deviceID: device.id, rtc: true, stun: app.desk.stunUrls, rtcFileMB: orgPolicy?.allow_file_transfer ? capabilities.maxFileTransferMb : 0 } : {}), address: device.address, displayIndex, displays, capabilities, stream, p2p };
   }
   const pin = await publishLeasePolicy(app, deviceShard, lease, { createPairing: true });
   await notify(bus, `host:${device.id}`, { type: 'session-started', lease });
@@ -456,7 +456,7 @@ export async function inspectControllerSession(app, { controllerId, leaseId }) {
       };
     }
     return {
-      ...(row.rtc ? { rtc: true, rtcFileMB: row.allowFileTransfer ? capabilities.maxFileTransferMb : 0 } : {}), lease: row.id, state: 'active', expires: row.expires, address: row.address,
+      ...(row.rtc ? { rtc: true, stun: app.desk.stunUrls, rtcFileMB: row.allowFileTransfer ? capabilities.maxFileTransferMb : 0 } : {}), lease: row.id, state: 'active', expires: row.expires, address: row.address,
       ...(row.pin ? { pin: row.pin } : {}), deviceID: row.device_id,
       displayIndex: row.displayIndex ?? 0, displays, capabilities, stream,
       controls: inactiveControls,

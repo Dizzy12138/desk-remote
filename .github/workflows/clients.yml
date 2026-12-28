@@ -3,9 +3,9 @@ name: clients
 on:
   push:
     branches: [main, 'claude/**']
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'rtc-mac/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
   pull_request:
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'rtc-mac/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
 
 permissions:
   contents: read
@@ -44,6 +44,29 @@ jobs:
         run: |
           swift build
           swift test
+
+  macos-rtc:
+    # Desk Remote 2.0 (WebRTC): media helper, client and agent with DESK_RTC2, then the package a tester installs.
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: rtc-mac/Vendor
+          key: webrtc-${{ hashFiles('rtc-mac/fetch.sh') }}
+      - name: Fetch WebRTC (pinned SHA-256)
+        run: test -d rtc-mac/Vendor/WebRTC.xcframework || rtc-mac/fetch.sh
+      - name: Test the transport policy and signaling lab
+        working-directory: rtc-mac
+        run: |
+          swift test
+          python3 -m unittest test_lab
+      - name: Test the client and agent with the 2.0 transport
+        run: DESK_RTC2=1 swift test -Xswiftc -DDESK_RTC2 --scratch-path .build/rtc-tests
+      - name: Build and inspect the universal test package
+        run: |
+          scripts/package-rtc-mac.sh
+          scripts/verify-rtc-mac.sh local/rtc2/package.*/Desk-Remote-2.0.0-Mac-Preview.pkg
 
   android:
     # The runner image ships the Android SDK (ANDROID_HOME), so the app module is included and compiled here.

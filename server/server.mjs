@@ -59,6 +59,7 @@ async function main(environment) {
       icpNumber: environment.DESK_ICP_NUMBER || null,
       psbNumber: environment.DESK_PSB_NUMBER || null,
     },
+    stunUrls: (environment.DESK_STUN_URLS || '').split(',').map(item => item.trim()).filter(Boolean),
     logger: environment.DESK_LOG_LEVEL === 'silent' ? false : { level: environment.DESK_LOG_LEVEL ?? 'info' },
     trustProxy: trustProxy(environment.DESK_TRUST_PROXY),
     defaultOrgName: environment.DESK_DEFAULT_ORG_NAME ?? 'Default',

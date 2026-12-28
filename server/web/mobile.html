@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#2357de">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <title>Desk Remote · 移动控制工作台</title>
+  <title>Desk Remote · 网页远控</title>
   <link rel="icon" href="/admin/desk-remote-mark.png" type="image/png">
   <link rel="manifest" href="/mobile/manifest.webmanifest">
   <link rel="stylesheet" href="/admin/style.css">
@@ -14,7 +14,7 @@
 <body>
   <header>
     <div class="mobile-shell bar">
-      <a class="brand" href="/mobile"><img src="/admin/desk-remote-mark.png" width="32" height="32" alt=""><span>Desk Remote 移动端</span></a>
+      <a class="brand" href="/mobile"><img src="/admin/desk-remote-mark.png" width="32" height="32" alt=""><span>Desk Remote</span></a>
       <div id="mobile-user-box" class="user-box end" hidden>
         <span id="mobile-identity" class="identity"></span>
         <button id="mobile-sign-out" type="button" class="quiet">退出</button>
@@ -26,11 +26,8 @@
 
     <div id="mobile-login-wrap" class="login-wrap" hidden>
       <form id="mobile-sign-in" class="surface login">
-        <h1>登录移动控制端</h1>
-        <p>使用成员账号发起设备连接、切换远端显示器。画面只通过设备直连传输。</p>
-        <label for="mobile-org">组织标识（选填，账号属于多个组织时填写）</label>
-        <input id="mobile-org" autocomplete="organization" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="例如：acme">
-        <p id="mobile-org-hint" class="hint" hidden></p>
+        <h1>登录后即可远控</h1>
+        <p>无需安装软件，画面在浏览器里打开，并且只在两台设备之间直连传输。</p>
         <label for="mobile-email">手机号或邮箱</label>
         <input id="mobile-email" autocomplete="username" autocapitalize="off" spellcheck="false" minlength="3" maxlength="254" required>
         <label for="mobile-password">密码</label>
@@ -39,7 +36,13 @@
           <label for="mobile-totp">两步验证码</label>
           <input id="mobile-totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6 位数字验证码">
         </div>
-        <button class="primary">登录并启用移动控制</button>
+        <details id="mobile-org-details" class="org-details">
+          <summary>账号属于多个组织？</summary>
+          <label for="mobile-org">组织标识</label>
+          <input id="mobile-org" autocomplete="organization" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="例如：acme">
+          <p id="mobile-org-hint" class="hint" hidden></p>
+        </details>
+        <button class="primary">登录</button>
       </form>
     </div>
 
@@ -69,7 +72,7 @@
         <div class="section-heading">
           <div>
             <h2>我的授权设备</h2>
-            <p>点选在线设备即可直接发起远控会话。</p>
+            <p>点「连接」直接打开对方桌面。</p>
           </div>
           <button id="mobile-refresh-devices" type="button" class="secondary">刷新</button>
         </div>
@@ -89,6 +92,38 @@
       </section>
     </div>
   </main>
+
+  <section id="viewer" class="viewer" aria-label="远程桌面" hidden>
+    <div class="viewer-bar">
+      <strong id="viewer-name"></strong>
+      <span id="viewer-status" role="status"></span>
+      <span id="viewer-control" class="viewer-pill">仅观看</span>
+      <div class="viewer-tools">
+        <label class="viewer-field">清晰度 <select id="viewer-quality"></select></label>
+        <button id="viewer-sound" type="button" aria-pressed="false">声音</button>
+        <button id="viewer-keyboard" type="button" aria-pressed="false" disabled>键盘</button>
+        <button id="viewer-fullscreen" type="button">全屏</button>
+        <button id="viewer-close" type="button" class="mobile-danger">断开</button>
+      </div>
+    </div>
+    <video id="viewer-video" tabindex="0" autoplay muted playsinline disablepictureinpicture></video>
+    <p id="viewer-hint" class="viewer-hint" aria-live="polite"></p>
+    <div id="viewer-keys" class="viewer-keys" hidden>
+      <input id="viewer-text" type="text" aria-label="输入到远程电脑" placeholder="在此输入，直接发送到远程电脑" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <div class="viewer-key-row">
+        <button type="button" data-modifier="command" aria-pressed="false">⌘</button>
+        <button type="button" data-modifier="option" aria-pressed="false">⌥</button>
+        <button type="button" data-modifier="control" aria-pressed="false">⌃</button>
+        <button type="button" data-modifier="shift" aria-pressed="false">⇧</button>
+        <button type="button" data-key="escape">Esc</button>
+        <button type="button" data-key="tab">Tab</button>
+        <button type="button" data-key="left" aria-label="左">←</button>
+        <button type="button" data-key="up" aria-label="上">↑</button>
+        <button type="button" data-key="down" aria-label="下">↓</button>
+        <button type="button" data-key="right" aria-label="右">→</button>
+      </div>
+    </div>
+  </section>
   <footer class="mobile-shell compliance-footer">
     <a href="/status" target="_blank" rel="noopener">服务运行状态</a>
   </footer>

@@ -130,6 +130,9 @@ public struct DeskDevice: Decodable, Identifiable, Sendable {
 
 public struct DeskHostSession: Codable, Equatable, Sendable {
     public let rtc: Bool?
+    /// Address discovery servers chosen by the coordinator (2.0 sessions).
+    public let stun: [String]?
+    public let controllerID: String?
     public let rtcFileMB: Int?
     public let lease: String
     public let controllerName: String
@@ -145,6 +148,13 @@ public struct DeskHostSession: Codable, Equatable, Sendable {
     public let controls: DeskSessionControls?
     /// Token the controller presents to this host's mesh file port; nil refuses every peer-to-peer request.
     public let transfer: DeskHostTransfer?
+
+    /// Controller this Mac's user may choose to always allow. One-time assistance and other organizations never qualify.
+    public var trustableController: String? {
+        guard !external, method == "assigned" || method == "password",
+              let controllerID, !controllerID.isEmpty else { return nil }
+        return controllerID
+    }
 
     public var displayCaller: String {
         if controllerOrgName.isEmpty { return controllerName }
@@ -320,6 +330,8 @@ public struct DeskUpdateStatus: Decodable, Equatable, Sendable {
 
 public struct DeskLease: Decodable, Sendable {
     public let rtc: Bool?
+    /// Address discovery servers chosen by the coordinator (2.0 sessions).
+    public let stun: [String]?
     public let rtcFileMB: Int?
     public let lease: String
     public let state: String?

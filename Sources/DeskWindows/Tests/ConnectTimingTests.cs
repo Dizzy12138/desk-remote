@@ -148,9 +148,12 @@ public sealed class ConnectTimingTests
         var json = Parse(timing.Timeline.Finish("encoder")!);
         Assert.Equal("host", json.GetProperty("role").GetString());
         var phases = json.GetProperty("phases").EnumerateObject().ToDictionary(p => p.Name, p => p.Value.GetInt64());
+        // Stamped by the running clock, unlike the log lines, so a busy machine may add a few milliseconds.
+        Assert.True(phases.Remove("sunshine", out var ready));
+        Assert.InRange(ready, 0, 899);
         Assert.Equal(new Dictionary<string, long>
         {
-            ["event"] = 0, ["sunshine"] = 0, ["reprobe"] = 900, ["launch"] = 3100, ["rtsp"] = 3400,
+            ["event"] = 0, ["reprobe"] = 900, ["launch"] = 3100, ["rtsp"] = 3400,
             ["connected"] = 3450, ["encoder"] = 3600,
         }, phases);
         Assert.Equal("warm", json.GetProperty("notes").GetProperty("sunshine").GetString());

@@ -1797,6 +1797,9 @@
                   "ready"
                 ],
                 "properties": {
+                  "rtc": {
+                    "type": "boolean"
+                  },
                   "ready": {
                     "type": "boolean"
                   },
@@ -2407,6 +2410,158 @@
             "schema": {
               "type": "string",
               "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/v1/host/sessions/{id}/rtc": {
+      "post": {
+        "tags": [
+          "host"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "after",
+                  "offset",
+                  "messages"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "after": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65
+                  },
+                  "messages": {
+                    "type": "array",
+                    "maxItems": 65,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "kind",
+                        "value"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "offer",
+                            "answer",
+                            "ice"
+                          ]
+                        },
+                        "value": {
+                          "type": "string",
+                          "maxLength": 32768
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
+            },
+            "in": "path",
+            "name": "id",
+            "required": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Default Response"
+          }
+        }
+      }
+    },
+    "/v1/controller/sessions/{id}/rtc": {
+      "post": {
+        "tags": [
+          "controller"
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "after",
+                  "offset",
+                  "messages"
+                ],
+                "additionalProperties": false,
+                "properties": {
+                  "after": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65
+                  },
+                  "messages": {
+                    "type": "array",
+                    "maxItems": 65,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "kind",
+                        "value"
+                      ],
+                      "additionalProperties": false,
+                      "properties": {
+                        "kind": {
+                          "type": "string",
+                          "enum": [
+                            "offer",
+                            "answer",
+                            "ice"
+                          ]
+                        },
+                        "value": {
+                          "type": "string",
+                          "maxLength": 32768
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "schema": {
+              "type": "string"
             },
             "in": "path",
             "name": "id",

@@ -65,7 +65,7 @@ export default async function controllerRoutes(app) {
           id, code, name, lastSeen, networkReady: Boolean(address || rtc), status,
           statusDetail: deviceStatusDetail(device, status), statusReason: deviceStatusReason(device, status),
           occupied: leaseExpiry !== null && leaseExpiry > timestamp,
-          unattended: Boolean(unattended),
+          unattended: Boolean(unattended), rtc: Boolean(rtc),
           displays: Array.isArray(displays) ? displays : [],
         };
       });

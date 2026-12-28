@@ -27,7 +27,10 @@ actor RTCReception {
         active = session.lease
         media = channel
         worker = Task {
-            do { try await channel.run(api: api, lease: session.lease, host: true, fileMB: session.rtcFileMB) }
+            do { 
+                try await channel.run(api: api, lease: session.lease, host: true, fileMB: session.rtcFileMB,
+                                      stun: session.stun, trustable: session.trustableController)
+            }
             catch { if !Task.isCancelled { FileHandle.standardError.write(Data("视频直连已结束。\n".utf8)) } }
             guard !Task.isCancelled, active == session.lease else { return }
             try? await api.disconnectHostSession(lease: session.lease)

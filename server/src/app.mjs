@@ -50,6 +50,8 @@ const adminFiles = new Map([
   ['/mobile', ['web/mobile.html', 'text/html; charset=utf-8']],
   ['/mobile/', ['web/mobile.html', 'text/html; charset=utf-8']],
   ['/mobile/app.js', ['web/mobile.js', 'text/javascript; charset=utf-8']],
+  ['/mobile/viewer.js', ['web/viewer.js', 'text/javascript; charset=utf-8']],
+  ['/mobile/sound.js', ['web/sound.js', 'text/javascript; charset=utf-8']],
   ['/mobile/manifest.webmanifest', ['web/manifest.webmanifest', 'application/manifest+json; charset=utf-8']],
 ]);
 const adminHeaders = {
@@ -76,6 +78,7 @@ const adminHeaders = {
  * @param options.billingWebhookSecret  HMAC-SHA256 secret for `POST /v1/platform/billing/webhooks` (`DESK_BILLING_WEBHOOK_SECRET`)
  * @param options.region       deployment region identifier (`cn` | `global`, `DESK_REGION`)
  * @param options.compliance   optional `{ icpNumber, psbNumber }` displayed on Mainland China public pages
+ * @param options.stunUrls     `stun:host:port` servers given to both ends of a session (`DESK_STUN_URLS`), tried with the public ones
  * @param options.now          clock in epoch milliseconds (tests inject a fake clock)
  * @param options.logger       Fastify logger option
  * @param options.trustProxy   Fastify trustProxy option (set behind a reverse proxy so request.ip is the client)
@@ -88,11 +91,14 @@ const adminHeaders = {
 export async function createDeskServer({ databaseUrl, pool, adminKey, network = null, rtcLab = false, redisUrl = null,
   redisKeyPrefix = 'desk', policyDebounceMs = 0, metricsToken = null, mailer = null, mailWebhookUrl = null,
   mailWebhookToken = null, mailFrom = null, sms = null, smsAllowedPrefixes = ['+86'], allowSelfSignup = true, baseDomain = null, billingWebhookSecret = null,
-  region = 'cn', compliance = {}, now = Date.now,
+  region = 'cn', compliance = {}, stunUrls = [], now = Date.now,
   logger = false, trustProxy = false, defaultOrgName = 'Default', sweepInterval = 5_000, dataKey = null,
   publicUrl = null, oidcAllowPrivate = false, oidcFetch = null, productName = 'Desk Remote', clientReleases = {} }) {
   if (!validToken(adminKey)) throw new Error('设置 DESK_ADMIN_KEY（至少 32 个 URL 安全字符）');
   if (rtcLab && (network || redisUrl || !publicUrl)) throw new Error('RTC lab requires an independent origin, no mesh or shared bus');
+  if (stunUrls.length > 4 || !stunUrls.every(url => /^stun:[A-Za-z0-9.-]+(:\d{1,5})?$/.test(url))) {
+    throw new Error('DESK_STUN_URLS 需为最多 4 个以逗号分隔的 stun:主机:端口');
+  }
   const db = pool ?? createPool(databaseUrl);
   const ownsPool = !pool;
   await migrate(db);
@@ -122,6 +128,7 @@ export async function createDeskServer({ databaseUrl, pool, adminKey, network = 
 
   app.decorate('desk', {
     rtcLab,
+    stunUrls,
     db,
     network: shardedNetwork,
     bus,

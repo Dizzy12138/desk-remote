@@ -719,7 +719,8 @@ final class ControllerModel {
         followSessionEvents(api: api, lease: lease)
         Task { [self] in
             do {
-                try await channel.run(api: api, lease: lease, host: false, fileMB: session.rtcFileMB) { [weak self] in
+                try await channel.run(api: api, lease: lease, host: false, fileMB: session.rtcFileMB,
+                                      stun: session.stun) { [weak self] in
                     await self?.rtcPresented(lease)
                 }
             } catch {

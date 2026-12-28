@@ -79,6 +79,24 @@ public struct Resolution {
   }
 }
 
+// macOS does not count clicks for posted events, so without this a remote double-click opens nothing.
+public struct Clicks {
+  public private(set) var count = 1
+  private var button = -1
+  private var point = CGPoint.zero
+  private var time = -Double.infinity
+  public init() {}
+  public mutating func press(_ code: Int, at p: CGPoint, time now: Double, interval: Double) -> Int {
+    let repeated =
+      code == button && now - time <= interval && hypot(p.x - point.x, p.y - point.y) <= 5
+    count = repeated ? count + 1 : 1
+    button = code
+    point = p
+    time = now
+    return count
+  }
+}
+
 public enum Geometry {
   public static func pointer(_ x: Double, _ y: Double, in rect: CGRect, aspect: Double) -> CGPoint?
   {

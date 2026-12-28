@@ -859,6 +859,14 @@ private struct ControllerView: View {
                     }
                     .help("复制设备码")
                 }
+                if RTCBuild.enabled, let origin = hostMonitor.hostServer, origin.hasPrefix("https://") {
+                    // Opens the browser viewer with this code filled in. The password is never part of the link.
+                    Button("复制网页远控链接") {
+                        copy("\(origin)/mobile#code=\(localDevice.code)", label: "网页链接")
+                    }
+                    .buttonStyle(.link)
+                    .help("在手机、平板或其他电脑的浏览器中打开，无需安装软件")
+                }
 
                 if hostMonitor.receiving, hostMonitor.monitorIssue == nil {
                     receivingControls(localDevice)

@@ -35,7 +35,8 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
     cfg.sdpSemantics = .unifiedPlan
     cfg.tcpCandidatePolicy = .disabled
     let urls = Discovery.servers(
-      local: local, lab: ProcessInfo.processInfo.environment["DESK_LAB_DISCOVERY"] == "1")
+      local: local, lab: ProcessInfo.processInfo.environment["DESK_LAB_DISCOVERY"] == "1",
+      assigned: ProcessInfo.processInfo.environment["DESK_STUN"])
     cfg.iceServers = urls.map { RTCIceServer(urlStrings: [$0]) }
     pc = factory.peerConnection(with: cfg, constraints: constraints, delegate: self)
     if display == nil {

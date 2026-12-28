@@ -257,7 +257,7 @@ export async function loadHostBundle(app, host, request) {
   const timestamp = now();
   const device = await one(db, `
     SELECT d.rtc, l.rtc AS "leaseRTC", d.access_code AS code, d.last_seen AS "lastSeen", d.address, d.ready, d.health_reason AS "healthReason",
-           l.id, l.state, l.method, l.controller_name AS "controllerName", l.controller_org_id AS "controllerOrgId",
+           l.id, l.state, l.method, l.controller_name AS "controllerName", l.controller_org_id AS "controllerOrgId", l.controller_id AS "controllerID",
            l.controller_org_name AS "controllerOrgName", l.expires, l.started_at AS "startedAt",
            l.display_index AS "displayIndex", l.transfer_token AS "transferToken",
            l.source_address AS "controllerAddress",
@@ -285,7 +285,7 @@ export async function loadHostBundle(app, host, request) {
     pendingSession: lease?.state === 'pending' ? { ...summary, expires: lease.expires } : null,
     activeSession: lease?.state === 'active'
       ? {
-        ...(lease.leaseRTC ? { rtc: true, rtcFileMB: lease.allowFileTransfer ? lease.maxFileTransferMb : 0 } : {}), controllerAddress: lease.controllerAddress, directOnly: true,
+        ...(lease.leaseRTC ? { rtc: true, stun: app.desk.stunUrls, controllerID: lease.controllerID, rtcFileMB: lease.allowFileTransfer ? lease.maxFileTransferMb : 0 } : {}), controllerAddress: lease.controllerAddress, directOnly: true,
         ...summary, startedAt: lease.startedAt, expires: lease.expires,
         displayIndex: lease.displayIndex ?? 0, controls: inactiveControls,
         // Peer-to-peer file transfer: the controller presents this token to the host's mesh file port.
