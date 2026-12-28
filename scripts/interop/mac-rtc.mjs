@@ -3,6 +3,7 @@
 //   2. the screen permission: which program macOS asks about;
 //   3. this Mac shared with the web viewer (picture, mouse, keyboard);
 //   4. the installed app as the controlling side, connected to this Mac's own agent with the real media program on both ends.
+//   5. uninstall.
 //   node scripts/interop/mac-rtc.mjs <Desk Remote 2.0 pkg> <output directory>
 // Changes system privacy settings and /Applications. For throwaway CI machines only.
 import assert from 'node:assert/strict';
@@ -22,6 +23,8 @@ const bundle = '/Applications/Desk Remote.app';
 const support = join(homedir(), 'Library/Application Support/DeskRemote');
 const agent = join(support, 'desk-agent');
 const service = `gui/${process.getuid()}/local.deskremote.agent`;
+const networkJob = '/Library/LaunchDaemons/local.deskremote.network.plist';
+const uninstaller = '/Library/PrivilegedHelperTools/local.deskremote.maintenance';
 const cleanups = [];
 const sleep = ms => new Promise(done => { setTimeout(done, ms); });
 // Nothing here may block: the server runs in this process.
@@ -67,6 +70,8 @@ const viewers = await chromium.launch({ channel: 'chrome', args: ['--autoplay-po
 const visible = await chromium.launch({ channel: 'chrome', headless: false, args: ['--start-maximized'] });
 let passed = false;
 const devices = async () => (await request('GET', '/v1/admin/devices', admin)).data.devices;
+const tccLog = async () => console.log(`--- tccd\n${(await quiet('sudo', ['/usr/bin/log', 'show', '--last', '20s', '--info', '--debug', '--style', 'compact', '--predicate',
+  'process == "tccd" AND (eventMessage CONTAINS "ScreenCapture" OR eventMessage CONTAINS "AttributionChain") AND eventMessage CONTAINS[c] "desk"'])).slice(0, 5000)}`);
 const redness = page => page.evaluate(() => {
   const canvas = Object.assign(document.createElement('canvas'), { width: 32, height: 18 });
   const context = canvas.getContext('2d');
@@ -93,7 +98,13 @@ try {
     rm -rf "$app/Contents/Resources/Vendor/Moonlight.app/_"; codesign --force --identifier desk-agent-old --sign - "$app/Contents/Resources/desk-agent"
     pkgbuild --analyze --root "${old}/root" "${old}/c.plist" >/dev/null; plutil -replace 0.BundleIsRelocatable -bool NO "${old}/c.plist"
     pkgbuild --root "${old}/root" --component-plist "${old}/c.plist" --install-location /Applications --identifier com.deskremote.app --version 1.0.2 "${old}/old.pkg" >/dev/null
-    sudo installer -pkg "${old}/old.pkg" -target / >/dev/null`);
+    sudo installer -pkg "${old}/old.pkg" -target / >/dev/null
+    # The 1.x virtual network, with a harmless program in its place.
+    sudo install -d -o root -g wheel -m 755 /Library/PrivilegedHelperTools
+    for name in tailscale tailscaled operator maintenance; do sudo install -o root -g wheel -m 755 /bin/sleep "/Library/PrivilegedHelperTools/local.deskremote.$name"; done
+    sudo plutil -create xml1 ${networkJob}; sudo plutil -insert Label -string local.deskremote.network ${networkJob}
+    sudo plutil -insert ProgramArguments -json '["/bin/sleep","100000"]' ${networkJob}; sudo chmod 644 ${networkJob}
+    sudo launchctl bootstrap system ${networkJob}`);
   const { invitation } = (await request('POST', '/v1/admin/deployments', admin, { limit: 1 })).data;
   await run('/bin/bash', [`${bundle}/Contents/Resources/install-agent.sh`, '--url'], {
     DESK_AGENT_BINARY: `${bundle}/Contents/Resources/desk-agent`,
@@ -108,6 +119,11 @@ try {
     test "$(plutil -extract CFBundleShortVersionString raw "${bundle}/Contents/Info.plist")" = 2.0.0
     test "$(stat -f %Su "${bundle}")" = root; test -z "$(find "${bundle}" -perm -0002 ! -type l)"
     test -z "$(find /Applications -maxdepth 1 -name 'Desk Remote*.localized')"`);
+  await sh(`test ! -e ${networkJob}; if sudo launchctl print system/local.deskremote.network >/dev/null 2>&1; then exit 1; fi
+    test "$(ls /Library/PrivilegedHelperTools | grep deskremote)" = local.deskremote.maintenance; grep -q uninstall ${uninstaller}
+    cmp "${agent}" "${bundle}/Contents/Resources/desk-agent"`);
+  await until('the new agent, before the app was ever opened', async () => (await devices()).some(d => d.status === 'ready' && d.rtc), 45);
+  console.log('1.x network removed, agent already updated and ready: passed');
   console.log(await sh(`cd "${bundle}"; find . -type f | sort`));
   console.log(`libraries outside the system: ${await sh(`cd "${bundle}/Contents"; for f in MacOS/DeskController MacOS/DeskRTC Resources/desk-agent; do otool -L "$f" | grep -v ':$' | grep -Ev '^\\s+(/usr/lib|/System)' || true; done | sort -u`)}`);
   console.log(`Gatekeeper: ${await quiet('/usr/sbin/spctl', ['-a', '-vv', '-t', 'install', pkg])}`);
@@ -153,9 +169,7 @@ try {
   console.log(`privacy entries before: ${await privacy() || 'none'}`);
   console.log(`without permission: ${await open()}`);
   await screen('without-permission');
-  await quiet('sudo', ['/usr/bin/log', 'show', '--last', '1m', '--info', '--debug', '--style', 'compact', '--predicate',
-    'process == "tccd" AND (eventMessage CONTAINS "ScreenCapture" OR eventMessage CONTAINS "AttributionChain") AND eventMessage CONTAINS[c] "desk"'])
-    .then(text => console.log(`--- tccd\n${text.slice(0, 5000)}`));
+  await tccLog();
   console.log(`privacy entries after: ${await privacy() || 'none'}`);
   await close();
   await quiet('/usr/bin/pkill', ['-x', 'universalAccessAuthWarn']);
@@ -164,6 +178,14 @@ try {
   console.log(`permission for "Desk Remote" only: ${result}`);
   if (typeof result !== 'number') {
     await close();
+    // The same media program, responsible for itself.
+    await run('/bin/launchctl', ['submit', '-l', 'desk.probe', '-e', join(output, 'probe.txt'), '--', `${bundle}/Contents/MacOS/DeskRTC`, 'host', '8']);
+    await sleep(5000);
+    console.log(`media program on its own: ${readFileSync(join(output, 'probe.txt'), 'utf8').slice(0, 1200)}`);
+    await tccLog();
+    await quiet('/bin/launchctl', ['remove', 'desk.probe']);
+    console.log(`privacy entries: ${await privacy()}`);
+    await until('the probe to end', async () => await media() === '', 10);
     await allow('ScreenCapture', agent);
     result = await open();
     console.log(`permission for desk-agent too: ${result}`);
@@ -210,6 +232,12 @@ try {
   await ui('press', 'DeskController', '断开远控');
   await until('both media programs to end', async () => await media() === '', 10);
   console.log('Mac to Mac on one computer: passed');
+
+  // 5. Uninstall with the tool the app uses.
+  await run('sudo', [uninstaller, 'uninstall']);
+  await sh(`test ! -e "${bundle}"; test ! -e ${uninstaller}; test ! -e "${agent}"; test ! -e "$HOME/Library/LaunchAgents/local.deskremote.agent.plist"
+    test -s "${join(support, 'agent.json')}"; if launchctl print ${service} >/dev/null 2>&1; then exit 1; fi; if pkgutil --pkgs | grep deskremote; then exit 1; fi`);
+  console.log('uninstall: passed');
   passed = true;
 } catch (error) {
   await screen('failed-desktop');

@@ -1,0 +1,24 @@
+#!/bin/bash -p
+# Runs as root after the 2.0 application is in place: removes the 1.x virtual network, which 2.0 never uses, and
+# restarts an already enrolled agent with the new version, so that the Mac stays reachable without opening the app.
+set -euo pipefail
+[[ "${3:-/}" == / ]] || exit 1
+here="$(cd "$(/usr/bin/dirname "$0")" && pwd)"
+# shellcheck source=scripts/network-package/maintenance.sh
+source "$here/maintenance.sh"
+check_paths
+stop_network
+/bin/rm -f "$daemons/$daemon.plist" "$daemons/$operator.plist" "$helpers/$operator" "$cli" "${cli}d" "$base/LICENSE"
+for receipt in com.deskremote.network-agent local.deskremote.network-agent; do
+    if /usr/sbin/pkgutil --pkg-info "$receipt" >/dev/null 2>&1; then /usr/sbin/pkgutil --forget "$receipt" >/dev/null; fi
+done
+
+uid="$(/usr/bin/stat -f %u /dev/console)"
+[[ "$uid" =~ ^[1-9][0-9]*$ && "$uid" -ge 501 ]] || exit 0
+user="$(/usr/bin/id -un "$uid")"
+[[ "$user" != Guest && "$user" != _* ]] || exit 0
+resources="$app/Contents/Resources"
+# As that user, never as root. The app tries again when it is opened.
+/bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$user" /usr/bin/env "DESK_AGENT_BINARY=$resources/desk-agent" \
+    /bin/bash "$resources/install-agent.sh" --upgrade-existing ||
+    printf '%s\n' '后台代理将在下次打开 Desk Remote 时更新。' >&2

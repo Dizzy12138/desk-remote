@@ -241,18 +241,23 @@ struct SupportView: View {
                     Link("打开管理后台", destination: url.appending(path: "admin")).help(server)
                 }
                 Spacer()
-                if let file = Bundle.main.url(forResource: "THIRD-PARTY", withExtension: "txt", subdirectory: "Vendor") {
+                if let file = RTCBuild.enabled ? Bundle.main.url(forResource: "WebRTC-LICENSE", withExtension: "txt")
+                    : Bundle.main.url(forResource: "THIRD-PARTY", withExtension: "txt", subdirectory: "Vendor") {
                     Button("第三方软件声明") { NSWorkspace.shared.open(file) }
                 }
             }
             Divider()
-            if !Maintenance.installed {
+            if RTCBuild.lab {
+                // The maintenance tool belongs to the regular installation.
+                Text("移除 Lab 版：退出后将它从「应用程序」移到废纸篓。").foregroundStyle(.secondary)
+            } else if !Maintenance.installed {
                 Text("未找到可用的维护工具，请覆盖安装最新通用包。").foregroundStyle(.orange)
             } else {
-                Text(active ? "请先结束远程会话，再修复或卸载。" : "修复会重启专属组网服务，并允许当前登录的账户使用它。卸载会保留设备身份、设置和下载文件。")
+                Text(active ? "请先结束远程会话，再修复或卸载。" : RTCBuild.enabled
+                     ? "卸载会移除应用和后台服务，保留设备身份、设置和下载文件。" : "修复会重启专属组网服务，并允许当前登录的账户使用它。卸载会保留设备身份、设置和下载文件。")
                     .font(.callout).foregroundStyle(.secondary)
                 HStack {
-                    Button("修复组件…") { action = .repair }
+                    if !RTCBuild.enabled { Button("修复组件…") { action = .repair } }
                     Button("卸载…", role: .destructive) { action = .uninstall }
                 }.disabled(active || checking)
             }

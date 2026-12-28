@@ -228,7 +228,7 @@ maintenance_main() {
     stop_network
     /bin/rm -f "$daemons/$daemon.plist" "$daemons/$operator.plist" "$helpers/$operator" "$cli" "${cli}d" "$base/LICENSE"
     /bin/rm -rf "$app"
-    for receipt in com.deskremote.app com.deskremote.network-agent local.deskremote.app local.deskremote.network-agent; do
+    for receipt in com.deskremote.app com.deskremote.app.rtc com.deskremote.app.rtc.maintenance com.deskremote.network-agent local.deskremote.app local.deskremote.network-agent; do
         if /usr/sbin/pkgutil --pkg-info "$receipt" >/dev/null 2>&1; then
             /usr/sbin/pkgutil --forget "$receipt" >/dev/null
         fi

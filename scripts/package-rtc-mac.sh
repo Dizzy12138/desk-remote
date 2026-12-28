@@ -68,7 +68,7 @@ fi
 mkdir -p "$app/Frameworks"
 framework="$app/Frameworks/WebRTC.framework"
 ditto rtc-mac/Vendor/WebRTC.xcframework/macos-x86_64_arm64/WebRTC.framework "$framework"
-cp rtc-mac/Vendor/WebRTC.xcframework/LICENSE "$app/Resources/WebRTC-LICENSE"
+cp rtc-mac/Vendor/WebRTC.xcframework/LICENSE "$app/Resources/WebRTC-LICENSE.txt"
 install_name_tool -add_rpath @executable_path/../Frameworks "$helper"
 plutil -replace CFBundleShortVersionString -string 2.0.0 "$app/Info.plist"
 plutil -replace CFBundleVersion -string 2000 "$app/Info.plist"
@@ -88,6 +88,18 @@ plutil -replace 0.BundleOverwriteAction -string upgrade "$stage/components.plist
 component="$stage/application.pkg"
 pkgbuild --root "$root" --component-plist "$stage/components.plist" --install-location /Applications \
     --identifier "$identifier.rtc" --version 2.0.0 "$component"
+packages=(--package "$component")
+if [[ $flavor != Lab ]]; then
+    # The uninstaller lives outside the application, where only root can change it. The Lab build must not touch the
+    # regular installation, so it has none.
+    python3 -I scripts/mac-installer/stage-scripts.py scripts/network-package "$stage/hooks" 2.0.0 2000
+    install -d -m 755 "$stage/maintenance/PrivilegedHelperTools" "$stage/scripts"
+    install -m 755 "$stage/hooks/maintenance.sh" "$stage/maintenance/PrivilegedHelperTools/local.deskremote.maintenance"
+    install -m 755 "$stage/hooks/maintenance.sh" scripts/rtc-package/postinstall "$stage/scripts/"
+    pkgbuild --root "$stage/maintenance" --install-location /Library --ownership recommended --scripts "$stage/scripts" \
+        --identifier "$identifier.rtc.maintenance" --version 2.0.0 "$stage/maintenance.pkg"
+    packages+=(--package "$stage/maintenance.pkg")
+fi
 mkdir "$stage/resources"
 cat >"$stage/resources/welcome.html" <<'HTML'
 <html lang="zh"><meta charset="utf-8"><style>body{font:14px -apple-system;line-height:1.65}h2{font-size:21px}</style>
@@ -108,7 +120,7 @@ HTML
 if [[ $flavor == Lab ]]; then
     sed -i '' 's/Desk Remote/Desk Remote Lab/g; s|<p>升级前.*|<p>独立安装，与正式版分开保存设备和账号。打开后登录或注册即可，无需配置服务器。</p>|' "$stage/resources/"*.html
 fi
-productbuild --synthesize --package "$component" "$stage/distribution.xml"
+productbuild --synthesize "${packages[@]}" "$stage/distribution.xml"
 sed -i '' '/<installer-gui-script/a\
 <title>Desk Remote 2.0</title><welcome file="welcome.html"/><conclusion file="conclusion.html"/><allowed-os-versions><os-version min="14.0"/></allowed-os-versions>
 ' "$stage/distribution.xml"

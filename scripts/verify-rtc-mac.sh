@@ -20,6 +20,14 @@ test -d "$app"
 test -f "$temp/pkg/Resources/welcome.html"
 test -f "$temp/pkg/Resources/conclusion.html"
 test ! -d "$temp/pkg/application.pkg/Scripts"
+if [[ $identifier == com.deskremote.app ]]; then
+    helper="$temp/pkg/maintenance.pkg/Payload/PrivilegedHelperTools/local.deskremote.maintenance"
+    test -x "$helper"
+    test -x "$temp/pkg/maintenance.pkg/Scripts/postinstall"
+    cmp "$helper" "$temp/pkg/maintenance.pkg/Scripts/maintenance.sh"
+    grep -qx "current_build=$(plutil -extract CFBundleVersion raw "$app/Contents/Info.plist")" "$helper"
+fi
+test -s "$app/Contents/Resources/WebRTC-LICENSE.txt"
 codesign --verify --strict --deep "$app"
 for binary in MacOS/DeskController MacOS/DeskRTC Resources/desk-agent Frameworks/WebRTC.framework/WebRTC; do
     lipo "$app/Contents/$binary" -verify_arch arm64 x86_64
