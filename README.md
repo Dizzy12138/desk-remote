@@ -4,6 +4,8 @@
 
 每个平台只需一份 Desk Remote。Mac 安装 PKG，Windows 安装标准 EXE。控制其他电脑时登录账号，接收连接时选择绑定本机。可从已授权列表连接，或输入对方的 9 位设备码和密码。首次上线前需要让协调服务与 Headscale 支持直连策略，再同步升级两端。
 
+2.0 内测版改用 WebRTC 直连，不再需要 Sunshine、Moonlight 和虚拟网络，见 [Mac](docs/mac-rtc2-preview.md) 与 [Windows](docs/windows-rtc2-preview.md) 说明。以下内容如无特别注明均指 1.x。
+
 视频、键鼠输入和文件只走两台设备之间的加密直连。服务端负责身份验证、设备映射、授权、配对、状态、连接信令和审计。STUN 只返回请求来源的公网地址和端口。无法打通 UDP 或会话中失去直连时，应用停止连接并提示重试。无 DERP、第三方设备中转、文件中转或服务器剪贴板。隐私屏、屏蔽本地键鼠与远程锁屏在双机验收前关闭。
 
 [桌面安装、签名和发布验收](docs/desktop-release-1.0.1.md) · [1.0.1 部署和回归清单](docs/direct-only-1.0.1.md) · [桌面设计与验收目标](desk-remote-1.0-design.md) · [接口说明](docs/session-controls-api.md)

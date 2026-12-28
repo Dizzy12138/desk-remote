@@ -33,7 +33,7 @@ const until = async (what, check, seconds = 30) => {
 };
 const powershell = (...args) => execFileSync('pwsh', ['-NoProfile', '-NonInteractive', ...args], { encoding: 'utf8' }).trim();
 const helpers = () => powershell('-Command',
-  "Get-CimInstance Win32_Process -Filter \"Name='DeskRTC.exe'\" | ForEach-Object { \"$($_.SessionId) $((Invoke-CimMethod $_ GetOwner).User)\" }");
+  "Get-CimInstance Win32_Process -Filter \"Name='DeskRTC.exe'\" | ForEach-Object { \"$($_.SessionId) $((Invoke-CimMethod -InputObject $_ -MethodName GetOwner).User)\" }");
 
 const { app, request } = await startServer({ after: work => cleanups.push(work) }, { publicUrl: origin });
 const secure = createServer({ pfx: readFileSync(process.env.DESK_E2E_PFX), passphrase: 'desk' },
@@ -46,6 +46,13 @@ const visible = await chromium.launch({ channel: 'chrome', headless: false, args
 let client;
 let passed = false;
 
+/** Keeps a full screenshot, and a small copy in the log for when only the log is at hand. */
+const keep = async (page, name) => {
+  await page.screenshot({ path: join(output, `${name}.png`) });
+  const { width } = page.viewportSize() ?? { width: 1280 };
+  const small = await page.screenshot({ type: 'jpeg', quality: 45, scale: 'css' });
+  if (small.length < 90_000) console.log(`picture ${name} (${width} px wide): data:image/jpeg;base64,${small.toString('base64')}`);
+};
 /** Share of the received picture that is the red test page. */
 const redness = page => page.evaluate(() => {
   const canvas = Object.assign(document.createElement('canvas'), { width: 32, height: 18 });
@@ -123,7 +130,7 @@ try {
   await until('the file', () => existsSync(file) && statSync(file).size === content.length);
   assert.ok(readFileSync(file).equals(content), 'file content');
   console.log('file received intact');
-  await page.screenshot({ path: join(output, 'service-host.png') });
+  await keep(page, 'service-host');
   await page.click('#viewer-close');
   await until('the media process to end', () => helpers() === '', 10);
   console.log('service host: passed');
@@ -158,7 +165,7 @@ try {
   await until('the frame rate', async () => /直连 · \d+p · [1-9]\d* FPS/.test(await view.textContent('#viewer-status')));
   console.log(`app viewer: ${await view.textContent('#viewer-status')}`);
   assert.equal(await view.evaluate(() => fetch('/v1/devices').then(r => r.status)), 404, 'the page reaches only its own session');
-  await view.screenshot({ path: join(output, 'app-viewer.png') });
+  await keep(view, 'app-viewer');
   await view.click('#viewer-close');
   await until('the app to give the device back', async () => !(await request('GET', '/v1/local-device', other)).data.activeSession, 10);
   await webview.close().catch(() => {});
@@ -171,10 +178,10 @@ try {
   powershell('-Command', "(Add-Type -PassThru -Name Lock -Namespace Desk -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool LockWorkStation();')::LockWorkStation()");
   await until('the lock screen in the picture', async () => await redness(page) < 0.05, 25);
   await sleep(1500);
-  await page.screenshot({ path: join(output, 'lock-screen.png') });
+  await keep(page, 'lock-screen');
   await page.keyboard.press('Enter');
   await sleep(2500);
-  await page.screenshot({ path: join(output, 'lock-screen-after-key.png') });
+  await keep(page, 'lock-screen-after-key');
   assert.notEqual(helpers(), '', 'the session survives locking');
   console.log('lock screen: passed');
   await page.click('#viewer-close');
