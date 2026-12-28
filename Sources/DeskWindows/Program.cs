@@ -3012,6 +3012,13 @@ internal sealed class DeskWindow : Form
             var view = new RtcView(Guid.Parse(session.Lease).ToString("D"), name, session.Stun ?? [], session.RtcFileMB ?? 0);
             viewer = new RtcViewer(view, (sent, after, messages, token) =>
                 client.ExchangeSignals(false, session.Lease, sent, after, messages, token));
+            viewer.Icon = Icon;
+            viewer.Pictured += () =>
+            {
+                timeline.Mark("frame");
+                timeline.Finish("frame");
+                if (!closing) status.Text = $"正在远程控制 {name}。";
+            };
             using var ending = stop.Token.Register(() => viewer?.End(), useSynchronizationContext: true);
             RefreshControls();
             status.Text = $"正在连接 {name}…";

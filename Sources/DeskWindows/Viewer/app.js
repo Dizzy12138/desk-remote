@@ -14,4 +14,5 @@ async function api(path, method, body) {
 const panel = new Panel(document.getElementById('viewer'));
 panel.show({ api, ...session, onEnd: message => host.postMessage({ kind: 'end', message }) });
 // The app asks before it closes the window, so that held keys are released on the other computer.
+document.getElementById('viewer-video').addEventListener('playing', () => host.postMessage({ kind: 'picture' }), { once: true });
 host.addEventListener('message', event => { if (event.data === 'close') panel.close(); });

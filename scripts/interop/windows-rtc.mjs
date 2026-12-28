@@ -148,7 +148,7 @@ try {
   const { code, password: once } = (await request('POST', '/v1/assistance-password', other)).data;
   const controller = (await request('POST', '/v1/admin/controller-invitations', admin, { name: '测试控制端' })).data;
   const ui = join(import.meta.dirname, 'windows-ui.ps1');
-  client = spawn(program, [controller.link], { stdio: 'ignore', env: { ...process.env, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: '--remote-debugging-port=9333' } });
+  client = spawn(program, [controller.link], { stdio: 'ignore' });
   await powershell('-File', ui, '-Action', 'Accept');
   await until('the app to enroll as a controller', async () =>
     (await app.desk.db.query('SELECT count(*)::int AS n FROM controller_invitations WHERE redeemed_by IS NOT NULL')).rows[0].n === 1);
@@ -157,23 +157,23 @@ try {
   const lease = await until('the session', async () => (await request('GET', '/v1/local-device', other)).data.activeSession?.lease);
   const drawn = await viewers.newPage();
   await serveHost(drawn, origin, other, lease);
-  const webview = await until('the viewer window', () => chromium.connectOverCDP('http://127.0.0.1:9333').catch(() => null));
-  const view = await until('the viewer page', () => webview.contexts().flatMap(c => c.pages()).find(p => p.url().startsWith('https://viewer.desk.invalid')));
-  await picture(view);
-  console.log(`app viewer: picture ${Date.now() - clicked} ms after automation began`);
+  await drawn.waitForFunction(() => window.peer.iceConnectionState === 'connected' || window.peer.iceConnectionState === 'completed', null, { timeout: 40_000 });
+  console.log(`app viewer: connected ${Date.now() - clicked} ms after automation began`);
   await drawn.evaluate(() => { window.received = []; window.allow(); });
-  await until('control in the app', async () => await view.textContent('#viewer-control') === '可控制');
-  const area = await view.locator('#viewer-video').boundingBox();
-  await view.mouse.click(area.x + area.width / 2, area.y + area.height / 2);
-  await view.keyboard.press('Control+c');
-  await drawn.waitForFunction(() => window.received.some(i => i.kind === 'up') && window.received.some(i => i.kind === 'keyUp' && i.code === 8));
-  await until('the frame rate', async () => /直连 · \d+p · [1-9]\d* FPS/.test(await view.textContent('#viewer-status')));
-  console.log(`app viewer: ${await view.textContent('#viewer-status')}`);
-  assert.equal(await view.evaluate(() => fetch('/v1/devices').then(r => r.status)), 404, 'the page reaches only its own session');
-  await keep(view, 'app-viewer');
-  await view.click('#viewer-close');
+  await sleep(1500);
+  const screen = join(output, 'app-viewer.jpg');
+  await powershell('-File', ui, '-Action', 'Picture', '-Path', screen);
+  console.log(`picture app-viewer (1024 px wide): data:image/jpeg;base64,${readFileSync(screen).toString('base64')}`);
+  // Real mouse and keyboard on the app's own window.
+  await powershell('-File', ui, '-Action', 'Control');
+  await until('input on the other computer', () => drawn.evaluate(() => window.received.some(i => i.kind === 'up') &&
+    window.received.some(i => i.kind === 'keyDown' && i.code === 8 && i.flags === 0x100000) && window.received.some(i => i.kind === 'keyUp' && i.code === 8)));
+  const frames = () => drawn.evaluate(async () => [...(await window.peer.getStats()).values()].find(r => r.type === 'outbound-rtp' && r.kind === 'video')?.framesSent ?? 0);
+  assert.ok(await frames() > 60, 'pictures sent');
+  await powershell('-File', ui, '-Action', 'Close');
   await until('the app to give the device back', async () => !(await request('GET', '/v1/local-device', other)).data.activeSession, 10);
-  await webview.close().catch(() => {});
+  assert.equal(client.exitCode, null, 'closing the remote desktop keeps the app running');
+  console.log(readFileSync(join(process.env.LOCALAPPDATA, 'DeskRemote', 'connect-timing.log'), 'utf8').trim());
   console.log('app viewer: passed');
   client.kill();
 

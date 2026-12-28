@@ -41,6 +41,9 @@ internal sealed class RtcViewer : Form
     /// <summary>Completes when the session view has ended, with a message for the person if there is one.</summary>
     internal Task<string?> Ended => ended.Task;
 
+    /// <summary>Raised once, when the first picture is visible.</summary>
+    internal event Action? Pictured;
+
     /// <summary>False on the rare PC whose WebView2 runtime was removed; the browser page works there instead.</summary>
     internal static bool Available
     {
@@ -99,7 +102,9 @@ internal sealed class RtcViewer : Form
         {
             using var message = JsonDocument.Parse(args.WebMessageAsJson);
             var root = message.RootElement;
-            if (root.ValueKind == JsonValueKind.Object && root.TryGetProperty("kind", out var kind) && kind.ValueEquals("end"))
+            if (root.ValueKind != JsonValueKind.Object || !root.TryGetProperty("kind", out var kind)) return;
+            if (kind.ValueEquals("picture")) Pictured?.Invoke();
+            if (kind.ValueEquals("end"))
                 Finish(root.TryGetProperty("message", out var text) ? text.GetString() : null);
         };
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
