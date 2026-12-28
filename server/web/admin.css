@@ -177,6 +177,10 @@ td > input { width: min(220px, 100%); }
 .mobile-shell { width: min(100% - 28px, 680px); margin-inline: auto; }
 .mobile-stack { display: grid; gap: 16px; }
 .mobile-card { padding: 18px; display: grid; gap: 12px; }
+.mobile-stack > section { margin: 0; }
+#mobile-code-form { display: grid; gap: 8px; }
+#mobile-code-form input { width: 100%; }
+#mobile-code-form label + input { margin-bottom: 6px; }
 .mobile-card h2, .mobile-card h3 { margin: 0; font-size: 1.18rem; }
 .mobile-device-list { display: grid; gap: 10px; }
 .mobile-device-item { border: 1px solid var(--line); border-radius: 10px; padding: 13px 15px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; background: var(--surface); }
@@ -209,10 +213,11 @@ td > input { width: min(220px, 100%); }
 .viewer-hint:empty { display: none; }
 .viewer-keys { display: grid; gap: 8px; padding: 8px 12px max(8px, env(safe-area-inset-bottom)); }
 .viewer-keys input { width: 100%; font-size: 16px; padding: 8px 11px; border: 1px solid #3a4765; border-radius: 7px; background: #1a2338; color: inherit; }
-.viewer-key-row { display: flex; gap: 6px; overflow-x: auto; }
-.viewer-key-row button { flex: 1 0 42px; }
+.viewer-key-row { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; }
+.viewer-key-row button { padding-inline: 4px; }
 @media (max-width: 760px) {
   .viewer-tools { margin-inline-start: 0; }
+  .viewer-key-row { grid-template-columns: repeat(5, 1fr); }
   .viewer-field { font-size: 0; gap: 0; }
   .viewer-field select { font-size: .9rem; }
 }

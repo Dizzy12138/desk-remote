@@ -320,7 +320,7 @@ test('mobile web workspace PWA assets and personal mobile controller provisionin
   const htmlRes = await fetch(`${base}/mobile`);
   assert.equal(htmlRes.status, 200);
   assert.match(htmlRes.headers.get('content-security-policy') ?? '', /manifest-src 'self'/);
-  assert.match(await htmlRes.text(), /Desk Remote · 移动控制工作台/);
+  assert.match(await htmlRes.text(), /Desk Remote · 网页远控/);
 
   const jsRes = await fetch(`${base}/mobile/app.js`);
   assert.equal(jsRes.status, 200);
