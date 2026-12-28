@@ -53,7 +53,9 @@ if args[1] == "pattern" {
   app.run()
 }
 RTCInitializeSSL()
-if loop { RTCSetMinDebugLogLevel(args[1] == "screen" ? .info : .warning) }
+if loop || ProcessInfo.processInfo.environment["DESK_RTC_LOG"] == "1" {
+  RTCSetMinDebugLogLevel(args[1] == "loop" ? .warning : .info)
+}
 let factory = RTCPeerConnectionFactory(encoderFactory: Encoder(), decoderFactory: Decoder())
 let opts = RTCPeerConnectionFactoryOptions()
 opts.ignoreVPNNetworkAdapter = true

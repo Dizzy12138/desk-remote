@@ -26,9 +26,7 @@ jobs:
           swift build -c release 2>&1 | tail -3
           bin="$(swift build -c release --show-bin-path)/DeskRTC"
           echo "ProductName: experiment"
-          ("$bin" screen 12 > screen.log 2>&1 || true) & sleep 9; osascript -e 'tell application "System Events" to tell process "UserNotificationCenter" to click button "Allow" of window 1' || true; wait
-          "$bin" screen 12 > again.log 2>&1 || true
-          for log in screen.log again.log; do
-            echo "=== $log"; grep -aE '^(capture|captured|t_ms|ice=|presented)' $log | tail -12
-            grep -aiE 'encod|drop|h264|VideoToolbox|adapt|cadence|frame' $log | grep -avE '^(ice=|t_ms)' | cut -c1-330 | awk '{k=$0; gsub(/[0-9]+/,"",k); if (c[k]++<3) print}' | head -110
-          done
+          # Put the question from macOS out of the way first.
+          "$bin" permission test & sleep 6; osascript -e 'tell application "System Events" to tell process "UserNotificationCenter" to click button "Allow" of window 1' || true; sleep 1
+          cd ..; PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install --no-save --no-audit --no-fund playwright@1.57.0 >/dev/null
+          for try in "host session" "test-host 20" "window 20"; do node scripts/interop/mac-try.mjs "$bin" $try || true; done
