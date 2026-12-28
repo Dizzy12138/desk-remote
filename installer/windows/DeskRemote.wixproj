@@ -3,7 +3,8 @@
     <OutputName>DeskRemote-$(ProductVersion)-x64</OutputName>
     <InstallerPlatform>x64</InstallerPlatform>
     <ProductVersion Condition="'$(ProductVersion)' == ''">1.0.1</ProductVersion>
-    <DefineConstants>ProductVersion=$(ProductVersion);RepoRoot=$(RepoRoot);StageDir=$(StageDir);NetworkDir=$(NetworkDir)</DefineConstants>
+    <DeskRtc2 Condition="'$(DeskRtc2)' == ''">0</DeskRtc2>
+    <DefineConstants>Rtc=$(DeskRtc2);ProductVersion=$(ProductVersion);RepoRoot=$(RepoRoot);StageDir=$(StageDir);NetworkDir=$(NetworkDir)</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <!-- util:CloseApplication -->

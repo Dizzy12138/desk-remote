@@ -13,6 +13,7 @@
     <PublishSingleFile>true</PublishSingleFile>
     <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
     <DebugType>none</DebugType>
+    <PublishReferencesDocumentationFiles>false</PublishReferencesDocumentationFiles>
     <DefineConstants Condition="'$(DeskBuildMode)' == 'test'">$(DefineConstants);DESK_INSTALL_TEST</DefineConstants>
     <!-- 2.0: WebRTC media process and viewer in place of Sunshine, Moonlight and the virtual network. -->
     <DefineConstants Condition="'$(DeskRtc2)' == 'true'">$(DefineConstants);DESK_RTC2</DefineConstants>

@@ -162,6 +162,14 @@ def source(component, directory):
     return f"{component} source: {url}\nSHA-256: {expected}"
 
 
+def rtc_notices(components):
+    """2.0 packages hold no GPL program: the media process lists its own libraries (rtc-win/notices.py)."""
+    parts = ["Desk Remote Third-Party Open-Source Notices\n===========================================",
+             components.read_text(encoding="utf-8"),
+             "Microsoft Edge WebView2 SDK\n" + (ROOT / "licenses/WebView2.txt").read_text(encoding="utf-8")]
+    return "\n\n".join(parts)
+
+
 def notices(release):
     parts = [(ROOT / "THIRD-PARTY.txt").read_text(encoding="utf-8")]
     if release:
@@ -183,5 +191,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=("release", "test"))
     parser.add_argument("output", type=Path)
+    parser.add_argument("--rtc", type=Path, help="notices of DeskRTC.exe, for a 2.0 package")
     args = parser.parse_args()
-    args.output.write_bytes(notices(args.mode == "release").encode("utf-8"))
+    text = rtc_notices(args.rtc) if args.rtc else notices(args.mode == "release")
+    args.output.write_bytes(text.encode("utf-8"))

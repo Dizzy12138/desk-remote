@@ -3,9 +3,9 @@ name: clients
 on:
   push:
     branches: [main, 'claude/**']
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'rtc-mac/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'rtc-mac/**', 'rtc-win/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
   pull_request:
-    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'rtc-mac/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
+    paths: ['Sources/**', 'Tests/**', 'Package.swift', 'stream/**', 'rtc-mac/**', 'rtc-win/**', 'installer/**', 'scripts/**', 'server/web/**', 'mobile/android/**', '.github/workflows/clients.yml']
 
 permissions:
   contents: read
@@ -126,7 +126,9 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - name: Build Windows client (cross-targeted)
-        run: dotnet build Sources/DeskWindows/DeskWindows.csproj --configuration Release --nologo -warnaserror
+        run: |
+          dotnet build Sources/DeskWindows/DeskWindows.csproj --configuration Release --nologo -warnaserror
+          dotnet build Sources/DeskWindows/DeskWindows.csproj --configuration Release --nologo -warnaserror -p:DeskRtc2=true -o "$RUNNER_TEMP/rtc2"
       - name: Windows client unit tests (platform-neutral logic)
         run: dotnet test Sources/DeskWindows/Tests --configuration Release --nologo
       - name: Check MSI authoring against the native maintenance commands
@@ -311,6 +313,130 @@ jobs:
         if: always()
         with:
           name: windows-msi-logs
+          path: local/ci/logs
+          if-no-files-found: warn
+          retention-days: 14
+
+  # 2.0 media program for Windows, cross-built on Linux and handed to the packaging jobs.
+  windows-rtc-program:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the Windows cross toolchain
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q gcc-mingw-w64-x86-64
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            rtc-win/target
+          key: rtc-win-${{ hashFiles('rtc-win/Cargo.lock', 'rtc-win/rust-toolchain.toml') }}
+      - run: bash scripts/build-rtc-win.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rtc-win
+          path: local/rtc-win
+          if-no-files-found: error
+          retention-days: 3
+
+  # Unsigned 2.0 test packages: install, then share and control desktops against a real server on this runner.
+  windows-rtc:
+    runs-on: windows-latest
+    needs: windows-rtc-program
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    env:
+      DESK_BUILD_MODE: test
+      DESK_BUILD_MSI: '1'
+      DESK_RTC2: '1'
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+      DOTNET_NOLOGO: '1'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Provide python3 for the packaging scripts
+        run: |
+          mkdir -p "$RUNNER_TEMP/shim"
+          # shellcheck disable=SC2016  # the shim itself expands "$@"
+          printf '#!/bin/sh\nexec python "$@"\n' > "$RUNNER_TEMP/shim/python3"
+          chmod +x "$RUNNER_TEMP/shim/python3"
+          echo "$RUNNER_TEMP/shim" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@v4
+        with:
+          name: rtc-win
+          path: local/rtc-win
+      - name: Build EXE and MSI
+        run: |
+          mkdir -p local/ci/logs
+          DESK_WINDOWS_OUTPUT="$PWD/local/ci/DeskRemote-2.0.0.exe" \
+            DESK_WINDOWS_MSI_OUTPUT="$PWD/local/ci/DeskRemote-2.0.0.msi" bash scripts/build-windows.sh
+          ls -l local/ci
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-rtc-packages
+          path: local/ci/DeskRemote-2.0.0.*
+          if-no-files-found: error
+          retention-days: 7
+      - name: Install server and browser test dependencies
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+        run: |
+          npm ci --prefix server --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund playwright@1.57.0
+      - name: Start PostgreSQL and trust a test certificate
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $service = Get-Service -Name 'postgresql*' | Select-Object -First 1
+          Set-Service -InputObject $service -StartupType Manual
+          Start-Service -InputObject $service
+          & "$env:PGBIN\psql" -U postgres -d postgres -c "CREATE ROLE desk LOGIN SUPERUSER PASSWORD 'desk'" -c 'CREATE DATABASE desk OWNER desk'
+          if ($LASTEXITCODE) { throw 'psql failed' }
+          $name = 'desk-e2e.test'
+          Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`n127.0.0.1 $name"
+          $certificate = New-SelfSignedCertificate -DnsName $name -CertStoreLocation Cert:\LocalMachine\My -KeyExportPolicy Exportable
+          $password = ConvertTo-SecureString 'desk' -AsPlainText -Force
+          Export-PfxCertificate -Cert $certificate -FilePath "$env:RUNNER_TEMP\desk.pfx" -Password $password | Out-Null
+          Import-PfxCertificate -FilePath "$env:RUNNER_TEMP\desk.pfx" -CertStoreLocation Cert:\LocalMachine\Root -Password $password | Out-Null
+          "DESK_E2E_HOST=$name" >> $env:GITHUB_ENV
+          "DESK_E2E_PFX=$env:RUNNER_TEMP\desk.pfx" >> $env:GITHUB_ENV
+          'DESK_TEST_DATABASE_URL=postgres://desk:desk@127.0.0.1:5432/desk' >> $env:GITHUB_ENV
+      - name: Share and control desktops with the installed product
+        timeout-minutes: 10
+        run: node scripts/interop/windows-rtc.mjs local/ci/DeskRemote-2.0.0.msi local/ci/logs
+      - name: Check the installation and uninstall it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:ProgramFiles 'Desk Remote'
+          $files = @(Get-ChildItem -LiteralPath $root -Recurse -File | Select-Object -ExpandProperty Name | Sort-Object)
+          Write-Host "Installed: $($files -join ', ')"
+          if (Compare-Object $files @('Desk Remote.exe', 'DeskRTC.exe', 'THIRD-PARTY.txt')) { throw 'Unexpected installed files' }
+          if (Get-Service -Name DeskRemoteNetwork -ErrorAction SilentlyContinue) { throw '2.0 must not install a virtual network' }
+          $rules = @(Get-NetFirewallRule -DisplayName 'Desk Remote*')
+          if ($rules.Count -ne 1 -or $rules[0].DisplayName -ne 'Desk Remote RTC UDP') { throw "Firewall rules: $($rules.DisplayName)" }
+          $log = Join-Path $PWD 'local\ci\logs\uninstall.log'
+          $process = Start-Process msiexec.exe -Wait -PassThru -ArgumentList '/x', "`"$PWD\local\ci\DeskRemote-2.0.0.msi`"", '/qn', '/norestart', '/l*v', "`"$log`""
+          if ($process.ExitCode -ne 0) { throw "Uninstall failed: $($process.ExitCode)" }
+          if (Test-Path -LiteralPath $root) { throw 'Files remain after uninstall' }
+          if (Get-Service -Name DeskRemoteHost -ErrorAction SilentlyContinue) { throw 'The service remains after uninstall' }
+          if (Get-NetFirewallRule -DisplayName 'Desk Remote*' -ErrorAction SilentlyContinue) { throw 'Firewall rules remain after uninstall' }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-rtc-logs
           path: local/ci/logs
           if-no-files-found: warn
           retention-days: 14

@@ -90,9 +90,11 @@
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Desk Remote">
+        <?if $(var.Rtc) != 1 ?>
         <Directory Id="NETWORKFOLDER" Name="Network" />
         <Directory Id="SUNSHINEFOLDER" Name="Sunshine" />
         <Directory Id="MOONLIGHTFOLDER" Name="Moonlight" />
+        <?endif?>
       </Directory>
     </StandardDirectory>
 
@@ -151,6 +153,14 @@
       </Component>
     </ComponentGroup>
 
+    <!-- 2.0 (Rtc=1) has one media program in place of the network, capture and player components of 1.x. -->
+    <?if $(var.Rtc) = 1 ?>
+    <ComponentGroup Id="RtcProgram" Directory="INSTALLFOLDER">
+      <Component Id="RtcExecutable" Bitness="always64">
+        <File Id="DeskRtcExe" Source="$(var.StageDir)\DeskRTC.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+    <?else?>
     <ComponentGroup Id="NetworkDaemon" Directory="NETWORKFOLDER">
       <Component Id="NetworkBinaries" Bitness="always64">
         <File Id="TailscaledExe" Source="$(var.NetworkDir)\tailscaled.exe" KeyPath="yes" />
@@ -174,6 +184,7 @@
       <Files Directory="SUNSHINEFOLDER" Include="$(var.StageDir)\Sunshine\**" />
       <Files Directory="MOONLIGHTFOLDER" Include="$(var.StageDir)\Moonlight\**" />
     </ComponentGroup>
+    <?endif?>
 
     <!-- Use only the installed, signed executable. There is no interpreter or
          shell expansion of public MSI properties, URLs or ticket material. -->
@@ -216,8 +227,12 @@
 
     <Feature Id="Complete" Title="Desk Remote" Level="1">
       <ComponentGroupRef Id="CoreApplication" />
+      <?if $(var.Rtc) = 1 ?>
+      <ComponentGroupRef Id="RtcProgram" />
+      <?else?>
       <ComponentGroupRef Id="NetworkDaemon" />
       <ComponentGroupRef Id="StreamingFiles" />
+      <?endif?>
     </Feature>
   </Package>
 </Wix>

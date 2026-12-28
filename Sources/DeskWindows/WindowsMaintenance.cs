@@ -282,6 +282,7 @@ internal static class WindowsMaintenance
                     WindowsServices.ConfigureNetwork(changes, warning => Log("WARN", args[0], warning));
                     changes.Commit();
                 }
+                RemoveMeshLeftovers(args[0]);
                 break;
             case ["--desk-msi-stop"] when IsManagedMsi:
                 WindowsServices.Stop(WindowsServices.Host);
@@ -434,8 +435,36 @@ internal static class WindowsMaintenance
             Register();
             changes.Commit();
             swap.Commit();
+            RemoveMeshLeftovers("upgrade");
         }
         finally { DeleteScratch(stage); }
+    }
+
+    /// <summary>
+    /// 2.0: what 1.x components wrote beside their programs, and their empty folders. Best effort, because these files
+    /// do nothing once the programs are gone.
+    /// </summary>
+    private static void RemoveMeshLeftovers(string action)
+    {
+        if (!Rtc.Enabled) return;
+        try
+        {
+            DeleteOwnedFolder(Path.Combine(Root, "Sunshine", "config"));
+            string log = Path.Combine(Root, "Network", "startup.log");
+            InstallationFiles.NoLink(log);
+            if (File.Exists(log)) File.Delete(log);
+            foreach (string folder in InstallationFiles.MeshFolders.Select(f => Path.Combine(Root, f)).Where(Directory.Exists))
+            {
+                CheckProtected(folder);
+                foreach (string empty in Directory.GetDirectories(folder, "*", SearchOption.AllDirectories)
+                             .OrderByDescending(path => path.Length).Append(folder))
+                    if (!Directory.EnumerateFileSystemEntries(empty).Any()) Directory.Delete(empty);
+            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
+        {
+            Log("WARN", action, MaintenanceLog.Describe(error));
+        }
     }
 
     private static void DeleteScratch(string directory)

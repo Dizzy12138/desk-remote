@@ -11,13 +11,22 @@
 #   DESK_SIGNTOOL_ARGS    Full custom arguments to `signtool sign` (overrides DESK_CERT_SHA1)
 #   DESK_BUILD_MSI        Set to 1 on Windows with WiX v5 (`dotnet build installer/windows/DeskRemote.wixproj`) to emit MSI
 #
+# 2.0 (WebRTC): set DESK_RTC2=1 and put DeskRTC.exe with its notices in local/rtc-win (scripts/build-rtc-win.sh, any
+# system with Rust and mingw-w64). None of the 1.x inputs below are used then.
+#
 # Inputs: run scripts/fetch-windows-vendor.sh (Sunshine.zip, Moonlight.zip -> local/windows-vendor) and
 # scripts/build-desktop-network.sh windows (-> local/direct-win) first.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 dotnet="${DESK_DOTNET:-dotnet}"
-version="${DESK_VERSION:-1.0.1}"
+rtc="${DESK_RTC2:-0}"
+case "$rtc" in
+    0) version="${DESK_VERSION:-1.0.1}" ;;
+    1) version="${DESK_VERSION:-2.0.0}" ;;
+    *) echo "DESK_RTC2 必须是 0 或 1" >&2; exit 1 ;;
+esac
+rtc_dir="${DESK_RTC_DIR:-$PWD/local/rtc-win}"
 vendor="${DESK_WINDOWS_VENDOR:-$PWD/local/windows-vendor}"
 output="${DESK_WINDOWS_OUTPUT:-$PWD/local/Desk Remote ${version} Windows x64.exe}"
 msi_output="${DESK_WINDOWS_MSI_OUTPUT:-$PWD/local/DeskRemote-${version}-x64.msi}"
@@ -30,6 +39,9 @@ timestamp_url="${DESK_TIMESTAMP_URL:-http://timestamp.digicert.com}"
 mode="${DESK_BUILD_MODE:-release}"
 default_server="$(python3 -I scripts/desktop-origin.py "${DESK_DEFAULT_SERVER:-}" "$mode")"
 build_properties=("-p:DeskBuildMode=$mode" "-p:DeskDefaultServer=$default_server")
+if [[ "$rtc" == 1 ]]; then
+    build_properties+=("-p:DeskRtc2=true")
+fi
 case "$mode" in
     release)
         if [[ -z "${DESK_CERT_SHA1:-}" && -z "${DESK_SIGNTOOL_ARGS:-}" ]] || ! command -v "$signtool" >/dev/null; then
@@ -81,6 +93,17 @@ umask 077
 assets="$stage/assets"
 mkdir "$assets"
 
+if [[ "$rtc" == 1 ]]; then
+    for name in DeskRTC.exe NOTICES.txt; do
+        if [[ ! -s "$rtc_dir/$name" ]]; then
+            echo "缺少 $rtc_dir/$name。请先运行 scripts/build-rtc-win.sh。" >&2
+            exit 1
+        fi
+    done
+    cp "$rtc_dir/DeskRTC.exe" "$assets/"
+    sign_binary "$assets/DeskRTC.exe"
+    python3 scripts/package-notices.py "$mode" "$assets/THIRD-PARTY.txt" --rtc "$rtc_dir/NOTICES.txt"
+else
 for name in Sunshine.zip Moonlight.zip; do
     if [[ ! -s "$vendor/$name" ]]; then
         echo "缺少 $vendor/$name。请先运行 scripts/fetch-windows-vendor.sh 下载并核对官方 Sunshine / Moonlight 组件。" >&2
@@ -126,6 +149,7 @@ names = ('tailscale.exe', 'tailscaled.exe', 'wintun.dll', 'LICENSE', 'WINTUN-LIC
     name: hashlib.sha256((assets / name).read_bytes()).hexdigest() for name in names
 }))
 HASHES
+fi
 if [[ -n "$profile" ]]; then
     install -m 600 "$profile" "$assets/enrollment.json"
 fi
@@ -145,13 +169,16 @@ python3 scripts/verify-distribution.py windows-exe "$stage/publish/Desk Remote.e
 # 2) Enterprise MSI installer (Program Files layout, no embedded extraction resources needed)
 if [[ "${DESK_BUILD_MSI:-0}" == "1" ]]; then
     msi_stage="$stage/msi-stage"
-    mkdir -p "$msi_stage/Moonlight"
+    mkdir -p "$msi_stage"
     "$dotnet" publish Sources/DeskWindows/DeskWindows.csproj -c Release -r win-x64 --self-contained true \
         -p:Version="$version" -o "$stage/msi-app" --nologo "$@" "${build_properties[@]}"
     cp "$stage/msi-app/Desk Remote.exe" "$msi_stage/Desk Remote.exe"
     sign_binary "$msi_stage/Desk Remote.exe"
     python3 scripts/verify-distribution.py windows-exe "$msi_stage/Desk Remote.exe" --mode "$mode"
-    python3 - "$assets" "$msi_stage" <<'UNZIP'
+    if [[ "$rtc" == 1 ]]; then
+        cp "$assets/DeskRTC.exe" "$msi_stage/DeskRTC.exe"
+    else
+        python3 - "$assets" "$msi_stage" <<'UNZIP'
 import sys, zipfile
 from pathlib import Path
 assets, dst = Path(sys.argv[1]), Path(sys.argv[2])
@@ -160,11 +187,13 @@ with zipfile.ZipFile(assets / 'Sunshine.zip') as zf:
 with zipfile.ZipFile(assets / 'Moonlight.zip') as zf:
     zf.extractall(dst / 'Moonlight')
 UNZIP
+    fi
     "$dotnet" build installer/windows/DeskRemote.wixproj -c Release \
         -p:ProductVersion="$version" \
         -p:RepoRoot="$PWD" \
         -p:StageDir="$msi_stage" \
         -p:NetworkDir="$assets" \
+        -p:DeskRtc2="$rtc" \
         -o "$stage/msi-out" --nologo
     built_msi="$(find "$stage/msi-out" -maxdepth 1 -name '*.msi' | head -n 1)"
     test -s "$built_msi"

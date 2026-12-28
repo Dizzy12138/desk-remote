@@ -83,7 +83,8 @@ def verify_windows(exe, assets, release):
     with exe.open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as data:
         verify_pe(data, release)
         names = set() if assets is None else {p.name for p in assets.iterdir()}
-        required = set(WIN_ASSETS) | {"tailscale.exe", "tailscaled.exe", "LICENSE",
+        # 2.0 packages carry the WebRTC media program instead of the 1.x components.
+        required = {"DeskRTC.exe", "THIRD-PARTY.txt"} if "DeskRTC.exe" in names else set(WIN_ASSETS) | {"tailscale.exe", "tailscaled.exe", "LICENSE",
                                      "network-hashes.json", "THIRD-PARTY.txt"}
         optional = set() if release else {"certificate.pem", "enrollment.json"}
         if assets is not None and not required <= names <= required | optional:
