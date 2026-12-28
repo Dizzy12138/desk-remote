@@ -1,8 +1,10 @@
+import { createHash, randomBytes } from 'node:crypto';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { admin, startServer } from './helpers.mjs';
 import { token } from '../src/util.mjs';
 import { action, characterKey, directCandidate, modifiers, normalize, readSound, remoteCode, remoteFlags } from '../web/viewer.js';
+import { Sha256 } from '../web/files.js';
 
 test('browser input matches the Mac host protocol', () => {
   // The host decodes a fixed structure of at most 512 bytes, so no field may be missing.
@@ -66,7 +68,18 @@ test('sessions carry the configured STUN servers and the host learns which contr
   assert.deepEqual(activeSession.stun, stun);
   assert.equal(activeSession.controllerID, viewer.id);
   assert.equal(activeSession.external, false);
-  for (const path of ['/mobile', '/mobile/app.js', '/mobile/viewer.js', '/mobile/sound.js']) {
+  for (const path of ['/mobile', '/mobile/app.js', '/mobile/panel.js', '/mobile/files.js', '/mobile/viewer.js', '/mobile/sound.js']) {
     assert.equal((await fetch(base + path)).status, 200, path);
+  }
+});
+
+test('incremental SHA-256 agrees with Node for every block boundary', () => {
+  const data = randomBytes(1000);
+  for (const length of [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 1000]) {
+    for (const step of [1, 13, 64, 1000]) {
+      const hash = new Sha256();
+      for (let at = 0; at < length; at += step) hash.update(data.subarray(at, Math.min(length, at + step)));
+      assert.equal(Buffer.from(hash.digest()).toString('hex'), createHash('sha256').update(data.subarray(0, length)).digest('hex'), `${length}/${step}`);
+    }
   }
 });

@@ -1,4 +1,4 @@
-import { Viewer, modifiers, qualities, specialKeys } from './viewer.js';
+import { Panel } from './panel.js';
 
 const byID = id => document.getElementById(id);
 const webrtcHeader = Object.freeze({ 'x-desk-transport': 'rtc2' });
@@ -11,7 +11,7 @@ let devices = [];
 let activeSession = null;
 let renewTimer = null;
 let eventAbort = null;
-let viewer = null;
+const panel = new Panel(byID('viewer'));
 
 function node(tag, text, className) {
   const el = document.createElement(tag);
@@ -214,7 +214,7 @@ function renderActiveSession() {
 function endActiveSession(message) {
   stopSessionWatchers();
   activeSession = null;
-  viewer?.close();
+  panel.close();
   renderActiveSession();
   if (message) showMessage(message);
 }
@@ -324,45 +324,13 @@ function isWebRTC(session) {
   return session?.rtc === true || session?.capabilities?.rtc === true;
 }
 
-function describeControl() {
-  const allowed = viewer?.controlled === true;
-  const pill = byID('viewer-control');
-  pill.textContent = allowed ? '可控制' : '仅观看';
-  pill.classList.toggle('allowed', allowed);
-  byID('viewer-keyboard').disabled = !allowed;
-  if (!allowed) toggleKeyboard(false);
-  const touch = matchMedia('(pointer: coarse)').matches;
-  byID('viewer-hint').textContent = !viewer?.pictured ? '' : !allowed
-    ? '需要键鼠控制时，请在被控 Mac 的菜单栏点「正在共享屏幕」→「允许键鼠控制」。'
-    : touch ? '轻点为单击，长按为右键，双指滑动为滚动，双击后按住可拖动。' : '';
-}
-
-function toggleKeyboard(open) {
-  byID('viewer-keys').hidden = !open;
-  byID('viewer-keyboard').setAttribute('aria-pressed', String(open));
-  if (open) byID('viewer-text').focus();
-  for (const button of document.querySelectorAll('[data-modifier]')) button.setAttribute('aria-pressed', 'false');
-}
-
 /** Opens the picture for an approved 2.0 session. Called from every path that can make a session active. */
 function openViewer() {
-  if (viewer || !isWebRTC(activeSession) || activeSession.state !== 'active') return;
-  const { lease, deviceName, stun } = activeSession;
-  byID('viewer-name').textContent = deviceName || '远端设备';
-  byID('viewer-sound').setAttribute('aria-pressed', 'false');
-  byID('viewer').hidden = false;
-  const current = new Viewer({
-    video: byID('viewer-video'), api: controllerApi, lease, stun,
-    onStatus: text => { byID('viewer-status').textContent = text; },
-    onControl: allowed => {
-      describeControl();
-      if (allowed) byID('viewer-video').focus();
-    },
-    onPicture: describeControl,
+  if (panel.open || !isWebRTC(activeSession) || activeSession.state !== 'active') return;
+  const { lease, deviceName, stun, rtcFileMB } = activeSession;
+  panel.show({
+    api: controllerApi, lease, stun, name: deviceName, fileMB: rtcFileMB,
     onEnd: message => {
-      viewer = null;
-      byID('viewer').hidden = true;
-      if (document.fullscreenElement) void document.exitFullscreen().catch(() => {});
       // The connection failed or was closed here, so give the device back instead of waiting for the lease to lapse.
       if (activeSession?.lease === lease) {
         endActiveSession(message);
@@ -370,10 +338,6 @@ function openViewer() {
       }
     },
   });
-  viewer = current;
-  current.quality = Number(byID('viewer-quality').value);
-  describeControl();
-  void current.run();
 }
 
 function refuseSecondSession() {
@@ -549,73 +513,9 @@ async function bootstrap() {
   }
 }
 
-byID('viewer-quality').replaceChildren(...qualities.map((title, index) => {
-  const option = node('option', title);
-  option.value = String(index);
-  return option;
-}));
-byID('viewer-quality').addEventListener('change', event => viewer?.setQuality(Number(event.target.value)));
-byID('viewer-close').addEventListener('click', () => viewer?.close('已断开远控连接。'));
-byID('viewer-sound').addEventListener('click', async event => {
-  const button = event.currentTarget;
-  const enabled = button.getAttribute('aria-pressed') !== 'true';
-  try {
-    await viewer?.setSound(enabled);
-    button.setAttribute('aria-pressed', String(enabled));
-    byID('viewer-hint').textContent = enabled ? '没有声音时，请在被控 Mac 的共享菜单中打开「共享系统声音」。' : '';
-  } catch {
-    byID('viewer-hint').textContent = '当前浏览器无法播放远程声音。';
-  }
-});
-byID('viewer-fullscreen').hidden = !document.fullscreenEnabled;
-byID('viewer-fullscreen').addEventListener('click', async () => {
-  if (document.fullscreenElement) return document.exitFullscreen();
-  await byID('viewer').requestFullscreen();
-  // Lets Esc and system shortcuts reach the remote computer where the browser supports it.
-  await navigator.keyboard?.lock?.().catch(() => {});
-  byID('viewer-video').focus();
-});
-byID('viewer-keyboard').addEventListener('click', () => toggleKeyboard(byID('viewer-keys').hidden));
-
-function heldModifiers() {
-  let flags = 0;
-  for (const button of document.querySelectorAll('[data-modifier][aria-pressed=true]')) {
-    flags |= modifiers[button.dataset.modifier];
-    button.setAttribute('aria-pressed', 'false');
-  }
-  return flags;
-}
-// Keep the phone keyboard open while its helper keys are used.
-byID('viewer-keys').addEventListener('pointerdown', event => {
-  if (event.target.closest('button')) event.preventDefault();
-});
-byID('viewer-keys').addEventListener('click', event => {
-  const { modifier, key } = event.target.closest('button')?.dataset ?? {};
-  if (modifier) event.target.setAttribute('aria-pressed', String(event.target.getAttribute('aria-pressed') !== 'true'));
-  if (key) viewer?.tapKey(specialKeys[key], heldModifiers());
-});
-const typed = byID('viewer-text');
-function sendTyped() {
-  const text = typed.value;
-  typed.value = '';
-  if (text && viewer && !viewer.type(text, heldModifiers())) {
-    byID('viewer-hint').textContent = '网页键盘暂时只能发送英文、数字和符号。输入中文请使用远程电脑上的输入法。';
-  }
-}
-typed.addEventListener('input', event => { if (!event.isComposing) sendTyped(); });
-typed.addEventListener('compositionend', sendTyped);
-typed.addEventListener('keydown', event => {
-  if (event.isComposing) return;
-  const key = { Enter: 'enter', Backspace: 'backspace', Tab: 'tab', Escape: 'escape' }[event.key] ??
-    (event.key.startsWith('Arrow') ? event.key.slice(5).toLowerCase() : null);
-  if (!key || (key === 'backspace' && typed.value)) return;
-  event.preventDefault();
-  viewer?.tapKey(specialKeys[key], heldModifiers());
-});
-
 // Give the device back at once when the page is closed, instead of leaving it occupied until the lease lapses.
 window.addEventListener('pagehide', () => {
-  if (!viewer || !activeSession) return;
+  if (!panel.open || !activeSession) return;
   void fetch(`/v1/sessions/${activeSession.lease}`, {
     method: 'DELETE', keepalive: true, headers: { authorization: `Bearer ${controllerKey}` },
   });

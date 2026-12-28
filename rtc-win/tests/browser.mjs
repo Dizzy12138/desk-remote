@@ -22,7 +22,8 @@ const received = mkdtempSync(join(tmpdir(), 'desk-received-'));
 const pages = {
   '/': ['text/html', '<!doctype html><video id="v" tabindex="0" autoplay muted playsinline style="width:1280px;height:720px;object-fit:contain;touch-action:none"></video>'],
   '/viewer.js': ['text/javascript', readFileSync(new URL('viewer.js', web))],
-  '/mobile/sound.js': ['text/javascript', readFileSync(new URL('sound.js', web))],
+  '/files.js': ['text/javascript', readFileSync(new URL('files.js', web))],
+  '/sound.js': ['text/javascript', readFileSync(new URL('sound.js', web))],
   '/desktop': ['text/html', `<!doctype html><title>target</title><style>html,body{margin:0;height:100%;background:#e02020;overflow:hidden}
     #box{position:absolute;width:120px;height:120px;background:#fff}</style><div id="box"></div><script>
     window.seen = [];
@@ -164,6 +165,7 @@ try {
   const [before, at] = [await decoded(), Date.now()];
   await new Promise(resolve => { setTimeout(resolve, 5000); });
   const rate = (await decoded() - before) * 1000 / (Date.now() - at);
+  for (const line of lines.filter(l => /encoder|capture|duplication/.test(l))) console.log(line);
   console.log(`${rate.toFixed(1)} pictures per second; ${(await state()).status}`);
   assert.ok(rate > Number(process.env.DESK_MIN_FPS ?? 20), 'picture rate');
   if (shots) await page.screenshot({ path: join(shots, 'rtc-win-viewer.png') });

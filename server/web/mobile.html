@@ -93,37 +93,7 @@
     </div>
   </main>
 
-  <section id="viewer" class="viewer" aria-label="远程桌面" hidden>
-    <div class="viewer-bar">
-      <strong id="viewer-name"></strong>
-      <span id="viewer-status" role="status"></span>
-      <span id="viewer-control" class="viewer-pill">仅观看</span>
-      <div class="viewer-tools">
-        <label class="viewer-field">清晰度 <select id="viewer-quality"></select></label>
-        <button id="viewer-sound" type="button" aria-pressed="false">声音</button>
-        <button id="viewer-keyboard" type="button" aria-pressed="false" disabled>键盘</button>
-        <button id="viewer-fullscreen" type="button">全屏</button>
-        <button id="viewer-close" type="button" class="mobile-danger">断开</button>
-      </div>
-    </div>
-    <video id="viewer-video" tabindex="0" autoplay muted playsinline disablepictureinpicture></video>
-    <p id="viewer-hint" class="viewer-hint" aria-live="polite"></p>
-    <div id="viewer-keys" class="viewer-keys" hidden>
-      <input id="viewer-text" type="text" aria-label="输入到远程电脑" placeholder="在此输入，直接发送到远程电脑" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-      <div class="viewer-key-row">
-        <button type="button" data-modifier="command" aria-pressed="false">⌘</button>
-        <button type="button" data-modifier="option" aria-pressed="false">⌥</button>
-        <button type="button" data-modifier="control" aria-pressed="false">⌃</button>
-        <button type="button" data-modifier="shift" aria-pressed="false">⇧</button>
-        <button type="button" data-key="escape">Esc</button>
-        <button type="button" data-key="tab">Tab</button>
-        <button type="button" data-key="left" aria-label="左">←</button>
-        <button type="button" data-key="up" aria-label="上">↑</button>
-        <button type="button" data-key="down" aria-label="下">↓</button>
-        <button type="button" data-key="right" aria-label="右">→</button>
-      </div>
-    </div>
-  </section>
+  <section id="viewer" class="viewer" aria-label="远程桌面" hidden></section>
   <footer class="mobile-shell compliance-footer">
     <a href="/status" target="_blank" rel="noopener">服务运行状态</a>
   </footer>

@@ -1,6 +1,8 @@
 // Browser viewer for Desk Remote 2.0 hosts. The host sends the offer; signaling uses the lease mailbox
 // (server/src/routes/rtc.mjs) and media, input and sound go directly between the two devices.
-// Channel ids and message shapes must match rtc-mac/Sources/DeskRTC (Input.swift, Payload.swift).
+// Channel ids and message shapes must match rtc-mac/Sources/DeskRTC (Input.swift, Payload.swift) and
+// rtc-win/src/protocol.rs.
+import { FileSender } from './files.js';
 
 const connectTimeoutMs = 18_000;
 const signalLimit = 65;
@@ -51,7 +53,7 @@ export function action(kind, fields = {}) {
 
 /**
  * The remote key for a local key press. On Windows, Linux and Android keyboards Ctrl acts as Command, so the usual
- * Ctrl+C / Ctrl+V work on the remote Mac, and the Windows key acts as Control.
+ * Ctrl+C / Ctrl+V work on a remote Mac, and the Windows key acts as Control. A Windows host maps both back.
  */
 export function remoteCode(code, appleKeyboard) {
   if (!appleKeyboard) {
@@ -136,6 +138,9 @@ export class Viewer {
     const sound = this.pc.createDataChannel('desk.sound.v1', { negotiated: true, id: 2, ordered: false, maxRetransmits: 0 });
     sound.binaryType = 'arraybuffer';
     sound.addEventListener('message', event => this.#sound(event.data));
+    const files = this.pc.createDataChannel('desk.files.v1', { negotiated: true, id: 4, ordered: true });
+    files.binaryType = 'arraybuffer';
+    this.files = new FileSender(files);
     this.pc.addEventListener('icecandidate', ({ candidate }) => {
       if (candidate && directCandidate(candidate.candidate) && this.outgoing.length < signalLimit - 1) {
         this.outgoing.push({ kind: 'ice', value: candidate.candidate });
@@ -170,7 +175,7 @@ export class Viewer {
         const elapsed = performance.now() - started;
         if (elapsed > connectTimeoutMs && !this.pictured) {
           throw new Error(this.connected
-            ? '直连已建立，但没有收到画面。请检查被控电脑的录屏授权，以及显示器是否已唤醒。'
+            ? '直连已建立，但没有收到画面。请检查被控电脑的显示器是否已唤醒，Mac 还需录屏授权。'
             : received ? '两端网络无法直连。请检查代理或防火墙是否限制 UDP，或换用手机热点重试。' : '被控电脑没有响应，请确认 Desk Remote 正在运行。');
         }
         // ICE gathering is short-lived; afterwards the lease renewal and event stream supervise the session.
@@ -295,7 +300,7 @@ export class Viewer {
     if (!this.audio) {
       const audio = new AudioContext({ sampleRate: 48_000, latencyHint: 'interactive' });
       this.audio = audio;
-      await audio.audioWorklet.addModule('/mobile/sound.js');
+      await audio.audioWorklet.addModule(new URL('./sound.js', import.meta.url));
       this.player = new AudioWorkletNode(audio, 'desk-sound', { numberOfInputs: 0, outputChannelCount: [2] });
       this.player.connect(audio.destination);
     }
@@ -308,6 +313,11 @@ export class Viewer {
     if (!packet) return;
     this.lastSound = packet.sequence;
     this.player.port.postMessage(packet.samples, [packet.samples.buffer]);
+  }
+
+  /** Resolves true once the remote computer has stored the file. */
+  sendFile(file, onProgress) {
+    return this.files.send(file, onProgress);
   }
 
   /** Press and release one key, with optional modifier flags. */
@@ -499,6 +509,7 @@ export class Viewer {
   close(message = null) {
     if (this.closed) return;
     this.release();
+    this.files.cancel();
     this.closed = true;
     clearInterval(this.timer);
     this.cleanup.abort();
