@@ -232,13 +232,13 @@ try {
       (await app.desk.db.query('SELECT count(*)::int AS n FROM controller_invitations WHERE redeemed_by IS NOT NULL')).rows[0].n === 1);
     await ui('type', 'DeskController', '9 位设备码', device.code);
     await ui('type', 'DeskController', '连接密码或临时密码', await run(agent, ['get-connection-password']));
-    await ui('press', 'DeskController', '连接');
+    await ui('enter', 'DeskController');
     await until('both media programs', async () => (await media()).split('\n').length === 2, 20);
     await until('the picture in the app', async () => (await ui('text', 'DeskController')).includes('正在观看'), 30);
     await sleep(2500);
     await screen('mac-to-mac');
     console.log(`player window: ${(await ui('text', 'DeskRTC')).split('\n').find(line => line.includes('AXWindow'))}`);
-    await ui('press', 'DeskController', '断开远控');
+    await ui('press', 'DeskRTC', 'close button');
     await until('both media programs to end', async () => await media() === '', 10);
   });
 

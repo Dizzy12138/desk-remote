@@ -13,8 +13,9 @@ if args.count == 3, args[1] == "permission" {
   if args[2] == "test" {
     // The question macOS 15 asks on the first capture stays open for as long as this waits.
     DispatchQueue.global().asyncAfter(deadline: .now() + 300) { exit(2) }
-    // Without this the question leaves a second Desk Remote icon in the Dock.
-    NSApplication.shared.setActivationPolicy(.accessory)
+    // Capturing needs a connection to the window server. NSApplication would make one too, but also leaves a second
+    // Desk Remote icon in the Dock, whatever its activation policy.
+    _ = CGMainDisplayID()
     Task {
       do {
         let content = try await SCShareableContent.excludingDesktopWindows(

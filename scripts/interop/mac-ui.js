@@ -2,6 +2,7 @@
 //   osascript -l JavaScript mac-ui.js press <process> <title>
 //   osascript -l JavaScript mac-ui.js type  <process> <placeholder> <text>
 //   osascript -l JavaScript mac-ui.js menu  <process> <title>      (an entry of its menu bar icon)
+//   osascript -l JavaScript mac-ui.js enter <process>              (the default button; SwiftUI buttons have no name here)
 //   osascript -l JavaScript mac-ui.js text  <process>
 //   osascript -l JavaScript mac-ui.js dialog - <button>               (a question from macOS)
 function run([action, name, title, text]) {
@@ -19,8 +20,10 @@ function run([action, name, title, text]) {
     for (const window of get(() => process.windows()) || []) walk(window, 0);
     return found;
   };
+  // Both ends of a connection on one computer have the same name.
+  const named = () => get(() => events.processes.whose({ name })()) || [];
   if (action === 'text') {
-    return all(events.processes.byName(name)).map(e => `${get(() => e.role())} ${label(e).filter(Boolean).join(' | ')}`).join('\n');
+    return named().flatMap(all).map(e => `${get(() => e.role())} ${label(e).filter(Boolean).join(' | ')}`).join('\n');
   }
   if (action === 'dialog') {
     // System questions belong to different helper processes, so look for the button everywhere.
@@ -35,8 +38,13 @@ function run([action, name, title, text]) {
   }
   let problem = 'not found';
   while (Date.now() < deadline) {
-    const process = events.processes.byName(name);
-    if (get(() => process.exists())) {
+    for (const process of named()) {
+      if (action === 'enter') {
+        process.frontmost = true;
+        delay(0.3);
+        events.keyCode(36);
+        return 'ok';
+      }
       if (action === 'menu') {
         for (const bar of get(() => process.menuBars()) || []) {
           for (const icon of get(() => bar.menuBarItems()) || []) {
@@ -48,7 +56,6 @@ function run([action, name, title, text]) {
       } else {
         const matches = all(process).filter(e => label(e).some(t => t.includes(title)) &&
           (action === 'press' ? /Button|CheckBox/ : /TextField/).test(get(() => e.role())));
-        // "连接" is also part of the switch "允许连接".
         const match = matches.find(e => label(e).includes(title)) ?? matches[0];
         if (match && get(() => match.enabled()) !== false) {
           try {
