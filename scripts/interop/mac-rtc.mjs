@@ -232,6 +232,8 @@ try {
 } catch (error) {
   await screen('failed-desktop');
   for (const name of ['DeskController', 'DeskRTC']) console.error(`--- ${name}\n${await ui('text', name).catch(e => e.message)}`);
+  // The media program by itself, with a drawn picture: tells a capture problem from an encoder problem.
+  console.error(`--- loop\n${(await quiet(`${bundle}/Contents/MacOS/DeskRTC`, ['loop', '8'])).split('\n').slice(-8).join('\n')}`);
   console.error(await quiet('/bin/launchctl', ['print', service]).then(text => text.slice(0, 1500)));
   for (const log of ['agent.log', 'connect-timing.log']) {
     const path = join(support, log);

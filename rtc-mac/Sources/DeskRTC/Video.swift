@@ -24,7 +24,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     // Leave timing margin for WindowServer jitter on 60 Hz displays. WebRTC caps output at 60.
     let hz = CGDisplayCopyDisplayMode(link?.displayID ?? CGMainDisplayID())?.refreshRate ?? 0
     config.minimumFrameInterval = CMTime(value: 1, timescale: hz > 0 && hz <= 60 ? 120 : 75)
-    config.queueDepth = current == .ultra ? 5 : 3
+    // One more than capture needs, because the newest picture is kept for repeating.
+    config.queueDepth = current == .ultra ? 6 : 4
     config.width = current.height * 16 / 9
     config.height = current.height
     config.preservesAspectRatio = true
@@ -118,6 +119,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     try await s.startCapture()
     busy = false
+    repeatIdle()
     logLine("capture_ready_ms=\(Int((CACurrentMediaTime()-captureStart)*1000))")
     if initial != current { refresh() }
   }
@@ -125,6 +127,22 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     fail("capture stopped \(error)")
   }
   private var captures = 0
+  // The newest picture. Only used on `queue`.
+  private var latest: CVPixelBuffer?
+  private var latestTime: Int64 = 0
+  /// macOS sends nothing while the screen does not change. Pictures sent before the connection is up are lost, and so
+  /// may be the last one of a movement, so an unchanged screen is sent again a few times per second.
+  private func repeatIdle() {
+    let timer = DispatchSource.makeTimerSource(queue: queue)
+    generator = timer
+    timer.setEventHandler { [weak self] in
+      guard let self, let latest else { return }
+      let now = Int64(DispatchTime.now().uptimeNanoseconds)
+      if now - latestTime >= 200_000_000 { deliver(latest, timestamp: now) }
+    }
+    timer.schedule(deadline: .now(), repeating: .milliseconds(250))
+    timer.resume()
+  }
   func stream(
     _ stream: SCStream, didOutputSampleBuffer sample: CMSampleBuffer, of type: SCStreamOutputType
   ) {
@@ -142,6 +160,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     if captures == 1 || captures % 60 == 0 {
       logLine("captured=\(captures) pts_ms=\(Int(sample.presentationTimeStamp.seconds*1000))")
     }
+    latest = buffer
     deliver(
       buffer,
       timestamp: sample.presentationTimeStamp.convertScale(1_000_000_000, method: .default).value)
@@ -149,6 +168,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
   func deliver(
     _ buffer: CVPixelBuffer, timestamp: Int64 = Int64(DispatchTime.now().uptimeNanoseconds)
   ) {
+    // A repeated picture can be newer than the capture time of the one after it. WebRTC drops time going backwards.
+    let timestamp = max(timestamp, latestTime + 1)
+    latestTime = timestamp
     source.capturer(
       capturer,
       didCapture: RTCVideoFrame(
