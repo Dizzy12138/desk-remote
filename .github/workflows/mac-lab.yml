@@ -1,0 +1,37 @@
+name: mac-lab
+on: { push: { branches: ['claude/practical-goodall-zra1b0'] } }
+permissions: { contents: read }
+jobs:
+  compile:
+    strategy: { fail-fast: false, matrix: { os: [macos-15, macos-26] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 3 }
+      - run: |
+          sysctl -n machdep.cpu.brand_string; F=Sources/DeskController/DeskControllerApp.swift; cp $F new.swift; git fetch -q origin main; git show origin/main:$F > old.swift
+          export DESK_RTC2=1
+          for x in $(ls -d /Applications/Xcode_*.app | xargs -n1 realpath | sort -u -V | tail -4); do
+            export DEVELOPER_DIR=$x/Contents/Developer; echo "== $(basename $x) $(swift --version 2>/dev/null | head -1)"
+            for v in old new; do cp $v.swift $F; b=.build/$(basename $x)
+              swift build -c release --product DeskController -Xswiftc -DDESK_RTC2 -Xswiftc -DDESK_RTC_LAB -Xswiftc -Xfrontend -Xswiftc -warn-long-function-bodies=300 --scratch-path $b > log 2>&1 && r=ok || r=FAILED
+              echo "== $v $r"; grep -E "DeskControllerApp.swift.*(took|error|reasonable)|error:" log | sort -u | sed 's@.*/@@' | cut -c1-220 | head -8
+            done; rm -rf .build
+          done; exit 0
+  package:
+    strategy: { fail-fast: false, matrix: { os: [macos-15, macos-26] } }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          DESK_RTC_LAB=1 bash scripts/package-rtc-mac.sh > log 2>&1 || { tail -40 log; exit 1; }
+          P=$(ls local/rtc2/package.*/Desk-Remote-2.0.0-Mac-Lab.pkg); echo "== built $(du -h $P)"
+          mkdir -p "/Applications/Desk Remote.app/Contents"; echo keep > "/Applications/Desk Remote.app/Contents/marker"
+          mkdir -p ~/Library/Application\ Support/DeskRemote; echo keep > ~/Library/Application\ Support/DeskRemote/agent.json
+          sudo installer -pkg $P -target / ; ls -d /Applications/Desk*; cat "/Applications/Desk Remote.app/Contents/marker"
+          codesign --verify --strict --deep "/Applications/Desk Remote Lab.app" && echo "== signature ok"
+          open -a "Desk Remote Lab"; sleep 12; pgrep -fl "Desk Remote Lab" && echo "== running"
+          cat ~/Library/Application\ Support/DeskRemote/agent.json; ls ~/Library/Application\ Support | grep Desk; ls ~/Library/LaunchAgents /Library/PrivilegedHelperTools 2>/dev/null
+          screencapture -x s.png && sips -Z 1100 -s format jpeg s.png --out s.jpg >/dev/null; echo "picture lab-${{ matrix.os }}: data:image/jpeg;base64,$(base64 -i s.jpg | tr -d '\n')"

@@ -297,99 +297,50 @@ private struct ControllerView: View {
     /// Short git commit stamped into Info.plist by scripts/build-mac.sh (absent in `swift run` builds).
     private static let buildCommit = Bundle.main.object(forInfoDictionaryKey: "DeskBuildCommit") as? String
 
+    // One long expression here exceeds the type checker's time limit on some Macs and Xcode versions. Keep each part
+    // small and put work into functions.
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            VStack(spacing: 12) {
-                if let update = model.updateStatus, ((update.updateAvailable && model.updateDownloadURL != nil) || update.forceUpdate) {
-                    updateBanner(update)
-                }
-                if hostMonitor.receiving, hostMonitor.monitorIssue == nil, let pending = hostMonitor.localDevice?.pendingSession {
-                    pendingConsentBanner(pending)
-                }
-                if let active = hostMonitor.localDevice?.activeSession {
-                    activeHostBanner(active)
-                }
-                if model.activeLease != nil {
-                    activeControllerToolbar
-                }
-                if let info = statusBanner {
-                    infoBanner(info)
-                }
-                if let error = model.monitorError {
-                    feedback("监控不可用 · \(error)", symbol: "wifi.exclamationmark")
-                }
-                if let error = hostMonitor.upgradeError {
-                    feedback(error, symbol: "exclamationmark.circle", dismiss: { hostMonitor.upgradeError = nil })
-                }
-                if let error = model.sessionError {
-                    feedback(error, symbol: "exclamationmark.circle", dismiss: { model.sessionError = nil })
-                    if model.directPathFailed {
-                        // Direct-only: explain why no peer-to-peer path was found instead of a generic error.
-                        NetworkCheckView(check: networkCheck, automatic: true)
-                            .padding(12)
-                            .background(Color.orange.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
-                    }
-                }
-                if let stage = model.connectionStage {
-                    HStack(spacing: 10) {
-                        ProgressView().controlSize(.small)
-                        Text(stage).font(.callout.weight(.medium))
-                        Spacer()
-                        if model.busy {
-                            Button("取消连接") { model.disconnect() }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                        }
-                    }
-                    .padding(12)
-                    .background(Self.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                    .accessibilityElement(children: .contain)
-                }
-                HStack(alignment: .top, spacing: 16) {
-                    devicePanel
-                    ScrollView {
-                        VStack(spacing: 14) {
-                            if !registering { directConnect }
-                            localPanel
-                        }
-                        .padding(1)
-                    }
-                    .frame(width: 326)
-                }
-            }
-            .padding(18)
+        windowWithTasks
+        .onChange(of: model.videoState) { _, state in
+            if state == .packet || state == .rendering, let id = model.activeDevice,
+               model.devices.contains(where: { $0.id == id }) { history.record(id) }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
-        .tint(Self.accent)
-        .overlay {
-            if dropTargeted && model.activeLease != nil {
-                RoundedRectangle(cornerRadius: 14)
-                    .strokeBorder(Self.accent, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
-                    .background(Self.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
-                    .overlay {
-                        Label("松开即可发送到远端（支持断点续传）", systemImage: "arrow.up.doc")
-                            .font(.title3.weight(.semibold))
-                            .foregroundStyle(Self.accent)
-                    }
-                    .padding(8)
-                    .allowsHitTesting(false)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            showLocalPassword = false
+            if panel == .password || panel == .assistance, !generating { panel = nil }
+        }
+        .task(id: showLocalPassword) {
+            guard showLocalPassword else { return }
+            do { try await Task.sleep(for: .seconds(20)) } catch { return }
+            showLocalPassword = false
+        }
+        .task(id: copied) {
+            guard copied != nil else { return }
+            do { try await Task.sleep(for: .seconds(3)) } catch { return }
+            copied = nil
+        }
+    }
+
+    private var windowWithTasks: some View {
+        windowWithDialogs
+        .task { await start() }
+        .task(id: model.settings) {
+            guard model.settings != nil else { return }
+            while !Task.isCancelled {
+                await model.refresh()
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }
-        .dropDestination(for: URL.self) { urls, _ in
-            guard model.activeLease != nil, model.activeCapabilities?.fileTransfer == true, !urls.isEmpty else {
-                model.sessionError = model.activeLease == nil ? "请先连接远端设备，再拖入文件发送。" : "当前会话没有可用的直连文件通道。"
-                return false
+        .onChange(of: model.settings, initial: true) { _, settings in settingsChanged(settings) }
+        .onChange(of: history) { _, value in
+            if let historyKey, let data = try? JSONEncoder().encode(value) {
+                UserDefaults.standard.set(data, forKey: historyKey)
             }
-            Task {
-                let sent = await model.sendFilesToRemote(urls)
-                if !sent.isEmpty { statusBanner = "已发送：\(sent.joined(separator: "、"))（SHA-256 已校验）。" }
-            }
-            return true
-        } isTargeted: { targeted in
-            dropTargeted = targeted
         }
+    }
+
+    private var windowWithDialogs: some View {
+        windowWithDrop
         .onOpenURL { url in
             Task { await handleIncomingURL(url) }
         }
@@ -414,113 +365,206 @@ private struct ControllerView: View {
         } message: { pending in
             Text(pending.message)
         }
-        .sheet(item: $panel, onDismiss: {
-            customPasswordInput = ""
-            connectingOnly = false
-            generatedPassword = nil
-            showLocalPassword = false
-            assistance = nil
-            passwordError = nil
-            Task { await hostMonitor.reload() }
-        }) { panel in
-            switch panel {
-            case .settings:
-                SettingsView(model: model, suggestedServer: hostMonitor.hostServer, bindByDefault: !connectingOnly && hostMonitor.hostServer == nil && hostMonitor.identityIssue == nil) { srv in
-                    hostMonitor.didBind(srv)
-                    Task {
-                        await hostMonitor.reload()
-                        await model.refresh()
-                    }
-                }
-            case .setup:
-                HostSetupView(suggestedServer: model.settings?.server ?? hostMonitor.hostServer) { srv in
-                    hostMonitor.didBind(srv)
-                    Task {
-                        await hostMonitor.reload()
-                        await model.checkUpdate(serverHint: srv)
-                    }
-                }
-            case .support: SupportView(model: model, monitor: hostMonitor)
-            case .password: passwordSheet
-            case .assistance: assistanceSheet
+        .sheet(item: $panel, onDismiss: panelClosed) { panel in content(of: panel) }
+    }
+
+    private var windowWithDrop: some View {
+        window
+        .overlay { dropHighlight }
+        .dropDestination(for: URL.self) { urls, _ in
+            sendDropped(urls)
+        } isTargeted: { targeted in
+            dropTargeted = targeted
+        }
+    }
+
+    private var window: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            VStack(spacing: 12) {
+                statusNotices
+                problemNotices
+                panes
+            }
+            .padding(18)
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+        .tint(Self.accent)
+    }
+
+    @ViewBuilder private var statusNotices: some View {
+        if let update = model.updateStatus, ((update.updateAvailable && model.updateDownloadURL != nil) || update.forceUpdate) {
+            updateBanner(update)
+        }
+        if hostMonitor.receiving, hostMonitor.monitorIssue == nil, let pending = hostMonitor.localDevice?.pendingSession {
+            pendingConsentBanner(pending)
+        }
+        if let active = hostMonitor.localDevice?.activeSession {
+            activeHostBanner(active)
+        }
+        if model.activeLease != nil {
+            activeControllerToolbar
+        }
+        if let info = statusBanner {
+            infoBanner(info)
+        }
+    }
+
+    @ViewBuilder private var problemNotices: some View {
+        if let error = model.monitorError {
+            feedback("监控不可用 · \(error)", symbol: "wifi.exclamationmark")
+        }
+        if let error = hostMonitor.upgradeError {
+            feedback(error, symbol: "exclamationmark.circle", dismiss: { hostMonitor.upgradeError = nil })
+        }
+        if let error = model.sessionError {
+            feedback(error, symbol: "exclamationmark.circle", dismiss: { model.sessionError = nil })
+            if model.directPathFailed {
+                // Direct-only: explain why no peer-to-peer path was found instead of a generic error.
+                NetworkCheckView(check: networkCheck, automatic: true)
+                    .padding(12)
+                    .background(Color.orange.opacity(0.05), in: RoundedRectangle(cornerRadius: 10))
             }
         }
-        .task {
-            let show = openWindow
-            hostMonitor.showRequest = { show(id: "main") }
-            hostMonitor.startPolling()
-            guard !checkedAutomaticRegistration else { return }
-            checkedAutomaticRegistration = true
-            await hostMonitor.reload()
-            if RTCBuild.lab, model.settings == nil, hostMonitor.identityIssue == nil,
-               hostMonitor.hostServer == nil, panel == nil {
-                panel = .settings
-                return
+        if let stage = model.connectionStage {
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(stage).font(.callout.weight(.medium))
+                Spacer()
+                if model.busy {
+                    Button("取消连接") { model.disconnect() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
             }
-            if let deploymentProfile, hostMonitor.identityIssue == nil {
-                await registerLocalDevice(deploymentProfile)
-                return
+            .padding(12)
+            .background(Self.accent.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+            .accessibilityElement(children: .contain)
+        }
+    }
+
+    private var panes: some View {
+        HStack(alignment: .top, spacing: 16) {
+            devicePanel
+            ScrollView {
+                VStack(spacing: 14) {
+                    if !registering { directConnect }
+                    localPanel
+                }
+                .padding(1)
             }
-            if hostMonitor.identityIssue == nil, hostMonitor.hostServer == nil, hostMonitor.localDevice == nil,
-               let managedLink = DeskManagedPolicy.current().enrollmentLink,
-               managedLink.mode != .controller {
-                registering = true
-                do {
-                    _ = try await HostAgentClient.enrollManaged()
-                    hostMonitor.didBind(managedLink.server)
+            .frame(width: 326)
+        }
+    }
+
+    @ViewBuilder private var dropHighlight: some View {
+        if dropTargeted && model.activeLease != nil {
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(Self.accent, style: StrokeStyle(lineWidth: 3, dash: [8, 6]))
+                .background(Self.accent.opacity(0.06), in: RoundedRectangle(cornerRadius: 14))
+                .overlay {
+                    Label("松开即可发送到远端（支持断点续传）", systemImage: "arrow.up.doc")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(Self.accent)
+                }
+                .padding(8)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder private func content(of panel: Panel) -> some View {
+        switch panel {
+        case .settings:
+            SettingsView(model: model, suggestedServer: hostMonitor.hostServer, bindByDefault: !connectingOnly && hostMonitor.hostServer == nil && hostMonitor.identityIssue == nil) { srv in
+                hostMonitor.didBind(srv)
+                Task {
                     await hostMonitor.reload()
-                } catch { model.sessionError = error.localizedDescription }
-                registering = false
+                    await model.refresh()
+                }
             }
-            await model.checkUpdate(serverHint: hostMonitor.hostServer)
-            if let profile = Bundle.main.url(forResource: "controller-enrollment", withExtension: "json") {
-                await model.installControllerProfile(profile)
-                return
+        case .setup:
+            HostSetupView(suggestedServer: model.settings?.server ?? hostMonitor.hostServer) { srv in
+                hostMonitor.didBind(srv)
+                Task {
+                    await hostMonitor.reload()
+                    await model.checkUpdate(serverHint: srv)
+                }
             }
-            if HostDeployment.presetServer != nil, HostDeployment.enrollOnLaunch,
-               hostMonitor.identityIssue == nil, hostMonitor.hostServer == nil, hostMonitor.localDevice == nil,
-               UserDefaults.standard.string(forKey: HostDeployment.completedServerKey) != HostDeployment.initialServer(suggested: model.settings?.server),
-               panel == nil {
-                panel = .setup
-            }
+        case .support: SupportView(model: model, monitor: hostMonitor)
+        case .password: passwordSheet
+        case .assistance: assistanceSheet
         }
-        .task(id: model.settings) {
-            guard model.settings != nil else { return }
-            while !Task.isCancelled {
-                await model.refresh()
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-            }
+    }
+
+    private func sendDropped(_ urls: [URL]) -> Bool {
+        guard model.activeLease != nil, model.activeCapabilities?.fileTransfer == true, !urls.isEmpty else {
+            model.sessionError = model.activeLease == nil ? "请先连接远端设备，再拖入文件发送。" : "当前会话没有可用的直连文件通道。"
+            return false
         }
-        .onChange(of: model.settings, initial: true) { _, settings in
-            directPassword = ""
-            search = ""
-            if settings == nil { directCode = "" }
-            history = historyKey.flatMap { UserDefaults.standard.data(forKey: $0) }
-                .flatMap { try? JSONDecoder().decode(DeskDeviceHistory.self, from: $0) } ?? DeskDeviceHistory()
+        Task {
+            let sent = await model.sendFilesToRemote(urls)
+            if !sent.isEmpty { statusBanner = "已发送：\(sent.joined(separator: "、"))（SHA-256 已校验）。" }
         }
-        .onChange(of: history) { _, value in
-            if let historyKey, let data = try? JSONEncoder().encode(value) {
-                UserDefaults.standard.set(data, forKey: historyKey)
-            }
+        return true
+    }
+
+    private func panelClosed() {
+        customPasswordInput = ""
+        connectingOnly = false
+        generatedPassword = nil
+        showLocalPassword = false
+        assistance = nil
+        passwordError = nil
+        Task { await hostMonitor.reload() }
+    }
+
+    private func start() async {
+        let show = openWindow
+        hostMonitor.showRequest = { show(id: "main") }
+        hostMonitor.startPolling()
+        guard !checkedAutomaticRegistration else { return }
+        checkedAutomaticRegistration = true
+        await hostMonitor.reload()
+        if RTCBuild.lab, model.settings == nil, hostMonitor.identityIssue == nil,
+           hostMonitor.hostServer == nil, panel == nil {
+            panel = .settings
+            return
         }
-        .onChange(of: model.videoState) { _, state in
-            if state == .packet || state == .rendering, let id = model.activeDevice,
-               model.devices.contains(where: { $0.id == id }) { history.record(id) }
+        if let deploymentProfile, hostMonitor.identityIssue == nil {
+            await registerLocalDevice(deploymentProfile)
+            return
         }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
-            showLocalPassword = false
-            if panel == .password || panel == .assistance, !generating { panel = nil }
+        if hostMonitor.identityIssue == nil, hostMonitor.hostServer == nil, hostMonitor.localDevice == nil,
+           let managedLink = DeskManagedPolicy.current().enrollmentLink,
+           managedLink.mode != .controller {
+            registering = true
+            do {
+                _ = try await HostAgentClient.enrollManaged()
+                hostMonitor.didBind(managedLink.server)
+                await hostMonitor.reload()
+            } catch { model.sessionError = error.localizedDescription }
+            registering = false
         }
-        .task(id: showLocalPassword) {
-            guard showLocalPassword else { return }
-            do { try await Task.sleep(for: .seconds(20)) } catch { return }
-            showLocalPassword = false
+        await model.checkUpdate(serverHint: hostMonitor.hostServer)
+        if let profile = Bundle.main.url(forResource: "controller-enrollment", withExtension: "json") {
+            await model.installControllerProfile(profile)
+            return
         }
-        .task(id: copied) {
-            guard copied != nil else { return }
-            do { try await Task.sleep(for: .seconds(3)) } catch { return }
-            copied = nil
+        if HostDeployment.presetServer != nil, HostDeployment.enrollOnLaunch,
+           hostMonitor.identityIssue == nil, hostMonitor.hostServer == nil, hostMonitor.localDevice == nil,
+           UserDefaults.standard.string(forKey: HostDeployment.completedServerKey) != HostDeployment.initialServer(suggested: model.settings?.server),
+           panel == nil {
+            panel = .setup
         }
+    }
+
+    private func settingsChanged(_ settings: ControllerSettings?) {
+        directPassword = ""
+        search = ""
+        if settings == nil { directCode = "" }
+        history = historyKey.flatMap { UserDefaults.standard.data(forKey: $0) }
+            .flatMap { try? JSONDecoder().decode(DeskDeviceHistory.self, from: $0) } ?? DeskDeviceHistory()
     }
 
     private var historyKey: String? {
