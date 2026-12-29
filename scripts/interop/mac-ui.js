@@ -11,17 +11,21 @@ function run([action, name, title, text]) {
   const get = work => { try { return work() ?? ''; } catch { return ''; } };
   const label = e => [get(() => e.name()), get(() => e.description()), get(() => e.value()),
     get(() => e.attributes.byName('AXPlaceholderValue').value())].map(String);
+  // System Events hands elements back addressed by process name. Two processes with the same name then both
+  // mean the first one, so address elements by position under a process that is addressed by its id.
+  const list = elements => Array.from({ length: get(() => elements.length) || 0 }, (_, i) => elements.at(i));
   const all = process => {
     const found = [];
     const walk = (element, depth) => {
       found.push(element);
-      if (depth < 25) for (const child of get(() => element.uiElements()) || []) walk(child, depth + 1);
+      if (depth < 25) for (const child of list(element.uiElements)) walk(child, depth + 1);
     };
-    for (const window of get(() => process.windows()) || []) walk(window, 0);
+    for (const window of list(process.windows)) walk(window, 0);
     return found;
   };
   // Both ends of a connection on one computer have the same name.
-  const named = () => get(() => events.processes.whose({ name })()) || [];
+  const named = () => (get(() => events.processes.whose({ name }).unixId()) || [])
+    .map(unixId => events.processes.whose({ unixId }).at(0));
   if (action === 'text') {
     return named().flatMap(all).map(e => `${get(() => e.role())} ${label(e).filter(Boolean).join(' | ')}`).join('\n');
   }
@@ -46,9 +50,9 @@ function run([action, name, title, text]) {
         return 'ok';
       }
       if (action === 'menu') {
-        for (const bar of get(() => process.menuBars()) || []) {
-          for (const icon of get(() => bar.menuBarItems()) || []) {
-            const item = (get(() => icon.menus[0].menuItems()) || []).find(e => String(get(() => e.name())).includes(title));
+        for (const bar of list(process.menuBars)) {
+          for (const icon of list(bar.menuBarItems)) {
+            const item = list(icon.menus.at(0).menuItems).find(e => String(get(() => e.name())).includes(title));
             // Opening the menu blocks until it closes, so choose the entry directly.
             if (item) { item.actions.byName('AXPress').perform(); return 'ok'; }
           }

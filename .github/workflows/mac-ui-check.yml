@@ -1,0 +1,31 @@
+name: mac-ui-check
+on: push
+jobs:
+  check:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          mkdir -p t && cat > t/Twin.swift <<'S'
+          import AppKit
+          let app = NSApplication.shared
+          let shown = CommandLine.arguments[1] == "window"
+          app.setActivationPolicy(shown ? .regular : .accessory)
+          let item = NSStatusBar.system.statusItem(withLength: 30)
+          let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 400, height: 300), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+          window.title = "Twin window"
+          if shown { window.makeKeyAndOrderFront(nil) } else { let m = NSMenu(); m.addItem(withTitle: "Twin entry", action: nil, keyEquivalent: ""); item.menu = m }
+          app.run()
+          S
+          swiftc t/Twin.swift -o t/Twin
+          for order in "plain window" "window plain"; do
+            for kind in $order; do t/Twin $kind & sleep 3; done
+            for ui in ui-old mac-ui; do
+              echo "== $order / $ui: $(osascript -l JavaScript scripts/interop/$ui.js text Twin | grep -c 'AXWindow Twin window') window(s) seen"
+            done
+            time osascript -l JavaScript scripts/interop/mac-ui.js menu Twin 'Twin entry' || echo "menu failed"
+            time osascript -l JavaScript scripts/interop/mac-ui.js press Twin 'close button' || echo "press failed"
+            echo "after closing: $(osascript -l JavaScript scripts/interop/mac-ui.js text Twin | grep -c 'AXWindow Twin window')"
+            killall Twin; sleep 2
+          done
