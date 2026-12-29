@@ -160,7 +160,7 @@ try {
   await serveHost(drawn, origin, other, lease);
   await drawn.waitForFunction(() => window.peer.iceConnectionState === 'connected' || window.peer.iceConnectionState === 'completed', null, { timeout: 40_000 });
   console.log(`app viewer: connected ${Date.now() - clicked} ms after automation began`);
-  await drawn.evaluate(() => { window.received = []; window.allow(); });
+  await drawn.evaluate(() => { window.received = []; return window.allow(); });
   await sleep(1500);
   const screen = join(output, 'app-viewer.jpg');
   await powershell('-File', ui, '-Action', 'Picture', '-Path', screen);

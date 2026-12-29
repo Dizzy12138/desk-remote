@@ -22,8 +22,13 @@ export async function serveHost(page, base, host, lease) {
     input.binaryType = 'arraybuffer';
     window.received = [];
     const send = kind => input.send(new TextEncoder().encode(JSON.stringify({ kind, x: 0, y: 0, code: 0, flags: 0, delta: 0 })));
-    window.allow = () => send('allowed');
-    input.onopen = () => send('viewOnly');
+    // The channel opens a moment after the network path connects.
+    const opened = new Promise((resolve, reject) => {
+      input.onopen = () => { send('viewOnly'); resolve(); };
+      setTimeout(() => reject(new Error('the input channel did not open')), 60_000);
+    });
+    opened.catch(() => {});
+    window.allow = () => opened.then(() => send('allowed'));
     input.onmessage = ({ data }) => window.received.push(JSON.parse(new TextDecoder().decode(data)));
     let sequence = 0;
     setInterval(() => {

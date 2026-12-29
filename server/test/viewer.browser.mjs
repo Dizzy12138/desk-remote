@@ -73,7 +73,7 @@ try {
     await page.waitForTimeout(200);
     assert.ok((await kinds(mac)).every(item => item.kind === 'quality' || item.kind === 'reset'), 'view-only sends no input');
 
-    await mac.evaluate(() => { window.received = []; window.allow(); });
+    await mac.evaluate(() => { window.received = []; return window.allow(); });
     await page.waitForFunction(() => document.getElementById('viewer-control').textContent === '可控制');
     await press();
     await mac.waitForFunction(() => window.received.some(item => item.kind === 'up'));
