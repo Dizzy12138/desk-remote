@@ -67,8 +67,21 @@ jobs:
         run: |
           scripts/package-rtc-mac.sh
           scripts/verify-rtc-mac.sh local/rtc2/package.*/Desk-Remote-2.0.0-Mac-Preview.pkg
-      - name: Build the package for the test environment
-        run: DESK_RTC_LAB=1 scripts/package-rtc-mac.sh
+      - name: Build the package for the test environment and open it next to an installed Desk Remote
+        run: |
+          DESK_RTC_LAB=1 scripts/package-rtc-mac.sh
+          regular="/Applications/Desk Remote.app/Contents"
+          identity="$HOME/Library/Application Support/DeskRemote/agent.json"
+          mkdir -p "$regular" "$(dirname "$identity")"
+          echo keep | tee "$regular/marker" > "$identity"
+          sudo installer -pkg local/rtc2/package.*/Desk-Remote-2.0.0-Mac-Lab.pkg -target /
+          open "/Applications/Desk Remote Lab.app"
+          sleep 10
+          pgrep -f 'Desk Remote Lab.app/Contents/MacOS/DeskController'
+          test "$(cat "$regular/marker" "$identity" | sort -u)" = keep
+          screencapture -x lab.png
+          sips -Z 1100 -s format jpeg lab.png --out lab.jpg > /dev/null
+          echo "picture lab (1100 px wide): data:image/jpeg;base64,$(base64 -i lab.jpg | tr -d '\n')"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-rtc-package
