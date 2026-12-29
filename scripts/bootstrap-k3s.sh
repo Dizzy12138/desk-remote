@@ -55,6 +55,7 @@ usage() {
   --dry-run                     仅渲染配置并输出将要执行的步骤，不改动宿主机或集群
 
 透传给 render-k3s-config.mjs 的参数:
+  --rtc-stun <stun:主机:端口,…>  2.0 视频直连使用的 STUN（自带的 desk-stun 只服务 1.x 组网）
   --mesh-domain / --stun-domain / --extra-stun / --base-domain / --replicas / --image
   --icp / --psb / --mail-from / --mail-webhook-url / --mail-webhook-token
   --s3-endpoint / --s3-uri / --s3-access-key / --s3-secret-key / --backup-age-recipient
@@ -129,7 +130,7 @@ while [[ $# -gt 0 ]]; do
       RENDER_ARGS+=("$1")
       shift
       ;;
-    --image|--mesh-domain|--stun-domain|--extra-stun|--stun-ipv4|--derp-domain|--extra-derp|--https-port|--stun-port|--derp-ipv4|--base-domain|--replicas|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--backup-age-recipient|--allow-self-signup)
+    --image|--mesh-domain|--stun-domain|--extra-stun|--stun-ipv4|--rtc-stun|--derp-domain|--extra-derp|--https-port|--stun-port|--derp-ipv4|--base-domain|--replicas|--icp|--psb|--mail-from|--mail-webhook-url|--mail-webhook-token|--s3-endpoint|--s3-uri|--s3-access-key|--s3-secret-key|--backup-age-recipient|--allow-self-signup)
       RENDER_ARGS+=("$1" "$2")
       shift 2
       ;;

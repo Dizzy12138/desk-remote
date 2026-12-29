@@ -71,6 +71,7 @@ function parseArgs(argv) {
     backupAgeRecipient: '',
     headscaleApiKey: 'PENDING_HEADSCALE_BOOTSTRAP',
     allowSelfSignup: '',
+    rtcStun: null,
     output: '',
   };
 
@@ -117,6 +118,7 @@ function parseArgs(argv) {
       case '--headscale-api-key': opts.headscaleApiKey = next().trim(); break;
       case '--backup-age-recipient': opts.backupAgeRecipient = next().trim(); break;
       case '--allow-self-signup': opts.allowSelfSignup = next().trim(); break;
+      case '--rtc-stun': opts.rtcStun = next().trim(); break;
       case '--output': opts.output = next().trim(); break;
       case '--help':
       case '-h':
@@ -144,6 +146,7 @@ function printHelp() {
   --https-port <1..65535>       公网 HTTPS 映射端口（默认 443，支持非标公网 NAT 端口如 44205）
   --stun-port <-1|1..65535>     公网 UDP 端口，必须转发到节点 UDP 3478，-1 禁用 STUN
   --stun-ipv4 <ip>              可选指定主 STUN 节点公网 IPv4
+  --rtc-stun <stun:主机:端口,…>  2.0 视频直连使用的 STUN，最多 4 个，逗号分隔；填 "" 清除。与上面仅供 1.x 组网的 --stun-* 无关
   --base-domain <host>          组织专属子域根域名（例如 deskremote.cn -> <slug>.deskremote.cn）
   --replicas <N>                desk-api Pod 副本数（默认 cn=3, global=2）
   --image <repo:tag>            服务端镜像（默认 ${defaultImage}）
@@ -164,7 +167,7 @@ function printHelp() {
 环境变量（优先级：命令行参数 > 环境变量 > 已有 credentials.env；以下取值均会写入 credentials.env 并在重复执行时保留）:
   DESK_BASE_DOMAIN  DESK_ICP_NUMBER  DESK_PSB_NUMBER  DESK_MAIL_WEBHOOK_URL  DESK_MAIL_WEBHOOK_TOKEN
   DESK_S3_ENDPOINT  DESK_S3_URI  DESK_S3_ACCESS_KEY  DESK_S3_SECRET_KEY
-  DESK_BACKUP_AGE_RECIPIENT  DESK_IMAGE  DESK_ALLOW_SELF_SIGNUP  DESK_HEADSCALE_API_KEY
+  DESK_BACKUP_AGE_RECIPIENT  DESK_IMAGE  DESK_ALLOW_SELF_SIGNUP  DESK_HEADSCALE_API_KEY  DESK_STUN_URLS
   ${releaseKeys.join('  ')}`);
 }
 
@@ -299,6 +302,13 @@ function main() {
   if (!/^[a-zA-Z0-9][a-zA-Z0-9._:/@-]*$/.test(image)) throw new Error('服务端镜像引用格式不正确');
   const allowSelfSignup = (pick(opts.allowSelfSignup, 'DESK_ALLOW_SELF_SIGNUP', 'DESK_ALLOW_SELF_SIGNUP') || 'true').toLowerCase();
   if (!['true', 'false'].includes(allowSelfSignup)) throw new Error('--allow-self-signup 仅支持 true 或 false');
+
+  // STUN servers for 2.0 video. An explicitly empty value clears them; omitting it keeps the previous ones.
+  const rtcStun = String(opts.rtcStun ?? process.env.DESK_STUN_URLS ?? existing.get('DESK_STUN_URLS') ?? '')
+    .split(',').map(item => item.trim()).filter(Boolean);
+  if (rtcStun.length > 4 || !rtcStun.every(url => /^stun:[A-Za-z0-9.-]+(:\d{1,5})?$/.test(url))) {
+    throw new Error('--rtc-stun 需为最多 4 个以逗号分隔的 stun:主机:端口');
+  }
 
   // Explicitly empty variables remove a channel. Omitting a variable keeps
   // the previously deployed value, including on a Headscale key refresh.
@@ -549,6 +559,8 @@ spec:
               value: ${yamlQuote(publicOrigin)}
             - name: DESK_REDIS_PREFIX
               value: ${yamlQuote(`desk-${opts.region}`)}
+            - name: DESK_STUN_URLS
+              value: ${yamlQuote(rtcStun.join(','))}
 ---
 apiVersion: apps/v1
 kind: StatefulSet
@@ -667,6 +679,7 @@ patches:
     ['DESK_IMAGE', image],
     ['DESK_ALLOW_SELF_SIGNUP', allowSelfSignup],
     ...releaseSettings,
+    ['DESK_STUN_URLS', rtcStun.join(',')],
     ['DESK_BACKUP_AGE_RECIPIENT', backupAgeRecipient],
     ['DESK_BASE_DOMAIN', baseDomain],
     ['DESK_ICP_NUMBER', icp],

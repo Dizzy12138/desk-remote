@@ -27,6 +27,8 @@
 | UDP | `3478` | STUN 端口（辅助两端 P2P 打洞直连；集群内以 NodePort `3478` + `externalTrafficPolicy: Local` 暴露以保留客户端源 IP，引导脚本会把 k3s NodePort 范围调整为 `3478-32767`） |
 | TCP | 运维 SSH 端口 | 建议仅限企业办公网 / 堡垒机源 IP 访问 |
 
+> 上面的 UDP `3478` 只服务 1.x 组网。2.0 视频直连需另备 STUN（`deploy/rtc2/discovery.mjs` 或标准 STUN 服务），放行其 UDP 端口后，给引导脚本加 `--rtc-stun stun:主机:端口`。取值写入 `credentials.env`，重复执行时保留，传 `""` 清除，变更后 API 副本会自动滚动更新。
+
 > PostgreSQL（`5432`）、Redis（`6379`，启用 `requirepass` 密码）与 Headscale 管理接口均只在 k3s 集群内部 ClusterIP 暴露，**严禁映射公网端口**。Ingress 只对外发布 Headscale 客户端协调路径（`/ts2021`、`/key`、`/machine`、`/register`、`/noise`、`/health`、`/verify`、`/windows`、`/apple`），**不发布** Headscale 管理 REST API（`/api/*`）与 `/swagger`；`desk-api` 通过集群内地址 `http://desk-headscale:8080` 调用管理 API。命名空间默认拒绝所有入站流量（`NetworkPolicy`），并启用 Pod Security `baseline` 强制 / `restricted` 告警。
 
 ### 1.3 TLS 证书

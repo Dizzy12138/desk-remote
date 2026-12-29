@@ -19,7 +19,8 @@ if [[ ! -e "$file" ]]; then
   ln "$tmp" "$file"
 fi
 export LAB_ORIGIN="$origin" LAB_BIND="$bind"
-unset LAB_DB_PASSWORD LAB_ADMIN_KEY LAB_DATA_KEY
+# These come from the file only, so that the next start does not lose them. LAB_STUN_URLS is an optional line in it.
+unset LAB_DB_PASSWORD LAB_ADMIN_KEY LAB_DATA_KEY LAB_STUN_URLS
 compose=(docker compose -p desk-rtc2-lab -f compose.yaml --env-file "$file")
 if [[ ${LAB_TLS:-0} == 1 ]]; then
   [[ "$bind" == 127.0.0.1 ]]

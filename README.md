@@ -55,7 +55,7 @@ docker run -d --name desk-pg -e POSTGRES_USER=desk -e POSTGRES_PASSWORD=desk -e 
 | `DESK_WINDOWS_EXE_DOWNLOAD_URL` / `DESK_WINDOWS_MSI_DOWNLOAD_URL` | 单文件安装与企业安装各自的 HTTPS 更新地址，路径分别以 `.exe` 和 `.msi` 结尾 |
 | `DESK_WINDOWS_DOWNLOAD_URL` | 兼容未声明安装格式的旧客户端。新版仅在未配置专用地址且旧地址格式匹配时使用它 |
 | `DESK_SPARKLE_EDDSA_SIGNATURE` / `DESK_MACOS_DOWNLOAD_LENGTH` | 可选，Sparkle 更新包的 EdDSA 签名与字节长度 |
-| `DESK_STUN_URLS` | 可选，2.0 视频直连使用的自建 STUN，最多 4 个，逗号分隔，如 `stun:stun.example.cn:3478`。随会话下发给两端，与内置公共 STUN 并行尝试。内置的 `server/stun.mjs` 只服务旧版组网，不能用在这里，可使用 `deploy/rtc2/discovery.mjs` 或标准 STUN 服务。中国大陆部署建议配置 |
+| `DESK_STUN_URLS` | 可选，2.0 视频直连使用的自建 STUN，最多 4 个，逗号分隔，如 `stun:stun.example.cn:3478`。随会话下发给两端，与内置公共 STUN 并行尝试。内置的 `server/stun.mjs` 只服务旧版组网，不能用在这里，可使用 `deploy/rtc2/discovery.mjs` 或标准 STUN 服务。中国大陆部署建议配置。k3s 用 `--rtc-stun` 设置 |
 | `REDIS_URL` / `DESK_REDIS_PREFIX` | 可选，多 Pod 部署时的 Redis 连接串与键前缀（用于跨实例 SSE 实时推送、全集群限流与短缓存；未设置时自动回退进程内内存总线） |
 | `DESK_HEADSCALE_SHARDS` | 可选，多 Headscale 分片 JSON 映射（例如 `'{"default":{"url":"https://mesh1...","apiKey":"..."},"vip":{...}}'`）；单分片部署可继续用 `DESK_HEADSCALE_URL` + `DESK_HEADSCALE_API_KEY` |
 | `DESK_POLICY_DEBOUNCE_MS` | Headscale 网络策略合并发布窗口（默认 `50` 毫秒，叠加 SHA-256 摘要去重，避免高并发会话重复写策略） |

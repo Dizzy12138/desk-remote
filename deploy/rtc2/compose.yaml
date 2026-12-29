@@ -27,6 +27,7 @@ services:
       DESK_DATA_KEY: ${LAB_DATA_KEY:?no lab data key}
       DESK_PUBLIC_URL: ${LAB_ORIGIN:?missing https origin}
       DESK_RTC_LAB: "1"
+      DESK_STUN_URLS: ${LAB_STUN_URLS:-}
       DESK_LOG_LEVEL: warn
       DESK_DEFAULT_ORG_NAME: Desk RTC 2.0 Lab
     ports:

@@ -15,6 +15,14 @@ docker compose -f discovery.yaml up -d --pull never
 
 客户端保留原有两个公共 STUN 地址，Lab 额外并行尝试独立地址。没有 TURN 回退。若代理接管 UDP 或双方 NAT 无法打洞，地址发现成功也不保证互联。
 
+## 下发给两端
+
+在 `~/.config/desk-rtc2-lab/secrets.env` 加一行，再重新运行 `start.sh`。协调服务会把地址随会话发给两端，最多 4 个，逗号分隔。
+
+```sh
+LAB_STUN_URLS=stun:desk2-test.dizzyma.com:44206
+```
+
 ## 验收
 
 Lab 在用户的 Application Support/DeskRemoteRTC2Lab 下按角色写入 rtc-controller.log 和 rtc-host.log，各保留最近 40 条。对照 session 短标签，检查双方 peer_sdp、local_mapping、peer_mapping、ice 和 input_ready。input_ready 只代表数据通道可用。单独在空白文档验证键鼠输入和释放。first_ms 从媒体进程开始计时，完整点击到首帧以 connect-timing.log 为准，另列人工确认时间。仅当 sample_ms 大于零时按 presented × 1000 / sample_ms 计算呈现 FPS，保留卡顿和零帧窗口。

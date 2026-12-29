@@ -361,3 +361,24 @@ test('K3s preserves, clears and validates desktop release settings, rolling the 
   assert.ok(!(await read('desk-secrets.yaml')).includes('DESK_WINDOWS_EXE_DOWNLOAD_URL'));
   assert.ok(!(await read('credentials.env')).includes('DESK_WINDOWS_EXE_DOWNLOAD_URL'));
 });
+
+test('K3s gives the 2.0 STUN servers to the API, keeps them on a re-run and clears them on request', async context => {
+  const dir = await mkdtemp(join(tmpdir(), 'desk-rtc-stun-'));
+  context.after(() => rm(dir, { recursive: true, force: true }));
+  const render = (...flags) => execFileAsync('bash', [join(repoRoot, 'scripts/bootstrap-k3s.sh'),
+    '--region', 'cn', '--domain', '203.0.113.10', '--config-dir', dir, '--dry-run', ...flags],
+  { env: { PATH: process.env.PATH, HOME: dir } });
+  const value = async () => (await readFile(join(dir, 'patch-live.yaml'), 'utf8')).match(/name: DESK_STUN_URLS\n\s+value: "(.*)"/)[1];
+  await render();
+  assert.equal(await value(), '');
+  await render('--rtc-stun', 'stun:a.example.cn:44206, stun:b.example.cn');
+  assert.equal(await value(), 'stun:a.example.cn:44206,stun:b.example.cn');
+  await render();
+  assert.equal(await value(), 'stun:a.example.cn:44206,stun:b.example.cn');
+  await assert.rejects(render('--rtc-stun', 'turn:a.example.cn:3478'), /stun:主机:端口/);
+  assert.equal(await value(), 'stun:a.example.cn:44206,stun:b.example.cn');
+  await render('--rtc-stun', '');
+  assert.equal(await value(), '');
+  await render();
+  assert.equal(await value(), '');
+});
