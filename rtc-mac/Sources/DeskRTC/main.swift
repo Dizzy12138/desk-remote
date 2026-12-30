@@ -56,7 +56,7 @@ if args[1] == "pattern" {
 }
 RTCInitializeSSL()
 // Must come before the first socket.
-if ProcessInfo.processInfo.environment["DESK_HOLD"] != "0", desk_egress_install("/WebRTC") == 0 {
+if desk_egress_install("/WebRTC") == 0 {
   logLine("egress_unavailable")
 }
 if loop || ProcessInfo.processInfo.environment["DESK_RTC_LOG"] == "1" {

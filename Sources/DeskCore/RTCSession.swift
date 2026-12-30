@@ -88,7 +88,7 @@ public actor RTCSession {
     }
     /// Counts the media process reports while it is not connected. Only known names with plain numbers are kept.
     struct PathFacts {
-        static let names = ["varies", "inside", "stun_errors", "sent", "seen", "answered"]
+        static let names = ["held", "refused", "opened", "shortened", "heard", "waiting", "varies", "inside", "stun_errors", "sent", "seen", "answered"]
         private(set) var values = [String: Int]()
         mutating func read(_ line: String) {
             guard line.hasPrefix("path ") else { return }

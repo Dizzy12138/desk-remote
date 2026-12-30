@@ -30,9 +30,16 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
   var verified = false
   var path = PathReport()
   var stunErrors = 0
+  // The answering side opens its own routers towards the other side before it tells where it is. See egress.h.
+  let hops: Int
+  var known = false
+  var kept = [Signal]()
   init(factory: RTCPeerConnectionFactory, display: Display?, local: Bool) {
     self.factory = factory
     self.display = display
+    // 0 turns it off: only the comparison between two networks in CI does that.
+    let asked = Int(ProcessInfo.processInfo.environment["DESK_OPEN_HOPS"] ?? "") ?? 5
+    hops = display != nil && !local && (0...64).contains(asked) ? asked : 0
     super.init()
     let cfg = RTCConfiguration()
     cfg.sdpSemantics = .unifiedPlan
@@ -109,6 +116,7 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
   func receive(_ signal: Signal) {
     if signal.kind == "ice" {
       guard Direct.accepts(signal.value) else { fail("unexpected candidate") }
+      open(signal.value)
       let c = RTCIceCandidate(sdp: signal.value, sdpMLineIndex: 0, sdpMid: "0")
       if ready { add(c) } else if pending.count < 128 { pending.append(c) }
       return
@@ -138,6 +146,22 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
       }
     }
   }
+  // Before WebRTC hears of the address, so that nothing it sends there can be first.
+  func open(_ candidate: String) {
+    let f = candidate.split(separator: " ").map(String.init)
+    guard hops > 0, f.count >= 6, !PathReport.isPrivate(f[4]), let port = Int32(f[5]),
+      desk_egress_open(f[4], port, Int32(hops)) == 1
+    else { return }
+    known = true
+    tell()
+  }
+  func tell() {
+    guard !kept.isEmpty else { return }
+    // The other side starts sending when it gets these. Not hearing it within a second means it is an older one.
+    desk_egress_within(Int32(ProcessInfo.processInfo.environment["DESK_OPEN_WAIT_MS"] ?? "") ?? 1000)
+    kept.forEach(send)
+    kept.removeAll()
+  }
   func add(_ candidate: RTCIceCandidate) {
     pc.add(candidate) { if $0 != nil { logLine("ice_rejected") } }
   }
@@ -163,7 +187,8 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
       }
     }
     logLine(
-      "path held=\(desk_egress_bound()) refused=\(desk_egress_refused()) varies=\(path.varies ? 1 : 0) inside=\(path.inside ? 1 : 0) stun_errors=\(stunErrors) "
+      "path held=\(desk_egress_bound()) refused=\(desk_egress_refused()) opened=\(desk_egress_opened()) "
+        + "shortened=\(desk_egress_shortened()) heard=\(desk_egress_heard()) waiting=\(desk_egress_waiting()) varies=\(path.varies ? 1 : 0) inside=\(path.inside ? 1 : 0) stun_errors=\(stunErrors) "
         + "sent=\(sum("requestsSent")) seen=\(sum("requestsReceived")) answered=\(sum("responsesReceived"))")
   }
   func stats(_ report: RTCStatisticsReport) {
@@ -209,9 +234,19 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
   }
   func peerConnection(_ p: RTCPeerConnection, didGenerate c: RTCIceCandidate) {
     if Direct.accepts(c.sdp) {
-      DispatchQueue.main.async {
-        self.path.add(c.sdp)
-        self.send(Signal(kind: "ice", value: c.sdp))
+      DispatchQueue.main.async { [self] in
+        path.add(c.sdp)
+        let signal = Signal(kind: "ice", value: c.sdp)
+        let f = c.sdp.split(separator: " ")
+        // An address in the same network is needed at once, and nothing stands between the two there.
+        guard hops > 0, f.count >= 8, f[7] != "host" else { return send(signal) }
+        kept.append(signal)
+        if known {
+          tell()
+        } else if kept.count == 1 {
+          // The other side has no public address at all, or is slow to find it.
+          DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { self.tell() }
+        }
       }
     }
   }

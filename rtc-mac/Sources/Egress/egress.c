@@ -9,13 +9,102 @@
 #include <mach/mach.h>
 #include <net/if.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 static atomic_int bound, refused;
+
+// Opening the way. See egress.h.
+enum { TARGETS = 8, SOCKETS = 32, PAUSE_MS = 3000 };
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int waiting, opened, shortened, heard;
+static struct { in_addr_t ip; in_port_t port; int open; } targets[TARGETS];
+static struct { int fd; in_port_t port; } sockets[SOCKETS];
+static int target_count, socket_count, reach = 5;
+static int64_t limit;
+
+static int64_t now_ms(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+// With the lock held. One datagram that ends a few routers away.
+static ssize_t near(int fd, const void *data, size_t size, int flags, const struct sockaddr *to, socklen_t length) {
+  int old = 64, saved;
+  socklen_t n = sizeof old;
+  getsockopt(fd, IPPROTO_IP, IP_TTL, &old, &n);
+  setsockopt(fd, IPPROTO_IP, IP_TTL, &reach, sizeof reach);
+  ssize_t result = sendto(fd, data, size, flags, to, length);
+  saved = errno;
+  setsockopt(fd, IPPROTO_IP, IP_TTL, &old, sizeof old);
+  errno = saved;
+  return result;
+}
+
+// With the lock held.
+static void let_go(int i) {
+  if (!targets[i].open) return;
+  targets[i].open = 0;
+  atomic_fetch_sub(&waiting, 1);
+}
+
+static ssize_t staged_sendto(int fd, const void *data, size_t size, int flags, const struct sockaddr *to,
+                             socklen_t length) {
+  if (!atomic_load(&waiting) || !to || to->sa_family != AF_INET || length < sizeof(struct sockaddr_in))
+    return sendto(fd, data, size, flags, to, length);
+  in_addr_t ip = ((const struct sockaddr_in *)to)->sin_addr.s_addr;
+  pthread_mutex_lock(&lock);
+  int held = 0;
+  if (now_ms() >= limit)
+    for (int i = 0; i < target_count; i++) let_go(i);
+  for (int i = 0; i < target_count; i++) held |= targets[i].open && targets[i].ip == ip;
+  ssize_t result = held ? near(fd, data, size, flags, to, length) : sendto(fd, data, size, flags, to, length);
+  if (held) atomic_fetch_add(&shortened, 1);
+  int saved = errno;
+  pthread_mutex_unlock(&lock);
+  errno = saved;
+  return result;
+}
+
+static ssize_t noticed_recvmsg(int fd, struct msghdr *message, int flags) {
+  ssize_t result = recvmsg(fd, message, flags);
+  if (result <= 0 || !atomic_load(&waiting) || !message || !message->msg_name ||
+      message->msg_namelen < sizeof(struct sockaddr_in) ||
+      ((const struct sockaddr *)message->msg_name)->sa_family != AF_INET)
+    return result;
+  in_addr_t ip = ((const struct sockaddr_in *)message->msg_name)->sin_addr.s_addr;
+  int saved = errno;
+  pthread_mutex_lock(&lock);
+  for (int i = 0; i < target_count; i++)
+    if (targets[i].open && targets[i].ip == ip) {
+      let_go(i);
+      atomic_fetch_add(&heard, 1);
+    }
+  pthread_mutex_unlock(&lock);
+  errno = saved;
+  return result;
+}
+
+// With the lock held. A STUN indication: routers see ordinary traffic, and nobody has to answer it.
+static void open_way(int s, int t) {
+  struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = targets[t].port}, mine = {0};
+  to.sin_addr.s_addr = targets[t].ip;
+  socklen_t size = sizeof mine;
+  if (getsockname(sockets[s].fd, (struct sockaddr *)&mine, &size) != 0 || mine.sin_family != AF_INET ||
+      mine.sin_port != sockets[s].port)
+    return;  // closed, or the number now belongs to something else
+  unsigned char packet[20] = {0x00, 0x11, 0x00, 0x00, 0x21, 0x12, 0xA4, 0x42};
+  arc4random_buf(packet + 8, 12);
+  for (int i = 0; i < 2; i++)
+    if (near(sockets[s].fd, packet, sizeof packet, 0, (struct sockaddr *)&to, sizeof to) > 0)
+      atomic_fetch_add(&opened, 1);
+}
 
 // Finds the interface that owns an address. Returns its index, or 0.
 static unsigned owner(const struct sockaddr *address, unsigned *flags) {
@@ -50,6 +139,18 @@ static int scoped_bind(int fd, const struct sockaddr *address, socklen_t length)
       int set = v4 ? setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index)
                    : setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &index, sizeof index);
       atomic_fetch_add(set == 0 ? &bound : &refused, 1);
+      if (v4) {
+        pthread_mutex_lock(&lock);
+        struct sockaddr_in mine = {0};
+        socklen_t n = sizeof mine;
+        if (socket_count < SOCKETS && getsockname(fd, (struct sockaddr *)&mine, &n) == 0) {
+          sockets[socket_count].fd = fd;
+          sockets[socket_count++].port = mine.sin_port;
+          for (int t = 0; t < target_count; t++)
+            if (targets[t].open) open_way(socket_count - 1, t);
+        }
+        pthread_mutex_unlock(&lock);
+      }
     }
   }
   errno = saved;
@@ -86,12 +187,16 @@ static int patch(const struct mach_header_64 *header, intptr_t slide) {
       for (uint64_t n = 0; n < section->size / sizeof(void *); n++) {
         uint32_t symbol = indirect[section->reserved1 + n];
         if (symbol & (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS) || symbol >= symbols->nsyms) continue;
-        if (strcmp(names + table[symbol].n_un.n_strx, "_bind")) continue;
+        const char *name = names + table[symbol].n_un.n_strx;
+        void *mine = !strcmp(name, "_bind") ? (void *)scoped_bind
+            : !strcmp(name, "_sendto") ? (void *)staged_sendto
+            : !strcmp(name, "_recvmsg") ? (void *)noticed_recvmsg : NULL;
+        if (!mine) continue;
         vm_size_t page = (vm_size_t)getpagesize();
         vm_address_t start = (vm_address_t)&slots[n] & ~(page - 1);
         if (vm_protect(mach_task_self(), start, page, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS)
           continue;
-        slots[n] = (void *)scoped_bind;
+        slots[n] = mine;
         if (segment->flags & SG_READ_ONLY) vm_protect(mach_task_self(), start, page, 0, VM_PROT_READ);
         count++;
       }
@@ -111,6 +216,37 @@ int desk_egress_install(const char *image) {
   }
   return 0;
 }
+
+int desk_egress_open(const char *address, int port, int hops) {
+  struct in_addr ip;
+  if (inet_pton(AF_INET, address, &ip) != 1 || port < 1 || port > 65535 || hops < 1 || hops > 64) return 0;
+  pthread_mutex_lock(&lock);
+  int at = -1;
+  for (int i = 0; i < target_count; i++)
+    if (targets[i].ip == ip.s_addr && targets[i].port == htons(port)) at = i;
+  if (at < 0 && target_count < TARGETS) {
+    at = target_count++;
+    targets[at].ip = ip.s_addr;
+    targets[at].port = htons(port);
+    targets[at].open = 1;
+    reach = hops;
+    if (atomic_fetch_add(&waiting, 1) == 0) limit = now_ms() + PAUSE_MS;
+    for (int s = 0; s < socket_count; s++) open_way(s, at);
+  }
+  pthread_mutex_unlock(&lock);
+  return at >= 0;
+}
+
+void desk_egress_within(int ms) {
+  pthread_mutex_lock(&lock);
+  limit = now_ms() + ms;
+  pthread_mutex_unlock(&lock);
+}
+
+int desk_egress_opened(void) { return atomic_load(&opened); }
+int desk_egress_shortened(void) { return atomic_load(&shortened); }
+int desk_egress_heard(void) { return atomic_load(&heard); }
+int desk_egress_waiting(void) { return atomic_load(&waiting); }
 
 int desk_egress_bound(void) { return atomic_load(&bound); }
 int desk_egress_refused(void) { return atomic_load(&refused); }
