@@ -15,6 +15,11 @@ docker compose -f discovery.yaml up -d --pull never
 
 客户端保留原有两个公共 STUN 地址，Lab 额外并行尝试独立地址。没有 TURN 回退。若代理接管 UDP 或双方 NAT 无法打洞，地址发现成功也不保证互联。
 
+
+未直连时，日志末尾另有：`varies=1` 表示路由器对不同目标使用不同出口端口（对称 NAT），`inside=1` 表示只查到内网地址，`stun_errors` 是未回应的发现请求数，`sent`、`seen`、`answered` 依次是发出的连接检查、收到的对方检查和收到的回应。`varies` 需要至少两台 STUN 有回应才可靠。单独判断网络可在 Mac 上运行 `python3 scripts/nat-check.py`，无需管理员权限，也不改设置。
+
+macOS 上绑定物理网卡地址的 UDP 不会被代理的虚拟网卡路由带走，已在 macOS 15 和 26 上用网关式分段路由、替换默认路由（保留物理网卡的默认路由）两类方式核对。但代理的 DNS 可能把 STUN 域名解析成 198.18.x.x，此时该域名不可用，自建 STUN 建议同时下发数字地址。
+
 ## 下发给两端
 
 在 `~/.config/desk-rtc2-lab/secrets.env` 加一行，再重新运行 `start.sh`。协调服务会把地址随会话发给两端，最多 4 个，逗号分隔。

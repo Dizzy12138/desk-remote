@@ -1,4 +1,3 @@
-import Egress
 import Foundation
 import TransportPolicy
 import WebRTC
@@ -155,7 +154,7 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
       "ceiling=\(cap.bps) applied=\(sender.parameters.encodings.first?.maxBitrateBps?.intValue ?? -1)"
     )
   }
-  // Tells apart a proxy, a router and a firewall when the connection fails. The parent keeps the last one.
+  // Tells apart the router and a blocked path when the connection fails. The parent keeps the last one.
   func describePath(_ rows: [String: RTCStatistics]) {
     func sum(_ name: String) -> Int {
       rows.values.filter { $0.type == "candidate-pair" }.reduce(0) {
@@ -163,8 +162,7 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
       }
     }
     logLine(
-      "path held=\(desk_egress_bound()) refused=\(desk_egress_refused()) tunnel=\(desk_egress_tunnel()) "
-        + "varies=\(path.varies ? 1 : 0) inside=\(path.inside ? 1 : 0) stun_errors=\(stunErrors) "
+      "path varies=\(path.varies ? 1 : 0) inside=\(path.inside ? 1 : 0) stun_errors=\(stunErrors) "
         + "sent=\(sum("requestsSent")) seen=\(sum("requestsReceived")) answered=\(sum("responsesReceived"))")
   }
   func stats(_ report: RTCStatisticsReport) {

@@ -43,13 +43,13 @@ import Testing
     state.observe(kind: "offer", value: "", local: false)
     for local in [true, false] { state.observe(kind: "ice", value: udp, local: local) }
     var path = RTCSession.PathFacts()
-    path.read("ice=host/host tunnel=1")
+    path.read("ice=host/host varies=1")
     #expect(path.values.isEmpty)
     #expect(state.failure(connected: false, path: path).contains("手机热点"))
-    path.read("path held=0 tunnel=1 varies=0 sent=12 seen=0 address=192.0.2.1 answered=x")
-    #expect(path.summary == "held=0 tunnel=1 varies=0 sent=12 seen=0")
-    #expect(state.failure(connected: false, path: path).contains("TUN"))
-    path.read("path held=2 tunnel=1 varies=1")
+    path.read("path varies=0 inside=1 sent=12 seen=0 address=192.0.2.1 answered=x")
+    #expect(path.summary == "varies=0 inside=1 sent=12 seen=0")
+    #expect(state.failure(connected: false, path: path).contains("内网地址"))
+    path.read("path varies=1 inside=0")
     #expect(state.failure(connected: false, path: path).contains("出口端口"))
 }
 

@@ -1,5 +1,4 @@
 import AppKit
-import Egress
 import ScreenCaptureKit
 import WebRTC
 
@@ -55,8 +54,6 @@ if args[1] == "pattern" {
   app.run()
 }
 RTCInitializeSSL()
-// Must come before the first socket. Without it a proxy's virtual network card swallows the direct connection.
-if desk_egress_install("/WebRTC") == 0 { logLine("egress_unavailable") }
 if loop || ProcessInfo.processInfo.environment["DESK_RTC_LOG"] == "1" {
   RTCSetMinDebugLogLevel(args[1] == "loop" ? .warning : .info)
 }

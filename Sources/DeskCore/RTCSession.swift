@@ -88,7 +88,7 @@ public actor RTCSession {
     }
     /// Counts the media process reports while it is not connected. Only known names with plain numbers are kept.
     struct PathFacts {
-        static let names = ["held", "refused", "tunnel", "varies", "inside", "stun_errors", "sent", "seen", "answered"]
+        static let names = ["varies", "inside", "stun_errors", "sent", "seen", "answered"]
         private(set) var values = [String: Int]()
         mutating func read(_ line: String) {
             guard line.hasPrefix("path ") else { return }
@@ -105,8 +105,8 @@ public actor RTCSession {
             Self.names.compactMap { name in values[name].map { "\(name)=\($0)" } }.joined(separator: " ")
         }
         var advice: String? {
-            if values["tunnel"] == 1, values["held"] == 0 { return "本机流量仍经过代理或 VPN，请先关闭其虚拟网卡（TUN）模式。" }
             if values["varies"] == 1 { return "本机所在网络会不断更换出口端口，不利于直连，请换一个网络或尝试手机热点。" }
+            if values["inside"] == 1 { return "本机只查到内网地址，对方无法使用，请尝试手机热点。" }
             return nil
         }
     }
