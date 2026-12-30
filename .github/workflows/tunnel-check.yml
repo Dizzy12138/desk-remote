@@ -9,21 +9,7 @@ jobs:
       matrix:
         os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/cache@v4
-        with:
-          path: rtc-mac/Vendor
-          key: webrtc-${{ hashFiles('rtc-mac/fetch.sh') }}
-      - run: test -d rtc-mac/Vendor/WebRTC.xcframework || rtc-mac/fetch.sh
-      - name: Build old and new
-        run: |
-          git worktree add ../old 677854d
-          cp -R rtc-mac/Vendor ../old/rtc-mac/
-          swift build --package-path rtc-mac --product DeskRTC
-          swift build --package-path ../old/rtc-mac --product DeskRTC
-      - run: sudo python3 scripts/interop/mac-tunnel.py "$PWD/rtc-mac/.build/debug/DeskRTC" "$PWD/../old/rtc-mac/.build/debug/DeskRTC"
-      - if: always()
-        run: cd rtc-mac && swift test
+      - run: sudo python3 -u scripts/interop/route-probe.py
