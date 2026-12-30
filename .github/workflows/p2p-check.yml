@@ -48,7 +48,7 @@ jobs:
           scripts/interop/p2p/get.sh 2-view-${{ github.run_attempt }} x/2/remote 150 && cp x/2/remote/out.jsonl x/2/in.tmp && mv x/2/in.tmp x/2/in.jsonl
           for n in $(seq 60); do grep -q 'tunnel total' x/2/log.txt && break; sleep 1; done; cat x/2/log.txt; sudo pkill -f DeskRTC || true
   view:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 40
     permissions: { contents: read, actions: read }
     env: { GH_TOKEN: '${{ github.token }}' }
