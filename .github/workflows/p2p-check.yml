@@ -30,7 +30,7 @@ jobs:
       - if: always()
         run: |
           scripts/interop/p2p/get.sh plain-view-${{ github.run_attempt }} x/plain/remote 120 && cp x/plain/remote/out.jsonl x/plain/in.jsonl
-          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### plain'; grep -vE ' t_ms' x/plain/log.txt | cut -c1-300 | head -150; grep t_ms x/plain/log.txt | tail -3; cat x/plain/py.txt
+          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### plain'; grep -vE ' t_ms' x/plain/log.txt | cut -c1-300 | head -150; (grep t_ms x/plain/log.txt || true) | tail -3; cat x/plain/py.txt
       - uses: actions/upload-artifact@v4
         with: { name: 'plain-end-host-${{ github.run_attempt }}', path: 'x/plain/log.txt', retention-days: 1 }
       - run: scripts/interop/p2p/get.sh plain-end-view-${{ github.run_attempt }} x/plain/end 150
@@ -46,7 +46,7 @@ jobs:
       - if: always()
         run: |
           scripts/interop/p2p/get.sh firewall-view-${{ github.run_attempt }} x/firewall/remote 120 && cp x/firewall/remote/out.jsonl x/firewall/in.jsonl
-          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### firewall'; grep -vE ' t_ms' x/firewall/log.txt | cut -c1-300 | head -150; grep t_ms x/firewall/log.txt | tail -3; cat x/firewall/py.txt
+          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### firewall'; grep -vE ' t_ms' x/firewall/log.txt | cut -c1-300 | head -150; (grep t_ms x/firewall/log.txt || true) | tail -3; cat x/firewall/py.txt
       - uses: actions/upload-artifact@v4
         with: { name: 'firewall-end-host-${{ github.run_attempt }}', path: 'x/firewall/log.txt', retention-days: 1 }
       - run: scripts/interop/p2p/get.sh firewall-end-view-${{ github.run_attempt }} x/firewall/end 150
@@ -61,7 +61,7 @@ jobs:
       - if: always()
         run: |
           scripts/interop/p2p/get.sh tunnel-view-${{ github.run_attempt }} x/tunnel/remote 120 && cp x/tunnel/remote/out.jsonl x/tunnel/in.jsonl
-          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### tunnel'; grep -vE ' t_ms' x/tunnel/log.txt | cut -c1-300 | head -150; grep t_ms x/tunnel/log.txt | tail -3; cat x/tunnel/py.txt
+          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### tunnel'; grep -vE ' t_ms' x/tunnel/log.txt | cut -c1-300 | head -150; (grep t_ms x/tunnel/log.txt || true) | tail -3; cat x/tunnel/py.txt
       - uses: actions/upload-artifact@v4
         with: { name: 'tunnel-end-host-${{ github.run_attempt }}', path: 'x/tunnel/log.txt', retention-days: 1 }
       - run: scripts/interop/p2p/get.sh tunnel-end-view-${{ github.run_attempt }} x/tunnel/end 150
@@ -93,7 +93,7 @@ jobs:
         with: { name: 'plain-view-${{ github.run_attempt }}', path: 'x/plain/out.jsonl', retention-days: 1 }
       - if: always()
         run: |
-          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### plain'; grep -vE ' t_ms' x/plain/log.txt | cut -c1-300 | head -150; grep t_ms x/plain/log.txt | tail -3; cat x/plain/py.txt
+          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### plain'; grep -vE ' t_ms' x/plain/log.txt | cut -c1-300 | head -150; (grep t_ms x/plain/log.txt || true) | tail -3; cat x/plain/py.txt
       - uses: actions/upload-artifact@v4
         with: { name: 'plain-end-view-${{ github.run_attempt }}', path: 'x/plain/log.txt', retention-days: 1 }
       - run: scripts/interop/p2p/get.sh plain-end-host-${{ github.run_attempt }} x/plain/end 150
@@ -110,7 +110,7 @@ jobs:
         with: { name: 'firewall-view-${{ github.run_attempt }}', path: 'x/firewall/out.jsonl', retention-days: 1 }
       - if: always()
         run: |
-          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### firewall'; grep -vE ' t_ms' x/firewall/log.txt | cut -c1-300 | head -150; grep t_ms x/firewall/log.txt | tail -3; cat x/firewall/py.txt
+          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### firewall'; grep -vE ' t_ms' x/firewall/log.txt | cut -c1-300 | head -150; (grep t_ms x/firewall/log.txt || true) | tail -3; cat x/firewall/py.txt
       - uses: actions/upload-artifact@v4
         with: { name: 'firewall-end-view-${{ github.run_attempt }}', path: 'x/firewall/log.txt', retention-days: 1 }
       - run: scripts/interop/p2p/get.sh firewall-end-host-${{ github.run_attempt }} x/firewall/end 150
@@ -126,7 +126,7 @@ jobs:
         with: { name: 'tunnel-view-${{ github.run_attempt }}', path: 'x/tunnel/out.jsonl', retention-days: 1 }
       - if: always()
         run: |
-          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### tunnel'; grep -vE ' t_ms' x/tunnel/log.txt | cut -c1-300 | head -150; grep t_ms x/tunnel/log.txt | tail -3; cat x/tunnel/py.txt
+          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### tunnel'; grep -vE ' t_ms' x/tunnel/log.txt | cut -c1-300 | head -150; (grep t_ms x/tunnel/log.txt || true) | tail -3; cat x/tunnel/py.txt
       - uses: actions/upload-artifact@v4
         with: { name: 'tunnel-end-view-${{ github.run_attempt }}', path: 'x/tunnel/log.txt', retention-days: 1 }
       - run: scripts/interop/p2p/get.sh tunnel-end-host-${{ github.run_attempt }} x/tunnel/end 150
