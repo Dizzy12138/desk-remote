@@ -63,6 +63,8 @@ jobs:
           python3 -m unittest test_lab
       - name: Test the client and agent with the 2.0 transport
         run: DESK_RTC2=1 swift test -Xswiftc -DDESK_RTC2 --scratch-path .build/rtc-tests
+      - name: Test what only the test environment build contains
+        run: DESK_RTC2=1 swift test -Xswiftc -DDESK_RTC2 -Xswiftc -DDESK_RTC_LAB --scratch-path .build/lab-tests --filter 'labIsolation|rtc'
       - name: Build and inspect the universal test package
         run: |
           scripts/package-rtc-mac.sh
