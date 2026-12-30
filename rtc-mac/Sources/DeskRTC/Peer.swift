@@ -1,3 +1,4 @@
+import Egress
 import Foundation
 import TransportPolicy
 import WebRTC
@@ -162,7 +163,7 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
       }
     }
     logLine(
-      "path varies=\(path.varies ? 1 : 0) inside=\(path.inside ? 1 : 0) stun_errors=\(stunErrors) "
+      "path held=\(desk_egress_bound()) refused=\(desk_egress_refused()) varies=\(path.varies ? 1 : 0) inside=\(path.inside ? 1 : 0) stun_errors=\(stunErrors) "
         + "sent=\(sum("requestsSent")) seen=\(sum("requestsReceived")) answered=\(sum("responsesReceived"))")
   }
   func stats(_ report: RTCStatisticsReport) {

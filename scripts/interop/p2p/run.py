@@ -9,7 +9,7 @@ t0 = time.time()
 def sh(c):
     r = subprocess.run(c, shell=True, capture_output=True, text=True); return (r.stdout + r.stderr).strip()
 swallowed = []
-if mode == "tunnel":
+if mode != "plain":
     f = socket.socket(socket.PF_SYSTEM, socket.SOCK_DGRAM, 2)
     i = fcntl.ioctl(f, 0xC0644E03, struct.pack("<I96s", 0, b"com.apple.net.utun_control"))
     f.connect((struct.unpack("<I", i[:4])[0], 0)); name = f.getsockopt(2, 2, 32).rstrip(b"\0").decode()
@@ -20,9 +20,9 @@ if mode == "tunnel":
             if p[13] == 17: swallowed.append(socket.inet_ntoa(p[20:24]))
     threading.Thread(target=drain, daemon=True).start()
 def route(ip):
-    if mode == "tunnel": say(sh(f"route -n add -host {ip} 198.18.0.1"), sh(f"route -n get {ip} | grep interface"))
+    if mode != "plain": say(sh(f"route -n add -host {ip} 198.18.0.1"), sh(f"route -n get {ip} | grep interface"))
 for s in STUN: route(s.split(":")[0])
-env = {"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin", "DESK_STUN": ",".join("stun:" + s for s in STUN), "DESK_RTC_LOG": "1"}
+env = {"HOME": os.environ["HOME"], "PATH": "/usr/bin:/bin", "DESK_STUN": ",".join("stun:" + s for s in STUN), "DESK_RTC_LOG": "1", "DESK_HOLD": "0" if mode == "tunnel" else "1"}
 p = subprocess.Popen([program, "test-host" if role == "host" else "view", "150"], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 def out():
     for line in p.stdout:
@@ -44,4 +44,4 @@ while p.poll() is None:
             if "srflx" in s["value"]: route(s["value"].split()[4])
         p.stdin.write(line + "\n"); p.stdin.flush()
     done = len(lines); time.sleep(0.2)
-time.sleep(1); say("exit", p.returncode, "swallowed", len(swallowed)); open(f"{folder}/done", "w").write(str(p.returncode))
+time.sleep(1); say("exit", p.returncode, "swallowed", len(swallowed), {x: swallowed.count(x) for x in set(swallowed)}); open(f"{folder}/done", "w").write(str(p.returncode))
