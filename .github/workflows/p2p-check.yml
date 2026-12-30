@@ -1,0 +1,132 @@
+name: p2p-check
+on:
+  push:
+    branches: [claude/practical-goodall-zra1b0]
+jobs:
+  host:
+    runs-on: macos-15
+    timeout-minutes: 40
+    permissions: { contents: read, actions: read }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: rtc-mac/Vendor
+          key: webrtc-${{ hashFiles('rtc-mac/fetch.sh') }}
+      - run: test -d rtc-mac/Vendor/WebRTC.xcframework || rtc-mac/fetch.sh
+      - run: swift build --package-path rtc-mac --product DeskRTC && python3 scripts/nat-check.py
+      - run: mkdir -p x && date > x/ready
+      - uses: actions/upload-artifact@v4
+        with: { name: 'ready-host-${{ github.run_attempt }}', path: 'x/ready', retention-days: 1 }
+      - run: scripts/interop/p2p/get.sh ready-view-${{ github.run_attempt }} x/peer 1500
+      - name: 'plain'
+        run: |
+          mkdir -p x/plain
+          sudo -E python3 scripts/interop/p2p/run.py host plain x/plain "$PWD/rtc-mac/.build/debug/DeskRTC" > x/plain/py.txt 2>&1 &
+          sleep 3
+      - uses: actions/upload-artifact@v4
+        with: { name: 'plain-host-${{ github.run_attempt }}', path: 'x/plain/out.jsonl', retention-days: 1 }
+      - if: always()
+        run: |
+          scripts/interop/p2p/get.sh plain-view-${{ github.run_attempt }} x/plain/remote 120 && cp x/plain/remote/out.jsonl x/plain/in.jsonl
+          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### plain'; grep -vE ' t_ms' x/plain/log.txt | cut -c1-300 | head -150; grep t_ms x/plain/log.txt | tail -3; cat x/plain/py.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: 'plain-end-host-${{ github.run_attempt }}', path: 'x/plain/log.txt', retention-days: 1 }
+      - run: scripts/interop/p2p/get.sh plain-end-view-${{ github.run_attempt }} x/plain/end 150
+      - name: 'firewall'
+        run: |
+          mkdir -p x/firewall
+          fw=/usr/libexec/ApplicationFirewall/socketfilterfw
+          sudo $fw --setglobalstate on; sudo $fw --setallowsigned off; sudo $fw --setallowsignedapp off; sudo $fw --getglobalstate; sudo $fw --listapps | head -20
+          sudo -E python3 scripts/interop/p2p/run.py host firewall x/firewall "$PWD/rtc-mac/.build/debug/DeskRTC" > x/firewall/py.txt 2>&1 &
+          sleep 3
+      - uses: actions/upload-artifact@v4
+        with: { name: 'firewall-host-${{ github.run_attempt }}', path: 'x/firewall/out.jsonl', retention-days: 1 }
+      - if: always()
+        run: |
+          scripts/interop/p2p/get.sh firewall-view-${{ github.run_attempt }} x/firewall/remote 120 && cp x/firewall/remote/out.jsonl x/firewall/in.jsonl
+          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### firewall'; grep -vE ' t_ms' x/firewall/log.txt | cut -c1-300 | head -150; grep t_ms x/firewall/log.txt | tail -3; cat x/firewall/py.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: 'firewall-end-host-${{ github.run_attempt }}', path: 'x/firewall/log.txt', retention-days: 1 }
+      - run: scripts/interop/p2p/get.sh firewall-end-view-${{ github.run_attempt }} x/firewall/end 150
+      - name: 'tunnel'
+        run: |
+          mkdir -p x/tunnel
+          sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off
+          sudo -E python3 scripts/interop/p2p/run.py host tunnel x/tunnel "$PWD/rtc-mac/.build/debug/DeskRTC" > x/tunnel/py.txt 2>&1 &
+          sleep 3
+      - uses: actions/upload-artifact@v4
+        with: { name: 'tunnel-host-${{ github.run_attempt }}', path: 'x/tunnel/out.jsonl', retention-days: 1 }
+      - if: always()
+        run: |
+          scripts/interop/p2p/get.sh tunnel-view-${{ github.run_attempt }} x/tunnel/remote 120 && cp x/tunnel/remote/out.jsonl x/tunnel/in.jsonl
+          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### tunnel'; grep -vE ' t_ms' x/tunnel/log.txt | cut -c1-300 | head -150; grep t_ms x/tunnel/log.txt | tail -3; cat x/tunnel/py.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: 'tunnel-end-host-${{ github.run_attempt }}', path: 'x/tunnel/log.txt', retention-days: 1 }
+      - run: scripts/interop/p2p/get.sh tunnel-end-view-${{ github.run_attempt }} x/tunnel/end 150
+  view:
+    runs-on: macos-26
+    timeout-minutes: 40
+    permissions: { contents: read, actions: read }
+    env: { GH_TOKEN: '${{ github.token }}' }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: rtc-mac/Vendor
+          key: webrtc-${{ hashFiles('rtc-mac/fetch.sh') }}
+      - run: test -d rtc-mac/Vendor/WebRTC.xcframework || rtc-mac/fetch.sh
+      - run: swift build --package-path rtc-mac --product DeskRTC && python3 scripts/nat-check.py
+      - run: mkdir -p x && date > x/ready
+      - uses: actions/upload-artifact@v4
+        with: { name: 'ready-view-${{ github.run_attempt }}', path: 'x/ready', retention-days: 1 }
+      - run: scripts/interop/p2p/get.sh ready-host-${{ github.run_attempt }} x/peer 1500
+      - name: 'plain'
+        run: |
+          mkdir -p x/plain
+          scripts/interop/p2p/get.sh plain-host-${{ github.run_attempt }} x/plain/remote 120
+          cp x/plain/remote/out.jsonl x/plain/in.jsonl
+          sudo -E python3 scripts/interop/p2p/run.py view plain x/plain "$PWD/rtc-mac/.build/debug/DeskRTC" > x/plain/py.txt 2>&1 &
+          sleep 3
+      - uses: actions/upload-artifact@v4
+        with: { name: 'plain-view-${{ github.run_attempt }}', path: 'x/plain/out.jsonl', retention-days: 1 }
+      - if: always()
+        run: |
+          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### plain'; grep -vE ' t_ms' x/plain/log.txt | cut -c1-300 | head -150; grep t_ms x/plain/log.txt | tail -3; cat x/plain/py.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: 'plain-end-view-${{ github.run_attempt }}', path: 'x/plain/log.txt', retention-days: 1 }
+      - run: scripts/interop/p2p/get.sh plain-end-host-${{ github.run_attempt }} x/plain/end 150
+      - name: 'firewall'
+        run: |
+          mkdir -p x/firewall
+          fw=/usr/libexec/ApplicationFirewall/socketfilterfw
+          sudo $fw --setglobalstate on; sudo $fw --setallowsigned off; sudo $fw --setallowsignedapp off; sudo $fw --getglobalstate; sudo $fw --listapps | head -20
+          scripts/interop/p2p/get.sh firewall-host-${{ github.run_attempt }} x/firewall/remote 120
+          cp x/firewall/remote/out.jsonl x/firewall/in.jsonl
+          sudo -E python3 scripts/interop/p2p/run.py view firewall x/firewall "$PWD/rtc-mac/.build/debug/DeskRTC" > x/firewall/py.txt 2>&1 &
+          sleep 3
+      - uses: actions/upload-artifact@v4
+        with: { name: 'firewall-view-${{ github.run_attempt }}', path: 'x/firewall/out.jsonl', retention-days: 1 }
+      - if: always()
+        run: |
+          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### firewall'; grep -vE ' t_ms' x/firewall/log.txt | cut -c1-300 | head -150; grep t_ms x/firewall/log.txt | tail -3; cat x/firewall/py.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: 'firewall-end-view-${{ github.run_attempt }}', path: 'x/firewall/log.txt', retention-days: 1 }
+      - run: scripts/interop/p2p/get.sh firewall-end-host-${{ github.run_attempt }} x/firewall/end 150
+      - name: 'tunnel'
+        run: |
+          mkdir -p x/tunnel
+          sudo /usr/libexec/ApplicationFirewall/socketfilterfw --setglobalstate off
+          scripts/interop/p2p/get.sh tunnel-host-${{ github.run_attempt }} x/tunnel/remote 120
+          cp x/tunnel/remote/out.jsonl x/tunnel/in.jsonl
+          sudo -E python3 scripts/interop/p2p/run.py view tunnel x/tunnel "$PWD/rtc-mac/.build/debug/DeskRTC" > x/tunnel/py.txt 2>&1 &
+          sleep 3
+      - uses: actions/upload-artifact@v4
+        with: { name: 'tunnel-view-${{ github.run_attempt }}', path: 'x/tunnel/out.jsonl', retention-days: 1 }
+      - if: always()
+        run: |
+          sleep 32; sudo pkill -f DeskRTC; sleep 3; echo '#### tunnel'; grep -vE ' t_ms' x/tunnel/log.txt | cut -c1-300 | head -150; grep t_ms x/tunnel/log.txt | tail -3; cat x/tunnel/py.txt
+      - uses: actions/upload-artifact@v4
+        with: { name: 'tunnel-end-view-${{ github.run_attempt }}', path: 'x/tunnel/log.txt', retention-days: 1 }
+      - run: scripts/interop/p2p/get.sh tunnel-end-host-${{ github.run_attempt }} x/tunnel/end 150
