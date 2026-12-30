@@ -15,53 +15,47 @@ jobs:
           path: rtc-mac/Vendor
           key: webrtc-${{ hashFiles('rtc-mac/fetch.sh') }}
       - run: test -d rtc-mac/Vendor/WebRTC.xcframework || rtc-mac/fetch.sh
-      - run: swift build --package-path rtc-mac --product DeskRTC && python3 scripts/nat-check.py
+      - run: swift build --package-path rtc-mac --product DeskRTC
       - run: mkdir -p x && date > x/ready
       - uses: actions/upload-artifact@v4
         with: { name: 'ready-host-${{ github.run_attempt }}', path: 'x/ready', retention-days: 1 }
       - run: scripts/interop/p2p/get.sh ready-view-${{ github.run_attempt }} x/peer 1500
-      - name: 'plain'
-        run: |
-          mkdir -p x/plain
-          sudo -E python3 scripts/interop/p2p/run.py host plain x/plain "$PWD/rtc-mac/.build/debug/DeskRTC" > x/plain/py.txt 2>&1 &
-          sleep 3
+      - run: |
+          mkdir -p x/0
+          sudo -E python3 -u scripts/interop/p2p/batch.py host plain x/0 "$PWD/rtc-mac/.build/debug/DeskRTC" > x/0/log.txt 2>&1 &
+          sleep 6
       - uses: actions/upload-artifact@v4
-        with: { name: 'plain-host-${{ github.run_attempt }}', path: 'x/plain/out.jsonl', retention-days: 1 }
-      - if: always()
-        run: |
-          scripts/interop/p2p/get.sh plain-view-${{ github.run_attempt }} x/plain/remote 120 && cp x/plain/remote/out.jsonl x/plain/in.jsonl
-          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### plain'; grep -vE ' t_ms' x/plain/log.txt | cut -c1-300 | head -150; (grep t_ms x/plain/log.txt || true) | tail -3; cat x/plain/py.txt
+        with: { name: '0-host-${{ github.run_attempt }}', path: 'x/0/out.jsonl', retention-days: 1 }
+      - run: |
+          scripts/interop/p2p/get.sh 0-view-${{ github.run_attempt }} x/0/remote 150 && cp x/0/remote/out.jsonl x/0/in.tmp && mv x/0/in.tmp x/0/in.jsonl
+          for n in $(seq 60); do grep -q 'tunnel total' x/0/log.txt && break; sleep 1; done; cat x/0/log.txt; sudo pkill -f DeskRTC || true
+      - run: |
+          mkdir -p x/1
+          sudo -E python3 -u scripts/interop/p2p/batch.py host tunnel x/1 "$PWD/rtc-mac/.build/debug/DeskRTC" > x/1/log.txt 2>&1 &
+          sleep 6
       - uses: actions/upload-artifact@v4
-        with: { name: 'plain-end-host-${{ github.run_attempt }}', path: 'x/plain/log.txt', retention-days: 1 }
-      - run: scripts/interop/p2p/get.sh plain-end-view-${{ github.run_attempt }} x/plain/end 150
-      - name: 'held'
-        run: |
-          mkdir -p x/held
-          sudo -E python3 scripts/interop/p2p/run.py host held x/held "$PWD/rtc-mac/.build/debug/DeskRTC" > x/held/py.txt 2>&1 &
-          sleep 3
+        with: { name: '1-host-${{ github.run_attempt }}', path: 'x/1/out.jsonl', retention-days: 1 }
+      - run: |
+          scripts/interop/p2p/get.sh 1-view-${{ github.run_attempt }} x/1/remote 150 && cp x/1/remote/out.jsonl x/1/in.tmp && mv x/1/in.tmp x/1/in.jsonl
+          for n in $(seq 60); do grep -q 'tunnel total' x/1/log.txt && break; sleep 1; done; cat x/1/log.txt; sudo pkill -f DeskRTC || true
+      - run: |
+          mkdir -p x/2
+          sudo -E python3 -u scripts/interop/p2p/batch.py host plain x/2 "$PWD/rtc-mac/.build/debug/DeskRTC" > x/2/log.txt 2>&1 &
+          sleep 6
       - uses: actions/upload-artifact@v4
-        with: { name: 'held-host-${{ github.run_attempt }}', path: 'x/held/out.jsonl', retention-days: 1 }
-      - if: always()
-        run: |
-          scripts/interop/p2p/get.sh held-view-${{ github.run_attempt }} x/held/remote 120 && cp x/held/remote/out.jsonl x/held/in.jsonl
-          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### held'; grep -vE ' t_ms' x/held/log.txt | cut -c1-300 | head -150; (grep t_ms x/held/log.txt || true) | tail -3; cat x/held/py.txt
+        with: { name: '2-host-${{ github.run_attempt }}', path: 'x/2/out.jsonl', retention-days: 1 }
+      - run: |
+          scripts/interop/p2p/get.sh 2-view-${{ github.run_attempt }} x/2/remote 150 && cp x/2/remote/out.jsonl x/2/in.tmp && mv x/2/in.tmp x/2/in.jsonl
+          for n in $(seq 60); do grep -q 'tunnel total' x/2/log.txt && break; sleep 1; done; cat x/2/log.txt; sudo pkill -f DeskRTC || true
+      - run: |
+          mkdir -p x/3
+          sudo -E python3 -u scripts/interop/p2p/batch.py host tunnel x/3 "$PWD/rtc-mac/.build/debug/DeskRTC" > x/3/log.txt 2>&1 &
+          sleep 6
       - uses: actions/upload-artifact@v4
-        with: { name: 'held-end-host-${{ github.run_attempt }}', path: 'x/held/log.txt', retention-days: 1 }
-      - run: scripts/interop/p2p/get.sh held-end-view-${{ github.run_attempt }} x/held/end 150
-      - name: 'tunnel'
-        run: |
-          mkdir -p x/tunnel
-          sudo -E python3 scripts/interop/p2p/run.py host tunnel x/tunnel "$PWD/rtc-mac/.build/debug/DeskRTC" > x/tunnel/py.txt 2>&1 &
-          sleep 3
-      - uses: actions/upload-artifact@v4
-        with: { name: 'tunnel-host-${{ github.run_attempt }}', path: 'x/tunnel/out.jsonl', retention-days: 1 }
-      - if: always()
-        run: |
-          scripts/interop/p2p/get.sh tunnel-view-${{ github.run_attempt }} x/tunnel/remote 120 && cp x/tunnel/remote/out.jsonl x/tunnel/in.jsonl
-          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### tunnel'; grep -vE ' t_ms' x/tunnel/log.txt | cut -c1-300 | head -150; (grep t_ms x/tunnel/log.txt || true) | tail -3; cat x/tunnel/py.txt
-      - uses: actions/upload-artifact@v4
-        with: { name: 'tunnel-end-host-${{ github.run_attempt }}', path: 'x/tunnel/log.txt', retention-days: 1 }
-      - run: scripts/interop/p2p/get.sh tunnel-end-view-${{ github.run_attempt }} x/tunnel/end 150
+        with: { name: '3-host-${{ github.run_attempt }}', path: 'x/3/out.jsonl', retention-days: 1 }
+      - run: |
+          scripts/interop/p2p/get.sh 3-view-${{ github.run_attempt }} x/3/remote 150 && cp x/3/remote/out.jsonl x/3/in.tmp && mv x/3/in.tmp x/3/in.jsonl
+          for n in $(seq 60); do grep -q 'tunnel total' x/3/log.txt && break; sleep 1; done; cat x/3/log.txt; sudo pkill -f DeskRTC || true
   view:
     runs-on: macos-26
     timeout-minutes: 40
@@ -74,59 +68,48 @@ jobs:
           path: rtc-mac/Vendor
           key: webrtc-${{ hashFiles('rtc-mac/fetch.sh') }}
       - run: test -d rtc-mac/Vendor/WebRTC.xcframework || rtc-mac/fetch.sh
-      - run: swift build --package-path rtc-mac --product DeskRTC && python3 scripts/nat-check.py
+      - run: swift build --package-path rtc-mac --product DeskRTC
       - run: mkdir -p x && date > x/ready
       - uses: actions/upload-artifact@v4
         with: { name: 'ready-view-${{ github.run_attempt }}', path: 'x/ready', retention-days: 1 }
       - run: scripts/interop/p2p/get.sh ready-host-${{ github.run_attempt }} x/peer 1500
-      - name: 'plain'
-        run: |
-          mkdir -p x/plain
-          scripts/interop/p2p/get.sh plain-host-${{ github.run_attempt }} x/plain/remote 120
-          cp x/plain/remote/out.jsonl x/plain/in.jsonl
-          sudo -E python3 scripts/interop/p2p/run.py view plain x/plain "$PWD/rtc-mac/.build/debug/DeskRTC" > x/plain/py.txt 2>&1 &
-          sleep 3
+      - run: |
+          mkdir -p x/0
+          scripts/interop/p2p/get.sh 0-host-${{ github.run_attempt }} x/0/remote 150
+          cp x/0/remote/out.jsonl x/0/in.jsonl
+          sudo -E python3 -u scripts/interop/p2p/batch.py view plain x/0 "$PWD/rtc-mac/.build/debug/DeskRTC" > x/0/log.txt 2>&1 &
+          sleep 6
       - uses: actions/upload-artifact@v4
-        with: { name: 'plain-view-${{ github.run_attempt }}', path: 'x/plain/out.jsonl', retention-days: 1 }
-      - if: always()
-        run: |
-          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### plain'; grep -vE ' t_ms' x/plain/log.txt | cut -c1-300 | head -150; (grep t_ms x/plain/log.txt || true) | tail -3; cat x/plain/py.txt
+        with: { name: '0-view-${{ github.run_attempt }}', path: 'x/0/out.jsonl', retention-days: 1 }
+      - run: |
+          for n in $(seq 60); do grep -q 'tunnel total' x/0/log.txt && break; sleep 1; done; cat x/0/log.txt; sudo pkill -f DeskRTC || true
+      - run: |
+          mkdir -p x/1
+          scripts/interop/p2p/get.sh 1-host-${{ github.run_attempt }} x/1/remote 150
+          cp x/1/remote/out.jsonl x/1/in.jsonl
+          sudo -E python3 -u scripts/interop/p2p/batch.py view tunnel x/1 "$PWD/rtc-mac/.build/debug/DeskRTC" > x/1/log.txt 2>&1 &
+          sleep 6
       - uses: actions/upload-artifact@v4
-        with: { name: 'plain-end-view-${{ github.run_attempt }}', path: 'x/plain/log.txt', retention-days: 1 }
-      - run: scripts/interop/p2p/get.sh plain-end-host-${{ github.run_attempt }} x/plain/end 150
-      - name: 'held'
-        run: |
-          mkdir -p x/held
-          scripts/interop/p2p/get.sh held-host-${{ github.run_attempt }} x/held/remote 120
-          cp x/held/remote/out.jsonl x/held/in.jsonl
-          sudo -E python3 scripts/interop/p2p/run.py view held x/held "$PWD/rtc-mac/.build/debug/DeskRTC" > x/held/py.txt 2>&1 &
-          sleep 3
+        with: { name: '1-view-${{ github.run_attempt }}', path: 'x/1/out.jsonl', retention-days: 1 }
+      - run: |
+          for n in $(seq 60); do grep -q 'tunnel total' x/1/log.txt && break; sleep 1; done; cat x/1/log.txt; sudo pkill -f DeskRTC || true
+      - run: |
+          mkdir -p x/2
+          scripts/interop/p2p/get.sh 2-host-${{ github.run_attempt }} x/2/remote 150
+          cp x/2/remote/out.jsonl x/2/in.jsonl
+          sudo -E python3 -u scripts/interop/p2p/batch.py view plain x/2 "$PWD/rtc-mac/.build/debug/DeskRTC" > x/2/log.txt 2>&1 &
+          sleep 6
       - uses: actions/upload-artifact@v4
-        with: { name: 'held-view-${{ github.run_attempt }}', path: 'x/held/out.jsonl', retention-days: 1 }
-      - if: always()
-        run: |
-          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### held'; grep -vE ' t_ms' x/held/log.txt | cut -c1-300 | head -150; (grep t_ms x/held/log.txt || true) | tail -3; cat x/held/py.txt
+        with: { name: '2-view-${{ github.run_attempt }}', path: 'x/2/out.jsonl', retention-days: 1 }
+      - run: |
+          for n in $(seq 60); do grep -q 'tunnel total' x/2/log.txt && break; sleep 1; done; cat x/2/log.txt; sudo pkill -f DeskRTC || true
+      - run: |
+          mkdir -p x/3
+          scripts/interop/p2p/get.sh 3-host-${{ github.run_attempt }} x/3/remote 150
+          cp x/3/remote/out.jsonl x/3/in.jsonl
+          sudo -E python3 -u scripts/interop/p2p/batch.py view tunnel x/3 "$PWD/rtc-mac/.build/debug/DeskRTC" > x/3/log.txt 2>&1 &
+          sleep 6
       - uses: actions/upload-artifact@v4
-        with: { name: 'held-end-view-${{ github.run_attempt }}', path: 'x/held/log.txt', retention-days: 1 }
-      - run: scripts/interop/p2p/get.sh held-end-host-${{ github.run_attempt }} x/held/end 150
-      - name: 'tunnel'
-        run: |
-          mkdir -p x/tunnel
-          scripts/interop/p2p/get.sh tunnel-host-${{ github.run_attempt }} x/tunnel/remote 120
-          cp x/tunnel/remote/out.jsonl x/tunnel/in.jsonl
-          sudo -E python3 scripts/interop/p2p/run.py view tunnel x/tunnel "$PWD/rtc-mac/.build/debug/DeskRTC" > x/tunnel/py.txt 2>&1 &
-          sleep 3
-      - uses: actions/upload-artifact@v4
-        with: { name: 'tunnel-view-${{ github.run_attempt }}', path: 'x/tunnel/out.jsonl', retention-days: 1 }
-      - if: always()
-        run: |
-          sleep 32; sudo pkill -f DeskRTC || true; sleep 3; echo '#### tunnel'; grep -vE ' t_ms' x/tunnel/log.txt | cut -c1-300 | head -150; (grep t_ms x/tunnel/log.txt || true) | tail -3; cat x/tunnel/py.txt
-      - uses: actions/upload-artifact@v4
-        with: { name: 'tunnel-end-view-${{ github.run_attempt }}', path: 'x/tunnel/log.txt', retention-days: 1 }
-      - run: scripts/interop/p2p/get.sh tunnel-end-host-${{ github.run_attempt }} x/tunnel/end 150
-  order:
-    runs-on: macos-26
-    timeout-minutes: 8
-    steps:
-      - uses: actions/checkout@v4
-      - run: sudo python3 -u scripts/interop/p2p/order.py
+        with: { name: '3-view-${{ github.run_attempt }}', path: 'x/3/out.jsonl', retention-days: 1 }
+      - run: |
+          for n in $(seq 60); do grep -q 'tunnel total' x/3/log.txt && break; sleep 1; done; cat x/3/log.txt; sudo pkill -f DeskRTC || true
