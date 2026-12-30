@@ -34,12 +34,13 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
   let hops: Int
   var known = false
   var kept = [Signal]()
+  var told = false
   init(factory: RTCPeerConnectionFactory, display: Display?, local: Bool) {
     self.factory = factory
     self.display = display
-    // 0 turns it off: only the comparison between two networks in CI does that.
-    let asked = Int(ProcessInfo.processInfo.environment["DESK_OPEN_HOPS"] ?? "") ?? 5
-    hops = display != nil && !local && (0...64).contains(asked) ? asked : 0
+    // Far enough to pass the routers of this side, too short to arrive at the other one. Without it not one
+    // of 12 connections between two networks came up where the routers refuse a sender that was first; with 3, 5 or 8 all 24 did.
+    hops = display != nil && !local ? 5 : 0
     super.init()
     let cfg = RTCConfiguration()
     cfg.sdpSemantics = .unifiedPlan
@@ -153,12 +154,13 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
       desk_egress_open(f[4], port, Int32(hops)) == 1
     else { return }
     known = true
-    tell()
+    if told { desk_egress_within(1000) } else { tell() }
   }
   func tell() {
     guard !kept.isEmpty else { return }
     // The other side starts sending when it gets these. Not hearing it within a second means it is an older one.
-    desk_egress_within(Int32(ProcessInfo.processInfo.environment["DESK_OPEN_WAIT_MS"] ?? "") ?? 1000)
+    desk_egress_within(1000)
+    told = true
     kept.forEach(send)
     kept.removeAll()
   }
