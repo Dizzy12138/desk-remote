@@ -1,3 +1,4 @@
+import Egress
 import Foundation
 import TransportPolicy
 import WebRTC
@@ -27,6 +28,8 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
   var cap = Ceiling()
   var lastReport = -1.0
   var verified = false
+  var path = PathReport()
+  var stunErrors = 0
   init(factory: RTCPeerConnectionFactory, display: Display?, local: Bool) {
     self.factory = factory
     self.display = display
@@ -152,8 +155,21 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
       "ceiling=\(cap.bps) applied=\(sender.parameters.encodings.first?.maxBitrateBps?.intValue ?? -1)"
     )
   }
+  // Tells apart a proxy, a router and a firewall when the connection fails. The parent keeps the last one.
+  func describePath(_ rows: [String: RTCStatistics]) {
+    func sum(_ name: String) -> Int {
+      rows.values.filter { $0.type == "candidate-pair" }.reduce(0) {
+        $0 + (($1.values[name] as? NSNumber)?.intValue ?? 0)
+      }
+    }
+    logLine(
+      "path held=\(desk_egress_bound()) refused=\(desk_egress_refused()) tunnel=\(desk_egress_tunnel()) "
+        + "varies=\(path.varies ? 1 : 0) inside=\(path.inside ? 1 : 0) stun_errors=\(stunErrors) "
+        + "sent=\(sum("requestsSent")) seen=\(sum("requestsReceived")) answered=\(sum("responsesReceived"))")
+  }
   func stats(_ report: RTCStatisticsReport) {
     let rows = report.statistics
+    if !verified { describePath(rows) }
     guard let transport = rows.values.first(where: { $0.type == "transport" }),
       let key = transport.values["selectedCandidatePairId"] as? String, let pair = rows[key]
     else { return }
@@ -194,8 +210,16 @@ final class Peer: NSObject, RTCPeerConnectionDelegate {
   }
   func peerConnection(_ p: RTCPeerConnection, didGenerate c: RTCIceCandidate) {
     if Direct.accepts(c.sdp) {
-      DispatchQueue.main.async { self.send(Signal(kind: "ice", value: c.sdp)) }
+      DispatchQueue.main.async {
+        self.path.add(c.sdp)
+        self.send(Signal(kind: "ice", value: c.sdp))
+      }
     }
+  }
+  func peerConnection(
+    _ p: RTCPeerConnection, didFailToGatherIceCandidate event: RTCIceCandidateErrorEvent
+  ) {
+    DispatchQueue.main.async { self.stunErrors += 1 }
   }
   func peerConnection(
     _ p: RTCPeerConnection, didAdd receiver: RTCRtpReceiver, streams: [RTCMediaStream]

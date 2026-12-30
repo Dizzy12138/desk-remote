@@ -74,7 +74,7 @@ public actor RTCSession {
             }
         }
 
-        func failure(connected: Bool) -> String {
+        func failure(connected: Bool, path: PathFacts = PathFacts()) -> String {
             if connected { return "直连已建立，但没有收到首帧。请检查被控端的录屏授权和显示器状态。" }
             if !remoteSDP { return "未收到对方的串流应答，请确认对方仍在线。" }
             if !localUDP || !remoteUDP { return "未收到完整的 UDP 地址，请检查双方网络。" }
@@ -83,9 +83,34 @@ public actor RTCSession {
                 let side = localMapping ? "对方" : remoteMapping ? "本机" : "双方"
                 return "直连失败，未发现" + side + "的公网映射。" + hint
             }
-            return "已交换公网映射，但 UDP 无法直连。" + hint
+            return "已交换公网映射，但 UDP 无法直连。" + (path.advice ?? hint)
         }
     }
+    /// Counts the media process reports while it is not connected. Only known names with plain numbers are kept.
+    struct PathFacts {
+        static let names = ["held", "refused", "tunnel", "varies", "inside", "stun_errors", "sent", "seen", "answered"]
+        private(set) var values = [String: Int]()
+        mutating func read(_ line: String) {
+            guard line.hasPrefix("path ") else { return }
+            var found = [String: Int]()
+            for word in line.dropFirst(5).split(separator: " ") {
+                let pair = word.split(separator: "=", maxSplits: 1).map(String.init)
+                if pair.count == 2, Self.names.contains(pair[0]), let n = Int(pair[1]), (-1...1_000_000).contains(n) {
+                    found[pair[0]] = n
+                }
+            }
+            if !found.isEmpty { values = found }
+        }
+        var summary: String {
+            Self.names.compactMap { name in values[name].map { "\(name)=\($0)" } }.joined(separator: " ")
+        }
+        var advice: String? {
+            if values["tunnel"] == 1, values["held"] == 0 { return "本机流量仍经过代理或 VPN，请先关闭其虚拟网卡（TUN）模式。" }
+            if values["varies"] == 1 { return "本机所在网络会不断更换出口端口，不利于直连，请换一个网络或尝试手机热点。" }
+            return nil
+        }
+    }
+    private var path = PathFacts()
     // Never persist raw ScreenCaptureKit messages, which may contain private metadata.
     struct CaptureDiagnostics {
         private(set) var state = "pending"
@@ -221,7 +246,7 @@ public actor RTCSession {
                 let line = ConnectPhases.prefix + "role=\(role) session=\(ConnectPhases.sessionTag(lease)) "
                     + "ice=\(connected) peer_sdp=\(progress.remoteSDP) local_mapping=\(progress.localMapping) "
                     + "peer_mapping=\(progress.remoteMapping) input_ready=\(inputReady) " + presentation.summary
-                    + (host ? " " + capture.summary : "")
+                    + (host ? " " + capture.summary : "") + (path.values.isEmpty ? "" : " " + path.summary)
                 try? ConnectTimingLog.append(line, to: RTCBuild.supportDirectory.appending(path: "rtc-\(role).log"))
             }
         }
@@ -240,10 +265,11 @@ public actor RTCSession {
             do {
                 for try await line in Self.lines(diagnostics.fileHandleForReading) {
                     guard !stopped else { return }
+                    path.read(line)
                     if RTCBuild.lab {
                         if host { capture.read(line) } else { presentation.read(line) }
                     }
-                    if line == "P2P failed" { problem = progress.failure(connected: false) }
+                    if line == "P2P failed" { problem = progress.failure(connected: false, path: path) }
                     if line == "input_channel_ready" { inputReady = true }
                     if line.hasPrefix("ice=") { connected = true }
                     if line.hasPrefix("first_present_ms="), !rendered {
@@ -264,7 +290,7 @@ public actor RTCSession {
             if let problem { throw DeskError.response(problem) }
             let elapsed = start.duration(to: .now)
             if elapsed > .seconds(18), !connected || (!host && !rendered) {
-                throw DeskError.response(progress.failure(connected: connected))
+                throw DeskError.response(progress.failure(connected: connected, path: path))
             }
             // ICE gathering is short-lived. The existing lease watchdog and SSE supervise ongoing sessions.
             if elapsed < .seconds(20) || sent < outgoing.count {

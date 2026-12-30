@@ -21,6 +21,26 @@ final class DiscoveryTests: XCTestCase {
     XCTAssertTrue(
       Discovery.servers(local: true, lab: false, assigned: "stun:stun.example.cn:3478").isEmpty)
   }
+  func testPathReportTellsRoutersApart() {
+    func mapped(_ to: String, _ from: String) -> String {
+      let (a, b) = (to.split(separator: ":"), from.split(separator: ":"))
+      return "candidate:1 1 udp 1 \(a[0]) \(a[1]) typ srflx raddr \(b[0]) rport \(b[1]) generation 0"
+    }
+    var path = PathReport()
+    path.add("candidate:1 1 udp 1 192.168.1.2 5000 typ host generation 0")
+    XCTAssertFalse(path.varies || path.inside)
+    path.add(mapped("203.0.113.5:6000", "192.168.1.2:5000"))
+    path.add(mapped("203.0.113.5:6000", "192.168.1.2:5000"))
+    path.add(mapped("203.0.113.5:6001", "192.168.1.3:5001"))
+    XCTAssertFalse(path.varies || path.inside)
+    path.add(mapped("203.0.113.5:6002", "192.168.1.2:5000"))
+    XCTAssertTrue(path.varies)
+    var inner = PathReport()
+    inner.add(mapped("100.64.3.4:6000", "192.168.1.2:5000"))
+    XCTAssertTrue(inner.inside)
+    XCTAssertTrue(PathReport.isPrivate("172.31.0.1"))
+    XCTAssertFalse(PathReport.isPrivate("172.32.0.1"))
+  }
   func testDoubleClick() {
     var clicks = Clicks()
     let p = CGPoint(x: 10, y: 10)

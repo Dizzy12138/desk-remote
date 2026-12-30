@@ -37,6 +37,22 @@ import Testing
     #expect(!state.failure(connected: false).contains("192.0.2.1"))
 }
 
+@Test func rtcPathFactsNameTheCauseWithoutAddresses() {
+    var state = RTCSession.Progress()
+    let udp = "candidate:1 1 udp 34 192.0.2.1 4080 typ srflx"
+    state.observe(kind: "offer", value: "", local: false)
+    for local in [true, false] { state.observe(kind: "ice", value: udp, local: local) }
+    var path = RTCSession.PathFacts()
+    path.read("ice=host/host tunnel=1")
+    #expect(path.values.isEmpty)
+    #expect(state.failure(connected: false, path: path).contains("手机热点"))
+    path.read("path held=0 tunnel=1 varies=0 sent=12 seen=0 address=192.0.2.1 answered=x")
+    #expect(path.summary == "held=0 tunnel=1 varies=0 sent=12 seen=0")
+    #expect(state.failure(connected: false, path: path).contains("TUN"))
+    path.read("path held=2 tunnel=1 varies=1")
+    #expect(state.failure(connected: false, path: path).contains("出口端口"))
+}
+
 @Test func rtcCaptureDiagnosticsKeepOnlyStageAndTiming() {
     var capture = RTCSession.CaptureDiagnostics()
     capture.read("capture_ready_ms=12 private")
