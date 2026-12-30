@@ -14,8 +14,8 @@ class Tun:
         s.on=True
         print(sh(f"ifconfig {s.n} inet 198.18.0.1 "+("198.18.0.1" if mode!="peer" else "198.18.0.2")+" netmask 255.255.255.252 mtu 1500 up"))
         threading.Thread(target=s.d,daemon=True).start()
-        nets={"iface":["0.0.0.0/1","128.0.0.0/1"]}.get(mode,["1.0.0.0/8","2.0.0.0/7","4.0.0.0/6","8.0.0.0/5","16.0.0.0/4","32.0.0.0/3","64.0.0.0/2","128.0.0.0/1"])
-        to={"iface":"-interface "+s.n,"gateway":"198.18.0.1","peer":"198.18.0.2"}[mode]
+        nets=[] if mode=="none" else {"iface":["0.0.0.0/1","128.0.0.0/1"]}.get(mode,["1.0.0.0/8","2.0.0.0/7","4.0.0.0/6","8.0.0.0/5","16.0.0.0/4","32.0.0.0/3","64.0.0.0/2","128.0.0.0/1"])
+        to={"iface":"-interface "+s.n,"gateway":"198.18.0.1","peer":"198.18.0.2","none":""}[mode]
         for n in nets: print(sh(f"route -n add -net {n} {to}"))
     def d(s):
         while s.on:
@@ -39,11 +39,18 @@ def all():
     for sv in servers:
         ask("plain",sv,["bind"]); ask("bind,held",sv,["bind","held"]); ask("held,bind",sv,["held","bind"]); ask("held only",sv,["held"])
 print("NO TUNNEL"); all()
-for mode in ["iface","gateway","peer"]:
-    print("MODE",mode); t=Tun(mode)
+t=Tun("gateway")
+try:
+    print("MODE split"); all()
+finally: t.close()
+for scoped in (True,False):
+    print("MODE replaced default, scoped en0 default =",scoped)
+    t=Tun("none")
     try:
-        all(); print(sh(f"route -n get {servers[0][0]}; route -n get -ifscope {card} {servers[0][0]}; netstat -rn -f inet | head -40"))
-        if mode=="gateway":
-            print("WITH SCOPED DEFAULT",sh(f"route -n add -ifscope {card} default {gw}")); all(); print(sh(f"route -n delete -ifscope {card} default {gw}"))
-    finally: t.close()
+        print(sh("route -n delete default"))
+        print(sh("route -n add default 198.18.0.1"))
+        if scoped: print(sh(f"route -n add -ifscope {card} default {gw}"))
+        print(sh("netstat -rn -f inet | grep -E 'default|utun'")); all()
+    finally:
+        sh(f"route -n delete -ifscope {card} default"); sh("route -n delete default"); print(sh(f"route -n add default {gw}")); t.close()
 print("AFTER"); all()

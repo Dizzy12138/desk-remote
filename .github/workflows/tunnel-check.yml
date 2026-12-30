@@ -12,4 +12,5 @@ jobs:
     timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
+      - run: python3 -u scripts/nat-check.py
       - run: sudo python3 -u scripts/interop/route-probe.py
