@@ -88,19 +88,21 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
   private var asking = false
   // Set by the agent only for this organization's own controllers, never for one-time assistance.
   private let controller = ProcessInfo.processInfo.environment["DESK_TRUSTABLE"]
-  private static let trustKey = "rtcAlwaysAllowedControllers"
+  // This organization's own controllers and the device password control at once, as an unattended Mac needs.
+  // The person at this Mac can turn that off for one controller; the list holds those.
+  private static let refusedKey = "rtcNeverAutoAllowedControllers"
   private weak var forget: NSMenuItem?
   private var trusted: Bool {
     get {
       guard canGrant, host, let controller else { return false }
-      return (UserDefaults.standard.stringArray(forKey: Self.trustKey) ?? []).contains(controller)
+      return !(UserDefaults.standard.stringArray(forKey: Self.refusedKey) ?? []).contains(controller)
     }
     set {
       guard canGrant, host, let controller else { return }
-      var list = UserDefaults.standard.stringArray(forKey: Self.trustKey) ?? []
+      var list = UserDefaults.standard.stringArray(forKey: Self.refusedKey) ?? []
       list.removeAll { $0 == controller }
-      if newValue { list.append(controller) }
-      UserDefaults.standard.set(list, forKey: Self.trustKey)
+      if !newValue { list.append(controller) }
+      UserDefaults.standard.set(Array(list.suffix(256)), forKey: Self.refusedKey)
       forget?.isHidden = !newValue
     }
   }
@@ -125,7 +127,7 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
     item.menu?.insertItem(button, at: 0)
     toggle = button
     let entry = NSMenuItem(
-      title: "不再自动允许此控制端", action: #selector(distrust), keyEquivalent: "")
+      title: "以后先询问此控制端", action: #selector(distrust), keyEquivalent: "")
     entry.target = self
     entry.isHidden = !trusted
     item.menu?.insertItem(entry, at: 1)
