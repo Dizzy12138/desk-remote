@@ -86,6 +86,7 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
   private var clicks = Clicks()
   private(set) var enabled = false
   private var asking = false
+  private var waiting = false
   // Set by the agent only for this organization's own controllers, never for one-time assistance.
   private let controller = ProcessInfo.processInfo.environment["DESK_TRUSTABLE"]
   // This organization's own controllers and the device password control at once, as an unattended Mac needs.
@@ -169,22 +170,36 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
     }
     NSApp.activate(ignoringOtherApps: true)
     guard alert.runModal() == .alertSecondButtonReturn, channel.readyState == .open else { return }
-    guard AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) else {
-      let help = NSAlert()
-      help.messageText = "请先允许辅助功能"
-      help.informativeText = "在系统设置的「隐私与安全性 → 辅助功能」中打开 Desk Remote，再点屏幕顶部「正在共享屏幕」里的「允许本次键鼠控制」。"
-      help.addButton(withTitle: "知道了")
-      help.runModal()
-      return
-    }
     if controller != nil { trusted = alert.suppressionButton?.state == .on }
-    grant()
+    allow()
+  }
+  // The person agreed, or this controller needs no question. macOS may still have to be told, and it takes a
+  // moment to learn of it: control starts by itself once the switch in System Settings is on.
+  private func allow() {
+    if AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) { return grant() }
+    status?.button?.title = "请在系统设置中打开辅助功能"
+    guard !waiting else { return }
+    waiting = true
+    wait()
+  }
+  private func wait() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+      guard let self, self.waiting else { return }
+      guard self.channel.readyState == .open, !self.enabled else { return self.waiting = false }
+      if AXIsProcessTrusted() {
+        self.waiting = false
+        self.grant()
+      } else {
+        self.wait()
+      }
+    }
   }
   func revokeHost() { if host { revoke() } }
   func revoke() {
     if host {
       reset()
       if enabled { send(Action(kind: .viewOnly)) }
+      waiting = false
       status?.button?.title = "正在共享屏幕"
       toggle?.title = "允许本次键鼠控制…"
     }
@@ -207,7 +222,7 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
         self.revoke()
       } else if self.host {
         self.send(Action(kind: .viewOnly))
-        if self.trusted && AXIsProcessTrusted() { self.grant() } else { self.ask() }
+        if self.trusted { self.allow() } else { self.ask() }
       }
     }
   }

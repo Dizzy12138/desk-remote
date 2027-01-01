@@ -212,8 +212,13 @@ try {
     await desktop.bringToFront();
     await until('this desktop in the picture', async () => await redness(page) > 0.4);
     await allow('Accessibility', 'com.deskremote.app');
-    await Promise.all([ui('menu', 'DeskRTC', '允许本次键鼠控制'), ui('press', 'DeskRTC', '允许本次控制')]);
-    await until('control', async () => await page.textContent('#viewer-control') === '可控制');
+    // This organization's own viewer controls as soon as macOS allows it. Any other one is asked about in a
+    // question that is already on the screen.
+    const controls = async () => await page.textContent('#viewer-control') === '可控制';
+    if (!await until('control without a question', controls, 6).catch(() => false)) {
+      await ui('press', 'DeskRTC', '允许本次控制');
+    }
+    await until('control', controls);
     const box = await page.locator('#viewer-video').boundingBox();
     await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
     await sleep(500);
