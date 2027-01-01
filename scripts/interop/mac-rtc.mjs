@@ -185,6 +185,8 @@ try {
   console.log(`privacy entries: ${entries || 'none'}`);
   assert.ok(!entries.includes('desk-agent'), 'macOS lists only "Desk Remote"');
   await allow('ScreenCapture', 'com.deskremote.app');
+  // Written straight into the list, which a program that has already asked does not hear of. So before it asks.
+  await allow('Accessibility', 'com.deskremote.app');
   await until('this Mac to be ready once allowed', async () => (await devices()).some(d => d.status === 'ready'), 20);
   // macOS 15 asks once more. It has to ask now, not when somebody connects.
   await sleep(2500);
@@ -201,7 +203,7 @@ try {
   assert.equal(typeof result, 'number', 'a picture');
 
   await stage('web viewer controls this Mac', async () => {
-    // 3. This desktop in the web viewer, with control allowed from the menu bar like a person would.
+    // 3. This desktop in the web viewer, with control as this organization's own viewer gets it.
     const desktop = await visible.newPage({ viewport: null });
     await desktop.setContent(`<!doctype html><title>target</title><style>html,body{margin:0;height:100%;background:#e02020}</style><script>
       window.seen = [];
@@ -211,7 +213,6 @@ try {
     await quiet('/usr/bin/pkill', ['-f', 'MacOS/DeskController$']);
     await desktop.bringToFront();
     await until('this desktop in the picture', async () => await redness(page) > 0.4);
-    await allow('Accessibility', 'com.deskremote.app');
     // This organization's own viewer controls as soon as macOS allows it. Any other one is asked about in a
     // question that is already on the screen.
     const controls = async () => await page.textContent('#viewer-control') === '可控制';
