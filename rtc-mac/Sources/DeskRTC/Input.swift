@@ -85,6 +85,7 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
   private var point = CGPoint.zero
   private var clicks = Clicks()
   private(set) var enabled = false
+  private var asking = false
   // Set by the agent only for this organization's own controllers, never for one-time assistance.
   private let controller = ProcessInfo.processInfo.environment["DESK_TRUSTABLE"]
   private static let trustKey = "rtcAlwaysAllowedControllers"
@@ -146,7 +147,15 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
       revoke()
       return
     }
+    ask()
+  }
+  // Asked as soon as the other side is watching: the menu bar item is easily hidden behind the notch or other items.
+  private func ask() {
+    guard canGrant, host, !enabled, !asking, displayID != 0, channel.readyState == .open else { return }
+    asking = true
+    defer { asking = false }
     let alert = NSAlert()
+    alert.window.level = .floating
     alert.messageText = "允许当前观看者控制此 Mac？"
     alert.informativeText = "对方将能操作鼠标和键盘。可随时在屏幕顶部停止控制，默认断开后授权失效。"
     alert.addButton(withTitle: "仅观看")
@@ -161,7 +170,7 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
     guard AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary) else {
       let help = NSAlert()
       help.messageText = "请先允许辅助功能"
-      help.informativeText = "在系统设置中允许 Desk Remote 操作键鼠，再从共享菜单重新选择「允许本次键鼠控制」。"
+      help.informativeText = "在系统设置的「隐私与安全性 → 辅助功能」中打开 Desk Remote，再点屏幕顶部「正在共享屏幕」里的「允许本次键鼠控制」。"
       help.addButton(withTitle: "知道了")
       help.runModal()
       return
@@ -192,10 +201,11 @@ final class InputLink: NSObject, RTCDataChannelDelegate {
   func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
     DispatchQueue.main.async {
       if dataChannel.readyState != .open {
+        if self.asking { NSApp.abortModal() }
         self.revoke()
       } else if self.host {
         self.send(Action(kind: .viewOnly))
-        if self.trusted && AXIsProcessTrusted() { self.grant() }
+        if self.trusted && AXIsProcessTrusted() { self.grant() } else { self.ask() }
       }
     }
   }

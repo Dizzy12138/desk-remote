@@ -160,7 +160,7 @@ let timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in
     )
     if v.total > 0 {
       v.window.title =
-        "Desk Remote 2.0 · " + (viewer?.control?.enabled == true ? "可控制" : "仅观看") + " · P2P · "
+        "Desk Remote 2.0 · " + (viewer?.control?.enabled == true ? "可控制" : "仅观看，等待对方允许控制") + " · P2P · "
         + String(format: "%.1f FPS", Double(v.count) / (now - previous))
         + " · " + String(Int(v.videoSize.height)) + "p"
     }
